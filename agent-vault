@@ -6,8 +6,8 @@ VAULT_HOME=/var/lib/agent-vault
 PORT="${AGENT_VAULT_PORT:-8787}"
 
 as_vault() {
-  sudo -u "$VAULT_USER" env HOME="$VAULT_HOME" XDG_RUNTIME_DIR=/run/agent-vault \
-    script -qec "$(printf '%q ' "$@")" /dev/null
+  sudo -u "$VAULT_USER" env HOME="$VAULT_HOME" XDG_RUNTIME_DIR=/run/agent-vault SHELL=/bin/bash \
+    script -qec "cd ~ && $(printf '%q ' "$@")" /dev/null
 }
 
 usage() {

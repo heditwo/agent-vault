@@ -38,10 +38,18 @@ def hark(method, path, payload=None, timeout=35):
         HARK_API + path,
         method=method,
         data=json.dumps(payload).encode() if payload is not None else None,
-        headers={"Authorization": f"Bearer {hark_token()}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {hark_token()}",
+            "Content-Type": "application/json",
+            "User-Agent": "agent-vault/1.0",
+        },
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        detail = error.read(300).decode(errors="replace").strip()
+        raise RuntimeError(f"Hark {method} {path}: HTTP {error.code}: {detail}") from None
 
 
 def rbw(*args):

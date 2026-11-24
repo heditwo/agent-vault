@@ -46,6 +46,8 @@ Limits:
    agent-vault setup https://vault.example.com  # self-hosted
    ```
 
+   On bitwarden.com, `rbw register` asks for your personal API key one time, to register the device. rbw does not save the key. After the login, rotate the key in the web vault (Settings > Security > Keys > Rotate API key). The registered device continues to work.
+
 3. Create the Hark token for the broker:
 
    ```sh
