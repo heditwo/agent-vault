@@ -1,0 +1,24 @@
+[package]
+name = "agent-vault"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "agent-vaultd"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+humantime = "2.4.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "net", "process", "signal", "sync", "time"] }
+url = "2.5.9"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

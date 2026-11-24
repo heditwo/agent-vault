@@ -8,7 +8,7 @@ User=agent-vault
 Group=agent-vault
 Environment=HOME=/var/lib/agent-vault
 Environment=XDG_RUNTIME_DIR=/run/agent-vault
-ExecStart=/usr/bin/python3 /usr/local/lib/agent-vault/agent-vault.py
+ExecStart=/usr/local/lib/agent-vault/agent-vaultd
 Restart=on-failure
 KillMode=process
 NoNewPrivileges=yes

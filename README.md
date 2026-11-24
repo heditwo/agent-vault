@@ -17,6 +17,17 @@ sequenceDiagram
     A->>P: browse.fill (the model does not see the values)
 ```
 
+## Source
+
+| Path | Contents |
+| --- | --- |
+| `src/main.rs` | The broker (`agent-vaultd`): Rust, axum, one thread. |
+| `agent-vault` | The command to set up, unlock, lock, and read logs. |
+| `agent-vault.service` | The systemd service. It runs as the user `agent-vault`. |
+| `install.sh` | Builds the broker and installs all the files. |
+
+Run `cargo test` to test the site match rules.
+
 ## Why it is safe enough
 
 - The broker and the vault run as a separate system user, `agent-vault`. Your agents run as `hedi`, so they cannot read the vault files, the rbw keys in memory, or the Hark token.
@@ -33,11 +44,13 @@ Limits:
 
 ## Install
 
-1. Install the files and the service:
+1. Build the broker and install it with the service. This needs `cargo`:
 
    ```sh
-   ~/Work/agent-vault/install.sh
+   ~/Work/personal/agent-vault/install.sh
    ```
+
+   The script builds `target/release/agent-vaultd` as your user, then uses `sudo` to install it. To install a changed version, run the script again. It restarts the broker, and the vault stays unlocked.
 
 2. Log in to Bitwarden as the vault user. For a self-hosted server, add its URL:
 
