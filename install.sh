@@ -7,7 +7,7 @@ if [[ $EUID -ne 0 ]]; then
   exec sudo "$0" "$@"
 fi
 
-pacman -S --needed --noconfirm rbw pinentry util-linux
+pacman -S --needed --noconfirm rbw pinentry util-linux jq
 
 if ! id agent-vault &>/dev/null; then
   useradd --system --home-dir /var/lib/agent-vault --create-home --shell /usr/bin/nologin agent-vault
@@ -18,6 +18,7 @@ install -Dm755 target/release/agent-vaultd /usr/local/lib/agent-vault/agent-vaul
 rm -f /usr/local/lib/agent-vault/agent-vault.py
 install -Dm755 agent-vault /usr/local/bin/agent-vault
 install -d -m700 -o agent-vault -g agent-vault /etc/agent-vault
+install -d -m700 -o agent-vault -g agent-vault /var/lib/agent-vault/pending
 
 echo "d /run/agent-vault 0700 agent-vault agent-vault -" >/etc/tmpfiles.d/agent-vault.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/agent-vault.conf

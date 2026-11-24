@@ -21,6 +21,9 @@ Usage: agent-vault <command>
   revoke              Remove all approvals, keep the vault unlocked
   status              Show the broker and vault state
   logs                Follow the request log
+  pending             Show password changes and new logins that were not saved
+  pending show <id>   Show one of them, with its passwords
+  pending clear <id>  Delete one of them (use --all for all)
 EOF
 }
 
@@ -75,6 +78,40 @@ case "${1:-}" in
     ;;
   logs)
     journalctl -u agent-vault -f -o cat
+    ;;
+  pending)
+    dir=/var/lib/agent-vault/pending
+    case "${2:-}" in
+      "")
+        files="$(sudo -u "$VAULT_USER" find "$dir" -name '*.json' -printf '%p\n' 2>/dev/null | sort)"
+        [[ -n "$files" ]] || { echo "Nothing is pending."; exit 0; }
+        while read -r file; do
+          sudo -u "$VAULT_USER" cat "$file" |
+            jq -r '[.id, .status, .op, .host, .name, (.username // "-"), .created] | @tsv'
+        done <<<"$files" | column -t -s $'\t' -N ID,STATUS,OP,SITE,ITEM,USER,CREATED
+        echo
+        echo "To see the passwords: agent-vault pending show <id>"
+        ;;
+      show)
+        [[ "${3:-}" =~ ^[0-9a-f]{24}$ ]] || { echo "Usage: agent-vault pending show <id>" >&2; exit 2; }
+        sudo -u "$VAULT_USER" cat "$dir/$3.json" |
+          jq -r '"Status:        \(.status)\nOperation:     \(.op)\nSite:          \(.url)\nItem:          \(.name)\nUser:          \(.username // "-")\nOld password:  \(.old_password // "-")\nNew password:  \(.new_password)\nCreated:       \(.created)"'
+        ;;
+      clear)
+        if [[ "${3:-}" == "--all" ]]; then
+          sudo -u "$VAULT_USER" find "$dir" -name '*.json' -delete
+        elif [[ "${3:-}" =~ ^[0-9a-f]{24}$ ]]; then
+          sudo -u "$VAULT_USER" rm -- "$dir/$3.json"
+        else
+          echo "Usage: agent-vault pending clear <id>|--all" >&2
+          exit 2
+        fi
+        echo "Deleted."
+        ;;
+      *)
+        usage
+        ;;
+    esac
     ;;
   *)
     usage

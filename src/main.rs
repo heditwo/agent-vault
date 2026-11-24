@@ -20,9 +20,37 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::{process::Command, sync::watch};
 
+mod writes;
+
 const MAX_BODY_BYTES: usize = 4096;
 const HARK_POLL_SECONDS: u64 = 25;
 const RBW_TIMEOUT: Duration = Duration::from_secs(30);
+// A single-use approval must wait a little: the agent may be in its 202 retry loop when you approve.
+const CLAIM_WINDOW: Duration = Duration::from_secs(120);
+const IDENTITY_FIELDS: [&str; 14] = [
+    "title",
+    "first_name",
+    "middle_name",
+    "last_name",
+    "email",
+    "phone",
+    "address1",
+    "address2",
+    "address3",
+    "city",
+    "state",
+    "postal_code",
+    "country",
+    "username",
+];
+const CARD_FIELDS: [&str; 6] = [
+    "cardholder_name",
+    "brand",
+    "number",
+    "exp_month",
+    "exp_year",
+    "code",
+];
 
 struct Config {
     port: u16,
@@ -32,6 +60,8 @@ struct Config {
     rbw: String,
     hark_api: String,
     hark_token_file: String,
+    state_dir: String,
+    write_timeout: Duration,
 }
 
 impl Config {
@@ -47,6 +77,11 @@ impl Config {
                 "AGENT_VAULT_HARK_TOKEN_FILE",
                 "/etc/agent-vault/hark-token".to_owned(),
             ),
+            state_dir: setting(
+                "AGENT_VAULT_STATE_DIR",
+                "/var/lib/agent-vault/pending".to_owned(),
+            ),
+            write_timeout: Duration::from_secs(setting("AGENT_VAULT_WRITE_SECONDS", 1800)),
         }
     }
 }
@@ -61,10 +96,90 @@ fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
 type Key = (String, String);
 type Decision = watch::Receiver<Option<String>>;
 
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    #[default]
+    Login,
+    Card,
+    Identity,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Login => "login",
+            Kind::Card => "card",
+            Kind::Identity => "identity",
+        }
+    }
+
+    fn rbw_type(self) -> &'static str {
+        match self {
+            Kind::Login => "Login",
+            Kind::Card => "Card",
+            Kind::Identity => "Identity",
+        }
+    }
+
+    fn single_use(self) -> bool {
+        self == Kind::Card
+    }
+}
+
+struct Grant {
+    until: Instant,
+    uses_left: Option<u32>,
+}
+
+impl Grant {
+    fn new(single_use: bool, config: &Config) -> Self {
+        let now = Instant::now();
+        if single_use {
+            Grant {
+                until: now + CLAIM_WINDOW,
+                uses_left: Some(1),
+            }
+        } else {
+            Grant {
+                until: now + config.grant,
+                uses_left: None,
+            }
+        }
+    }
+}
+
+struct Ask {
+    title: &'static str,
+    prompt: String,
+    single_use: bool,
+    log: Value,
+}
+
 #[derive(Default)]
 struct Approvals {
-    grants: HashMap<Key, Instant>,
+    grants: HashMap<Key, Grant>,
     pending: HashMap<Key, Decision>,
+}
+
+impl Approvals {
+    fn take_grant(&mut self, key: &Key) -> bool {
+        let Some(grant) = self.grants.get_mut(key) else {
+            return false;
+        };
+        let valid = grant.until > Instant::now();
+        let used_up = match grant.uses_left.as_mut() {
+            Some(uses) if valid => {
+                *uses -= 1;
+                *uses == 0
+            }
+            _ => !valid,
+        };
+        if used_up {
+            self.grants.remove(key);
+        }
+        valid
+    }
 }
 
 struct App {
@@ -73,6 +188,8 @@ struct App {
     hark_token: String,
     allowed_hosts: [String; 2],
     approvals: Mutex<Approvals>,
+    writes: Mutex<HashMap<String, writes::PendingWrite>>,
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 fn log(fields: Value) {
@@ -109,13 +226,24 @@ struct RbwOutput {
 }
 
 async fn rbw(app: &App, args: &[&str]) -> RbwOutput {
-    let run = Command::new(&app.config.rbw)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
+    rbw_with_input(app, args, None).await
+}
+
+async fn rbw_with_input(app: &App, args: &[&str], input: Option<&str>) -> RbwOutput {
+    let run = async {
+        let mut child = Command::new(&app.config.rbw)
+            .args(args)
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            use tokio::io::AsyncWriteExt as _;
+            stdin.write_all(input.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    };
     match tokio::time::timeout(RBW_TIMEOUT, run).await {
         Ok(Ok(output)) => RbwOutput {
             ok: output.status.success(),
@@ -200,6 +328,108 @@ async fn find_entry(
     Ok(entry)
 }
 
+async fn find_named(app: &App, kind: Kind, name: Option<&str>) -> Result<Value, Response> {
+    let listed = rbw(app, &["list", "--raw"]).await;
+    let items: Vec<Value> = listed
+        .ok
+        .then(|| serde_json::from_str(&listed.stdout).ok())
+        .flatten()
+        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "rbw could not list the vault."))?;
+
+    let of_kind: Vec<&Value> = items
+        .iter()
+        .filter(|item| item["type"].as_str() == Some(kind.rbw_type()))
+        .collect();
+    let wanted = name.map(str::to_lowercase);
+    let matches: Vec<&Value> = of_kind
+        .iter()
+        .copied()
+        .filter(|item| {
+            wanted.as_deref().is_none_or(|wanted| {
+                item["name"].as_str().is_some_and(|n| n.to_lowercase() == wanted)
+            })
+        })
+        .collect();
+    let available: Vec<&Value> = of_kind.iter().map(|item| &item["name"]).collect();
+
+    let entry_id = match matches.as_slice() {
+        [only] => only["id"].as_str().unwrap_or_default(),
+        [] => {
+            return Err(reply(
+                StatusCode::NOT_FOUND,
+                json!({ "error": format!("No {} item has this name.", kind.as_str()), "available": available }),
+            ));
+        }
+        _ => {
+            return Err(reply(
+                StatusCode::CONFLICT,
+                json!({ "error": format!("Several {} items match. Send 'name' with one of these.", kind.as_str()), "available": available }),
+            ));
+        }
+    };
+
+    let fetched = rbw(app, &["get", "--raw", entry_id]).await;
+    let entry: Value = fetched
+        .ok
+        .then(|| serde_json::from_str(&fetched.stdout).ok())
+        .flatten()
+        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "rbw could not read the item."))?;
+    let shape_key = if kind == Kind::Card { "number" } else { "first_name" };
+    if entry["id"].as_str() != Some(entry_id) || entry["data"].get(shape_key).is_none() {
+        return Err(error(
+            StatusCode::BAD_GATEWAY,
+            "rbw returned a different item than the one requested.",
+        ));
+    }
+    Ok(entry)
+}
+
+fn last4(number: &str) -> String {
+    let digits: Vec<char> = number.chars().filter(char::is_ascii_digit).collect();
+    digits[digits.len().saturating_sub(4)..].iter().collect()
+}
+
+fn describe(kind: Kind, host: &str, entry: &Value, reason: &str) -> (&'static str, String) {
+    let name = entry["name"].as_str().unwrap_or("?");
+    let data = &entry["data"];
+    let text = |key: &str| data[key].as_str().filter(|value| !value.is_empty());
+    let (title, summary) = match kind {
+        Kind::Login => (
+            "Agent wants a password",
+            format!("{name} ({})", text("username").unwrap_or("no username")),
+        ),
+        Kind::Card => (
+            "Agent wants a card (one use)",
+            format!(
+                "card {name} ({} •••• {})",
+                text("brand").unwrap_or("card"),
+                last4(text("number").unwrap_or(""))
+            ),
+        ),
+        Kind::Identity => ("Agent wants identity info", format!("identity {name}")),
+    };
+    let prompt = format!("{host}: {summary}. Reason: {reason}")
+        .chars()
+        .take(240)
+        .collect();
+    (title, prompt)
+}
+
+fn release(kind: Kind, entry: &Value) -> Value {
+    let data = &entry["data"];
+    let mut released = Map::new();
+    released.insert("name".into(), entry["name"].clone());
+    let fields: &[&str] = match kind {
+        Kind::Login => &["username", "password"],
+        Kind::Card => &CARD_FIELDS,
+        Kind::Identity => &IDENTITY_FIELDS,
+    };
+    for field in fields {
+        released.insert((*field).into(), data[*field].clone());
+    }
+    Value::Object(released)
+}
+
 async fn hark(app: &App, method: Method, path: &str, body: Option<Value>) -> Result<Value, String> {
     let fail = |detail: String| format!("Hark {method} {path}: {detail}");
     let mut request = app
@@ -224,24 +454,14 @@ async fn hark(app: &App, method: Method, path: &str, body: Option<Value>) -> Res
     response.json().await.map_err(|e| fail(e.to_string()))
 }
 
-async fn ask_user(app: &App, host: &str, entry: &Value, reason: &str) -> Result<String, String> {
-    let name = entry["name"].as_str().unwrap_or("?");
-    let username = entry["data"]["username"]
-        .as_str()
-        .filter(|username| !username.is_empty())
-        .unwrap_or("no username");
-    let prompt: String = format!("{host}: {name} ({username}). Reason: {reason}")
-        .chars()
-        .take(240)
-        .collect();
-
+async fn ask_user(app: &App, ask: &Ask) -> Result<String, String> {
     let created = hark(
         app,
         Method::POST,
         "/interactions",
         Some(json!({
-            "title": "Agent wants a password",
-            "prompt": prompt,
+            "title": ask.title,
+            "prompt": ask.prompt,
             "kind": "approval",
             "presentation": "live_activity",
             "style": "signal",
@@ -277,37 +497,34 @@ async fn run_approval(
     app: Arc<App>,
     key: Key,
     decision: watch::Sender<Option<String>>,
-    entry: Value,
-    reason: String,
+    ask: Ask,
 ) {
-    let host = key.0.clone();
-    let status = ask_user(&app, &host, &entry, &reason)
-        .await
-        .unwrap_or_else(|message| {
-            log(json!({ "event": "hark_error", "host": host, "error": message }));
-            "error".into()
-        });
+    let status = ask_user(&app, &ask).await.unwrap_or_else(|message| {
+        log(json!({ "event": "hark_error", "host": key.0, "error": message }));
+        "error".into()
+    });
     {
         let mut approvals = app.approvals.lock().unwrap();
         if status == "approved" {
             let now = Instant::now();
-            approvals.grants.retain(|_, until| *until > now);
-            approvals.grants.insert(key.clone(), now + app.config.grant);
+            approvals.grants.retain(|_, grant| grant.until > now);
+            approvals
+                .grants
+                .insert(key.clone(), Grant::new(ask.single_use, &app.config));
         }
         approvals.pending.remove(&key);
     }
-    log(json!({ "event": "decision", "host": host, "entry": entry["name"], "status": status }));
+    let mut line = ask.log;
+    line["event"] = "decision".into();
+    line["status"] = status.clone().into();
+    log(line);
     decision.send_replace(Some(status));
 }
 
-async fn approval(app: &Arc<App>, key: Key, entry: &Value, reason: &str) -> Option<String> {
+async fn approval(app: &Arc<App>, key: Key, ask: Ask) -> Option<String> {
     let mut decision = {
         let mut approvals = app.approvals.lock().unwrap();
-        if approvals
-            .grants
-            .get(&key)
-            .is_some_and(|until| *until > Instant::now())
-        {
+        if approvals.take_grant(&key) {
             return Some("approved".into());
         }
         match approvals.pending.get(&key).cloned() {
@@ -315,24 +532,26 @@ async fn approval(app: &Arc<App>, key: Key, entry: &Value, reason: &str) -> Opti
             None => {
                 let (sender, receiver) = watch::channel(None);
                 approvals.pending.insert(key.clone(), receiver.clone());
-                tokio::spawn(run_approval(
-                    app.clone(),
-                    key,
-                    sender,
-                    entry.clone(),
-                    reason.to_owned(),
-                ));
+                tokio::spawn(run_approval(app.clone(), key.clone(), sender, ask));
                 receiver
             }
         }
     };
     let waited = tokio::time::timeout(app.config.wait, decision.wait_for(Option::is_some)).await;
-    waited.ok()?.ok()?.clone()
+    let status = waited.ok()?.ok()?.clone()?;
+    if status != "approved" {
+        return Some(status);
+    }
+    let claimed = app.approvals.lock().unwrap().take_grant(&key);
+    Some(if claimed { status } else { "used".into() })
 }
 
 #[derive(Deserialize)]
 struct SecretRequest {
+    #[serde(rename = "type", default)]
+    kind: Kind,
     url: Option<String>,
+    name: Option<String>,
     user: Option<String>,
     reason: Option<String>,
     #[serde(default)]
@@ -341,8 +560,12 @@ struct SecretRequest {
 
 async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let Ok(request) = serde_json::from_slice::<SecretRequest>(&body) else {
-        return error(StatusCode::BAD_REQUEST, "Send a JSON body of at most 4 KiB.");
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Send a JSON body of at most 4 KiB. 'type' is login, card, or identity.",
+        );
     };
+    let kind = request.kind;
 
     let url = request.url.as_deref().unwrap_or("").trim();
     let url = if url.contains("://") {
@@ -351,6 +574,14 @@ async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Response {
         format!("https://{url}")
     };
     let user = request.user.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    let name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    if name.is_some_and(|n| n.chars().count() > 200) {
+        return error(StatusCode::BAD_REQUEST, "'name' must be at most 200 characters.");
+    }
     let reason: String = request
         .reason
         .as_deref()
@@ -364,7 +595,7 @@ async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let Some(host) = hostname(&url).filter(|_| !reason.is_empty()) else {
         return error(
             StatusCode::BAD_REQUEST,
-            "Send 'url' (the sign-in page) and 'reason'.",
+            "Send 'url' (the page where the values go) and 'reason'.",
         );
     };
 
@@ -375,18 +606,35 @@ async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Response {
         );
     }
 
-    let entry = match find_entry(&app, &url, &host, user).await {
+    let found = match kind {
+        Kind::Login => find_entry(&app, &url, &host, user).await,
+        Kind::Card | Kind::Identity => find_named(&app, kind, name).await,
+    };
+    let entry = match found {
         Ok(entry) => entry,
         Err(response) => return response,
     };
     let entry_id = entry["id"].as_str().unwrap_or("").to_owned();
-    log(json!({ "event": "request", "host": host, "entry": entry["name"], "reason": reason }));
+    log(json!({ "event": "request", "type": kind.as_str(), "host": host, "entry": entry["name"], "reason": reason }));
 
-    match approval(&app, (host.clone(), entry_id.clone()), &entry, &reason).await {
+    let (title, prompt) = describe(kind, &host, &entry, &reason);
+    let ask = Ask {
+        title,
+        prompt,
+        single_use: kind.single_use(),
+        log: json!({ "type": kind.as_str(), "host": host, "entry": entry["name"] }),
+    };
+    match approval(&app, (host.clone(), entry_id.clone()), ask).await {
         None => {
             return reply(
                 StatusCode::ACCEPTED,
                 json!({ "status": "pending", "retry": "Send the same request again to keep waiting." }),
+            );
+        }
+        Some(status) if status == "used" => {
+            return reply(
+                StatusCode::FORBIDDEN,
+                json!({ "status": status, "error": "This one-use approval was already used. Send a new request." }),
             );
         }
         Some(status) if status != "approved" => {
@@ -398,19 +646,17 @@ async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Response {
         Some(_) => {}
     }
 
-    let data = &entry["data"];
-    let mut released = json!({
-        "name": entry["name"],
-        "username": data["username"],
-        "password": data["password"],
-    });
-    if request.totp && data["totp"].as_str().is_some_and(|t| !t.is_empty()) {
+    let mut released = release(kind, &entry);
+    if kind == Kind::Login
+        && request.totp
+        && entry["data"]["totp"].as_str().is_some_and(|t| !t.is_empty())
+    {
         let code = rbw(&app, &["code", &entry_id]).await;
         if code.ok {
             released["totp"] = code.stdout.trim().into();
         }
     }
-    log(json!({ "event": "released", "host": host, "entry": entry["name"] }));
+    log(json!({ "event": "released", "type": kind.as_str(), "host": host, "entry": entry["name"] }));
     reply(StatusCode::OK, released)
 }
 
@@ -475,12 +721,27 @@ async fn main() {
         hark,
         hark_token,
         approvals: Mutex::default(),
+        writes: Mutex::default(),
+        write_lock: tokio::sync::Mutex::new(()),
     });
+    match writes::prepare_state_dir(&app.config.state_dir) {
+        Ok(0) => {}
+        Ok(kept) => log(json!({ "event": "kept_changes", "count": kept, "hint": "Run 'agent-vault pending'." })),
+        Err(e) => {
+            eprintln!("Cannot use {}: {e}", app.config.state_dir);
+            std::process::exit(1);
+        }
+    }
+    tokio::spawn(writes::expire_loop(app.clone()));
 
     let router = Router::new()
         .route("/health", get(health))
         .route("/secret", post(secret))
         .route("/revoke", post(revoke))
+        .route("/change", post(writes::change))
+        .route("/create", post(writes::create))
+        .route("/confirm", post(writes::confirm))
+        .route("/cancel", post(writes::cancel))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "Not found.") })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(app.clone(), trusted_only))
@@ -517,5 +778,53 @@ mod tests {
         assert!(!host_matches("github.com.evil.com", "https://github.com"));
         assert!(!host_matches("github.com", "https://github.com.evil.com"));
         assert!(!host_matches("github.com", ""));
+    }
+
+    fn config() -> Config {
+        Config::from_env()
+    }
+
+    fn key() -> Key {
+        ("shop.example".into(), "id".into())
+    }
+
+    #[test]
+    fn card_grant_is_single_use() {
+        let mut approvals = Approvals::default();
+        approvals.grants.insert(key(), Grant::new(Kind::Card.single_use(), &config()));
+        assert!(approvals.take_grant(&key()));
+        assert!(!approvals.take_grant(&key()));
+    }
+
+    #[test]
+    fn login_grant_is_reusable_until_expiry() {
+        let mut approvals = Approvals::default();
+        approvals.grants.insert(key(), Grant::new(Kind::Login.single_use(), &config()));
+        assert!(approvals.take_grant(&key()));
+        assert!(approvals.take_grant(&key()));
+        approvals.grants.get_mut(&key()).unwrap().until = Instant::now();
+        assert!(!approvals.take_grant(&key()));
+        assert!(approvals.grants.is_empty());
+    }
+
+    #[test]
+    fn card_prompt_shows_only_last_four_digits() {
+        let entry = json!({ "name": "Visa", "data": { "brand": "Visa", "number": "4242 4242 4242 1234", "code": "999" } });
+        let (_, prompt) = describe(Kind::Card, "shop.example", &entry, "Pay order 12");
+        assert_eq!(prompt, "shop.example: card Visa (Visa •••• 1234). Reason: Pay order 12");
+        assert_eq!(last4("12"), "12");
+    }
+
+    #[test]
+    fn identity_release_omits_id_numbers() {
+        let entry = json!({ "name": "Me", "data": {
+            "first_name": "Hedi", "email": "h@example.com",
+            "ssn": "123-45-6789", "passport_number": "X1", "license_number": "L1"
+        }});
+        let released = release(Kind::Identity, &entry);
+        assert_eq!(released["first_name"], "Hedi");
+        for secret in ["ssn", "passport_number", "license_number"] {
+            assert!(released.get(secret).is_none(), "{secret} was released");
+        }
     }
 }

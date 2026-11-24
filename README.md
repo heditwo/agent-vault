@@ -32,13 +32,19 @@ Run `cargo test` to test the site match rules.
 
 - The broker and the vault run as a separate system user, `agent-vault`. Your agents run as `hedi`, so they cannot read the vault files, the rbw keys in memory, or the Hark token.
 - Only a person can answer a Hark prompt. The agent cannot approve its own request.
-- An approval is for one site and one vault entry, for 15 minutes.
-- The broker returns an entry only if one of its saved websites matches the requested site.
+- An approval is for one site and one vault item:
+  - Logins and identities: 15 minutes.
+  - Cards: one use. You must approve each payment.
+- For logins, the broker returns an item only if one of its saved websites matches the requested site.
+- For identities, the broker gives only the name, email, phone, and address. It never gives the SSN, passport number, or license number.
+- The phone prompt shows only the last 4 digits of a card.
+- The broker can change a login's password or save a new login, after you approve. The broker makes the password, not the agent. It saves to Bitwarden only after the agent confirms that the site accepted it. The agent cannot delete items.
 - The broker does not accept requests from web pages (`Origin` header) or requests with a foreign `Host` header.
 
 Limits:
 
 - During the 15-minute approval, any local process that asks for the same site gets the password without a new prompt.
+- Cards and identities have no saved website. The site in the request is what the agent says. The broker cannot make sure that the agent uses the card on that site. Approve only payments that you expect.
 - After the agent has the password, the agent controls where it goes. Approve only requests that you expect.
 - If an agent can use `sudo` without a password, this separation does not protect you.
 
@@ -90,23 +96,83 @@ Limits:
 | `agent-vault revoke` | Remove all approvals. The vault stays unlocked. |
 | `agent-vault status` | Show the service and vault state. |
 | `agent-vault logs` | Follow the request log (sites and reasons, never passwords). |
+| `agent-vault pending` | List password changes and new logins that were not saved to Bitwarden. |
+| `agent-vault pending show <id>` | Show one of them, with the old and new password. |
+| `agent-vault pending clear <id>` | Delete one of them after you fix it. `--all` deletes all. |
 
 ## API
 
 `POST http://127.0.0.1:8787/secret`
 
+| Field | Use |
+| --- | --- |
+| `type` | `login` (default), `card`, or `identity`. |
+| `url` | The page where the values go. Required. |
+| `reason` | A short reason. You see it on your phone. Required. |
+| `name` | Card or identity item name, not case-sensitive. Not necessary if the vault has only one item of that type. |
+| `user` | Login only: the username, when several logins match the site. |
+| `totp` | Login only: `true` to also get the one-time code. |
+
 ```json
-{ "url": "https://github.com/login", "reason": "Sign in to check Actions", "user": "optional", "totp": false }
+{ "url": "https://github.com/login", "reason": "Sign in to check Actions" }
+{ "type": "card", "name": "Visa", "url": "https://shop.example/checkout", "reason": "Pay for order 123" }
+{ "type": "identity", "url": "https://shop.example/checkout", "reason": "Fill the shipping address" }
 ```
 
 | Status | Meaning |
 | --- | --- |
-| 200 | Approved. Body: `{name, username, password, totp?}`. |
+| 200 | Approved. Body for a login: `{name, username, password, totp?}`. Card: `{name, cardholder_name, brand, number, exp_month, exp_year, code}`. Identity: `{name, title, first_name, middle_name, last_name, email, phone, address1, address2, address3, city, state, postal_code, country, username}`. |
 | 202 | Waiting for you. Send the same request again. |
-| 403 | Denied, expired, or not delivered. |
-| 404 | No entry matches the site. |
-| 409 | Several entries match. Send `user`. |
+| 403 | Denied, expired, or not delivered. `status: "used"`: the one-use card approval was already used. |
+| 404 | No item matches. For cards and identities, `available` lists the item names. |
+| 409 | Several items match. Send `user` (login) or `name` (card, identity). |
 | 503 | The vault is locked. |
+
+### Change a password or save a new login
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant B as agent-vault
+    participant H as Hark (iPhone)
+    participant S as Website
+    A->>B: POST /change {url, reason}
+    B->>H: "Agent wants to CHANGE a password"
+    H-->>B: Approve
+    B-->>A: {write_id, old_password, new_password}
+    A->>S: Fill the change-password form
+    alt The site accepted it
+        A->>B: POST /confirm {write_id}
+        B->>B: rbw edit (old password goes to the password history)
+    else The site refused it
+        A->>B: POST /cancel {write_id}
+    end
+```
+
+`POST /change` changes the password of an existing login. `POST /create` saves a new login, for example after a sign-up.
+
+| Field | Use |
+| --- | --- |
+| `url` | The site. Required. |
+| `reason` | A short reason. Required. |
+| `user` | `/change`: the username, when several logins match. `/create`: the username or email of the new account. Required for `/create`. |
+| `name` | `/create` only: the item name. Default: the site host. |
+| `length` | Password length, 12 to 128. Default: 24. |
+| `symbols` | `false` if the site does not accept symbols. Default: `true`. |
+
+Each request needs a new approval. Then:
+
+- `/change` returns `{write_id, name, username, old_password, new_password, expires_in}`.
+- `/create` returns `{write_id, name, username, password, expires_in}`.
+- `POST /confirm {"write_id": "..."}` saves to Bitwarden.
+- `POST /cancel {"write_id": "..."}` does not save.
+
+A change is not lost if something goes wrong:
+
+- The broker writes each change to `/var/lib/agent-vault/pending/` before it returns the password.
+- If the agent cancels, does not confirm within 30 minutes, or the save fails, the file stays there. You get a Hark notification without the password. Use `agent-vault pending` to see it.
+- The broker refuses a change if the item changed in Bitwarden after the request, so it does not write over your own change.
+- rbw removes note lines that start with `#` when it saves an item. The broker refuses to change such items, so you do not lose notes.
 
 ## Instructions for agents
 
@@ -120,6 +186,9 @@ Add this to `~/.config/opencode/AGENTS.md`:
 - Never call agent-vault with the shell (`curl`). Shell output goes into the conversation.
 - Give a short, true reason. The user sees it on their phone.
 - On 202, send the same request again. On 403, stop and tell the user. On 503, ask the user to run `agent-vault unlock`.
+- For payment and address forms, send `"type": "card"` or `"type": "identity"`, the checkout page URL, and `name` if several items exist. A card approval is for one use: get and fill the card in the same script, and do not ask again for the same payment.
+- Card fields are often in a payment provider iframe. Use a frame selector, for example `iframe[title*="card"] >> frame >> [name="cardnumber"]`.
+- To change a password, use `POST /change`. To save a new account after a sign-up, use `POST /create`. Never make a password yourself. Fill the form in the same script. Then send `POST /confirm` only if the site accepted the password, or `POST /cancel` if it did not. Look at the page before you decide. If you are not sure, do not confirm or cancel, and tell the user.
 
 ```js
 let res;
