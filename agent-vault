@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VAULT_USER=agent-vault
+VAULT_HOME=/var/lib/agent-vault
+PORT="${AGENT_VAULT_PORT:-8787}"
+
+as_vault() {
+  sudo -u "$VAULT_USER" env HOME="$VAULT_HOME" XDG_RUNTIME_DIR=/run/agent-vault \
+    script -qec "$(printf '%q ' "$@")" /dev/null
+}
+
+usage() {
+  cat <<EOF
+Usage: agent-vault <command>
+
+  setup [server-url]  Configure rbw for the vault user and log in to Bitwarden
+  hark-token [--paste]  Create the broker's Hark token (browser sign-in), or paste one
+  unlock              Unlock the vault (master password prompt)
+  lock                Lock the vault and remove all approvals
+  revoke              Remove all approvals, keep the vault unlocked
+  status              Show the broker and vault state
+  logs                Follow the request log
+EOF
+}
+
+case "${1:-}" in
+  setup)
+    read -rp "Bitwarden email: " email
+    as_vault rbw config set email "$email"
+    as_vault rbw config set pinentry pinentry-tty
+    as_vault rbw config set lock_timeout 43200
+    if [[ -n "${2:-}" ]]; then
+      as_vault rbw config set base_url "$2"
+    else
+      echo "Official Bitwarden server: enter your personal API key (Web vault > Settings > Security > Keys)."
+      as_vault rbw register
+    fi
+    as_vault rbw login
+    as_vault rbw sync
+    ;;
+  hark-token)
+    if [[ "${2:-}" == "--paste" ]]; then
+      read -rsp "Hark agent token (hark_...): " token
+      echo
+    else
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      HARK_CONFIG="$tmp/config.json" npx -y harkctl@0.8.2 auth login \
+        --client-name "Agent Vault" --expires-in 90d \
+        --scope notifications:send --scope interactions:create --scope interactions:read >/dev/null
+      token="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$tmp/config.json")"
+      rm -rf "$tmp"
+    fi
+    [[ "$token" == hark_* ]] || { echo "The token must start with hark_" >&2; exit 1; }
+    printf '%s\n' "$token" | sudo install -m600 -o "$VAULT_USER" -g "$VAULT_USER" /dev/stdin /etc/agent-vault/hark-token
+    sudo systemctl restart agent-vault
+    echo "Saved. The broker restarted."
+    ;;
+  unlock)
+    as_vault rbw unlock
+    ;;
+  lock)
+    curl -fsS -X POST "http://127.0.0.1:$PORT/revoke" >/dev/null || true
+    as_vault rbw lock
+    ;;
+  revoke)
+    curl -fsS -X POST "http://127.0.0.1:$PORT/revoke"
+    echo
+    ;;
+  status)
+    systemctl is-active agent-vault || true
+    curl -fsS "http://127.0.0.1:$PORT/health" || echo "The broker does not answer."
+    echo
+    ;;
+  logs)
+    journalctl -u agent-vault -f -o cat
+    ;;
+  *)
+    usage
+    ;;
+esac

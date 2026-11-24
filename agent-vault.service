@@ -1,0 +1,19 @@
+[Unit]
+Description=Agent Vault: password broker with Hark approval
+After=network-online.target systemd-tmpfiles-setup.service
+Wants=network-online.target
+
+[Service]
+User=agent-vault
+Group=agent-vault
+Environment=HOME=/var/lib/agent-vault
+Environment=XDG_RUNTIME_DIR=/run/agent-vault
+ExecStart=/usr/bin/python3 /usr/local/lib/agent-vault/agent-vault.py
+Restart=on-failure
+KillMode=process
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
