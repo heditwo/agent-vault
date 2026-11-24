@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::{process::Command, sync::watch};
 
+mod mcp;
 mod writes;
 
 const MAX_BODY_BYTES: usize = 4096;
@@ -206,16 +207,27 @@ fn log(fields: Value) {
     println!("{}", Value::Object(line));
 }
 
-fn reply(status: StatusCode, body: Value) -> Response {
-    (
-        status,
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(body),
-    )
-        .into_response()
+pub struct Reply {
+    status: StatusCode,
+    body: Value,
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
+impl IntoResponse for Reply {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(self.body),
+        )
+            .into_response()
+    }
+}
+
+fn reply(status: StatusCode, body: Value) -> Reply {
+    Reply { status, body }
+}
+
+fn error(status: StatusCode, message: &str) -> Reply {
     reply(status, json!({ "error": message }))
 }
 
@@ -293,7 +305,7 @@ async fn find_entry(
     url: &str,
     host: &str,
     user: Option<&str>,
-) -> Result<Value, Response> {
+) -> Result<Value, Reply> {
     let mut args = vec!["get", "--raw", url];
     args.extend(user);
     let output = rbw(app, &args).await;
@@ -328,7 +340,7 @@ async fn find_entry(
     Ok(entry)
 }
 
-async fn find_named(app: &App, kind: Kind, name: Option<&str>) -> Result<Value, Response> {
+async fn find_named(app: &App, kind: Kind, name: Option<&str>) -> Result<Value, Reply> {
     let listed = rbw(app, &["list", "--raw"]).await;
     let items: Vec<Value> = listed
         .ok
@@ -558,7 +570,7 @@ struct SecretRequest {
     totp: bool,
 }
 
-async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Response {
+async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     let Ok(request) = serde_json::from_slice::<SecretRequest>(&body) else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -660,13 +672,13 @@ async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Response {
     reply(StatusCode::OK, released)
 }
 
-async fn revoke(State(app): State<Arc<App>>) -> Response {
+async fn revoke(State(app): State<Arc<App>>) -> Reply {
     app.approvals.lock().unwrap().grants.clear();
     log(json!({ "event": "revoke_all" }));
     reply(StatusCode::OK, json!({ "ok": true }))
 }
 
-async fn health(State(app): State<Arc<App>>) -> Response {
+async fn health(State(app): State<Arc<App>>) -> Reply {
     reply(
         StatusCode::OK,
         json!({ "ok": true, "unlocked": vault_unlocked(&app).await }),
@@ -683,7 +695,8 @@ async fn trusted_only(State(app): State<Arc<App>>, request: Request, next: Next)
         return error(
             StatusCode::FORBIDDEN,
             "Requests from web pages are not accepted.",
-        );
+        )
+        .into_response();
     }
     next.run(request).await
 }
@@ -734,7 +747,18 @@ async fn main() {
     }
     tokio::spawn(writes::expire_loop(app.clone()));
 
+    let stop = tokio_util::sync::CancellationToken::new();
+    let mcp_app = app.clone();
+    let mcp_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        move || Ok(mcp::VaultMcp::new(mcp_app.clone())),
+        Arc::new(rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default()),
+        rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+            .with_max_request_body_bytes(MAX_BODY_BYTES * 4)
+            .with_cancellation_token(stop.child_token()),
+    );
+
     let router = Router::new()
+        .nest_service("/mcp", mcp_service)
         .route("/health", get(health))
         .route("/secret", post(secret))
         .route("/revoke", post(revoke))
@@ -755,7 +779,10 @@ async fn main() {
         });
     log(json!({ "event": "listening", "port": port, "grant_seconds": app.config.grant.as_secs() }));
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            stop.cancel();
+        })
         .await
         .expect("server");
 }

@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Runs as root through a NOPASSWD sudo rule. Agents can start it, but only a
+# phone approval installs anything, and it never runs agent-controlled code as root.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin LC_ALL=C
+
+[[ $EUID -eq 0 ]] || { echo "Run: sudo agent-vault-deploy" >&2; exit 1; }
+[[ $# -eq 0 ]] || { echo "agent-vault-deploy takes no arguments." >&2; exit 2; }
+
+source /etc/agent-vault-deploy.conf
+: "${REPO:?}" "${REPO_USER:?}"
+
+BUILD_USER=agent-vault-build
+BUILD_HOME=/var/lib/agent-vault-build
+STATE=/var/lib/agent-vault-deploy
+INSTALLED_BIN=/usr/local/lib/agent-vault/agent-vaultd
+HARK_API=https://hark.fyi/api/agent
+HARK_TOKEN_FILE=/etc/agent-vault/hark-token
+PROMPT_SECONDS=300
+
+exec 9>/run/agent-vault-deploy.lock
+flock -n 9 || { echo "Another deploy is running." >&2; exit 1; }
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"; pkill -KILL -u "$BUILD_USER" 2>/dev/null || true' EXIT
+
+as_build() {
+  runuser -u "$BUILD_USER" -- env -i HOME="$BUILD_HOME" PATH=/usr/bin:/bin LC_ALL=C \
+    CARGO_HOME="$BUILD_HOME/cargo" CARGO_TARGET_DIR="$BUILD_HOME/target" "$@"
+}
+
+echo "Reading the last commit of $REPO..."
+repo_home="$(getent passwd "$REPO_USER" | cut -d: -f6)"
+runuser -u "$REPO_USER" -- env -i HOME="$repo_home" PATH=/usr/bin:/bin LC_ALL=C \
+  git -C "$REPO" bundle create - HEAD >"$work/repo.bundle" 2>/dev/null
+commit="$(head -c 4096 "$work/repo.bundle" | grep -a -m1 -E '^[0-9a-f]{40} HEAD$' | cut -d' ' -f1 || true)"
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "Could not read the commit." >&2; exit 1; }
+short="${commit:0:7}"
+installed="$(cat "$STATE/installed-commit" 2>/dev/null || true)"
+if [[ "$commit" == "$installed" ]]; then
+  echo "Commit $short is already installed."
+  exit 0
+fi
+
+install -m644 -o "$BUILD_USER" "$work/repo.bundle" "$BUILD_HOME/repo.bundle"
+[[ -d "$BUILD_HOME/src/.git" ]] || as_build git init -q "$BUILD_HOME/src"
+as_build git -C "$BUILD_HOME/src" fetch -q --no-tags "$BUILD_HOME/repo.bundle" "+HEAD:refs/deploy/candidate"
+as_build git -C "$BUILD_HOME/src" -c advice.detachedHead=false checkout -q --force "$commit"
+as_build git -C "$BUILD_HOME/src" clean -qfdx
+
+subject="$(as_build git -C "$BUILD_HOME/src" log -1 --format=%s "$commit" | cut -c1-80)"
+if [[ -n "$installed" ]] && as_build git -C "$BUILD_HOME/src" cat-file -e "$installed^{commit}" 2>/dev/null; then
+  changes="$(as_build git -C "$BUILD_HOME/src" diff --shortstat "$installed" "$commit" | sed 's/^ //')"
+  changed_files="$(as_build git -C "$BUILD_HOME/src" diff --name-only "$installed" "$commit")"
+  since="since ${installed:0:7}"
+else
+  changes="first deploy"
+  changed_files=""
+  since=""
+fi
+
+echo "Building $short: $subject"
+as_build cargo build --release --locked --manifest-path "$BUILD_HOME/src/Cargo.toml" >"$work/build.log" 2>&1 || {
+  tail -20 "$work/build.log" >&2
+  echo "The build failed. Nothing was installed." >&2
+  exit 1
+}
+pkill -KILL -u "$BUILD_USER" 2>/dev/null || true
+install -m755 "$BUILD_HOME/target/release/agent-vaultd" "$work/agent-vaultd"
+digest="$(sha256sum "$work/agent-vaultd" | cut -c1-12)"
+
+hark() {
+  local method="$1" path="$2" body="${3:-}"
+  curl -fsS --max-time 40 -X "$method" "$HARK_API$path" \
+    -A "agent-vault-deploy/1.0" \
+    -H "Authorization: Bearer $(cat "$HARK_TOKEN_FILE")" \
+    -H "Content-Type: application/json" \
+    ${body:+--data "$body"}
+}
+
+prompt="Commit $short \"$subject\". $changes $since. Binary $digest."
+request="$(jq -n --arg prompt "${prompt:0:240}" --argjson expires "$PROMPT_SECONDS" '{
+  title: "INSTALL new agent-vault code?", prompt: $prompt, kind: "approval",
+  presentation: "live_activity", style: "shell",
+  primaryLabel: "Install", secondaryLabel: "Deny", expiresInSeconds: $expires }')"
+echo "Waiting for approval on the phone: $prompt"
+created="$(hark POST /interactions "$request")"
+id="$(jq -r '.interaction.id' <<<"$created")"
+[[ "$(jq -r '.accepted' <<<"$created")" != "0" ]] || { echo "The prompt did not reach a phone. Nothing was installed." >&2; exit 1; }
+
+status=pending
+deadline=$((SECONDS + PROMPT_SECONDS + 10))
+while [[ "$status" == pending && $SECONDS -lt $deadline ]]; do
+  status="$(hark GET "/interactions/$id/wait?timeout=25" | jq -r '.interaction.status')"
+done
+if [[ "$status" != approved ]]; then
+  echo "Not approved ($status). Nothing was installed."
+  exit 1
+fi
+
+echo "Approved. Installing $short..."
+install -d -m700 "$STATE"
+cp -p "$INSTALLED_BIN" "$STATE/agent-vaultd.previous"
+install -m755 -o root -g root "$work/agent-vaultd" "$INSTALLED_BIN"
+systemctl restart agent-vault
+
+healthy=false
+for _ in $(seq 20); do
+  sleep 0.5
+  if curl -fsS --max-time 2 http://127.0.0.1:8787/health >/dev/null 2>&1; then
+    healthy=true
+    break
+  fi
+done
+if ! $healthy; then
+  install -m755 -o root -g root "$STATE/agent-vaultd.previous" "$INSTALLED_BIN"
+  systemctl restart agent-vault
+  echo "The new broker did not start. The previous version is back." >&2
+  exit 1
+fi
+
+echo "$commit" >"$STATE/installed-commit"
+echo "Installed $short. The broker restarted."
+
+other="$(grep -vE '^(src/|Cargo\.(toml|lock)$|README\.md$|\.gitignore$)' <<<"$changed_files" || true)"
+if [[ -n "$other" ]]; then
+  echo "These files changed but deploy does not install them. Run install.sh over SSH:"
+  sed 's/^/  /' <<<"$other"
+fi

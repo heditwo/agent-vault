@@ -105,7 +105,7 @@ fn has_lossy_notes(notes: Option<&str>) -> bool {
     })
 }
 
-async fn generate(app: &App, length: u32, symbols: bool) -> Result<String, Response> {
+async fn generate(app: &App, length: u32, symbols: bool) -> Result<String, Reply> {
     let length = length.to_string();
     let mut args = vec!["generate", length.as_str()];
     if !symbols {
@@ -128,7 +128,7 @@ struct Checked {
     length: u32,
 }
 
-fn check(request: &WriteRequest) -> Result<Checked, Response> {
+fn check(request: &WriteRequest) -> Result<Checked, Reply> {
     let raw = request.url.as_deref().unwrap_or("").trim();
     let url = if raw.contains("://") { raw.to_owned() } else { format!("https://{raw}") };
     let reason = sanitize_reason(request.reason.as_deref());
@@ -172,14 +172,14 @@ fn open_write_for(app: &App, op: Op, host: &str, target: &str) -> Option<String>
         .map(|w| w.id.clone())
 }
 
-fn busy(id: String) -> Response {
+fn busy(id: String) -> Reply {
     reply(
         StatusCode::CONFLICT,
         json!({ "error": "A change for this item waits for confirm or cancel.", "write_id": id }),
     )
 }
 
-async fn approve_write(app: &Arc<App>, key: Key, ask: Ask) -> Result<(), Response> {
+async fn approve_write(app: &Arc<App>, key: Key, ask: Ask) -> Result<(), Reply> {
     match approval(app, key, ask).await {
         None => Err(reply(
             StatusCode::ACCEPTED,
@@ -197,7 +197,7 @@ async fn approve_write(app: &Arc<App>, key: Key, ask: Ask) -> Result<(), Respons
     }
 }
 
-fn store(app: &App, write: PendingWrite) -> Result<(), Response> {
+fn store(app: &App, write: PendingWrite) -> Result<(), Reply> {
     save_file(app, &write).map_err(|e| {
         log(json!({ "event": "state_error", "error": e.to_string() }));
         error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the pending change.")
@@ -206,7 +206,7 @@ fn store(app: &App, write: PendingWrite) -> Result<(), Response> {
     Ok(())
 }
 
-pub async fn change(State(app): State<Arc<App>>, body: Bytes) -> Response {
+pub async fn change(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     let Ok(request) = serde_json::from_slice::<WriteRequest>(&body) else {
         return error(StatusCode::BAD_REQUEST, "Send a JSON body of at most 4 KiB.");
     };
@@ -284,12 +284,12 @@ pub async fn change(State(app): State<Arc<App>>, body: Bytes) -> Response {
             "old_password": old_password,
             "new_password": new_password,
             "expires_in": app.config.write_timeout.as_secs(),
-            "next": "Fill the site's change-password form, then POST /confirm or /cancel with write_id.",
+            "next": "Fill the site's change-password form, then confirm (only if the site accepted it) or cancel with write_id.",
         }),
     )
 }
 
-pub async fn create(State(app): State<Arc<App>>, body: Bytes) -> Response {
+pub async fn create(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     let Ok(request) = serde_json::from_slice::<WriteRequest>(&body) else {
         return error(StatusCode::BAD_REQUEST, "Send a JSON body of at most 4 KiB.");
     };
@@ -368,12 +368,12 @@ pub async fn create(State(app): State<Arc<App>>, body: Bytes) -> Response {
             "username": user,
             "password": password,
             "expires_in": app.config.write_timeout.as_secs(),
-            "next": "Fill the site's sign-up form, then POST /confirm or /cancel with write_id.",
+            "next": "Fill the site's sign-up form, then confirm (only if the site accepted it) or cancel with write_id.",
         }),
     )
 }
 
-fn take_open(app: &App, id: &str) -> Result<PendingWrite, Response> {
+fn take_open(app: &App, id: &str) -> Result<PendingWrite, Reply> {
     let mut writes = app.writes.lock().unwrap();
     match writes.get(id) {
         Some(write) if write.expires > Instant::now() => Ok(writes.remove(id).unwrap()),
@@ -426,7 +426,7 @@ async fn save_to_vault(app: &App, write: &PendingWrite) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn confirm(State(app): State<Arc<App>>, body: Bytes) -> Response {
+pub async fn confirm(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     let Ok(WriteId { write_id }) = serde_json::from_slice(&body) else {
         return error(StatusCode::BAD_REQUEST, "Send 'write_id'.");
     };
@@ -455,7 +455,7 @@ pub async fn confirm(State(app): State<Arc<App>>, body: Bytes) -> Response {
     }
 }
 
-pub async fn cancel(State(app): State<Arc<App>>, body: Bytes) -> Response {
+pub async fn cancel(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     let Ok(WriteId { write_id }) = serde_json::from_slice(&body) else {
         return error(StatusCode::BAD_REQUEST, "Send 'write_id'.");
     };

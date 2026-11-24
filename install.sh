@@ -4,21 +4,42 @@ cd "$(dirname "$0")"
 
 if [[ $EUID -ne 0 ]]; then
   cargo build --release --locked
-  exec sudo "$0" "$@"
+  commit=""
+  [[ -z "$(git status --porcelain)" ]] && commit="$(git rev-parse HEAD)"
+  exec sudo "$0" --commit "$commit"
 fi
+[[ "${1:-}" == --commit ]] && commit="${2:-}" || commit=""
+repo_user="${SUDO_USER:?Run install.sh as your user, not as root}"
 
-pacman -S --needed --noconfirm rbw pinentry util-linux jq
+pacman -S --needed --noconfirm rbw pinentry util-linux jq git curl
 
-if ! id agent-vault &>/dev/null; then
-  useradd --system --home-dir /var/lib/agent-vault --create-home --shell /usr/bin/nologin agent-vault
-fi
-chmod 700 /var/lib/agent-vault
+for user in agent-vault agent-vault-build; do
+  if ! id "$user" &>/dev/null; then
+    useradd --system --home-dir "/var/lib/$user" --create-home --shell /usr/bin/nologin "$user"
+  fi
+  chmod 700 "/var/lib/$user"
+done
 
 install -Dm755 target/release/agent-vaultd /usr/local/lib/agent-vault/agent-vaultd
 rm -f /usr/local/lib/agent-vault/agent-vault.py
 install -Dm755 agent-vault /usr/local/bin/agent-vault
 install -d -m700 -o agent-vault -g agent-vault /etc/agent-vault
 install -d -m700 -o agent-vault -g agent-vault /var/lib/agent-vault/pending
+
+install -Dm755 -o root -g root agent-vault-deploy /usr/local/sbin/agent-vault-deploy
+printf 'REPO=%q\nREPO_USER=%q\n' "$PWD" "$repo_user" >/etc/agent-vault-deploy.conf
+chmod 644 /etc/agent-vault-deploy.conf
+install -d -m700 /var/lib/agent-vault-deploy
+if [[ -n "$commit" ]]; then
+  echo "$commit" >/var/lib/agent-vault-deploy/installed-commit
+else
+  rm -f /var/lib/agent-vault-deploy/installed-commit
+fi
+rule="$(mktemp)"
+echo "$repo_user ALL=(root) NOPASSWD: /usr/local/sbin/agent-vault-deploy \"\"" >"$rule"
+visudo -cqf "$rule"
+install -m440 -o root -g root "$rule" /etc/sudoers.d/agent-vault-deploy
+rm -f "$rule"
 
 echo "d /run/agent-vault 0700 agent-vault agent-vault -" >/etc/tmpfiles.d/agent-vault.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/agent-vault.conf

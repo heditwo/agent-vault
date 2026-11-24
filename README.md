@@ -22,9 +22,12 @@ sequenceDiagram
 | Path | Contents |
 | --- | --- |
 | `src/main.rs` | The broker (`agent-vaultd`): Rust, axum, one thread. |
+| `src/writes.rs` | Password changes and new logins. |
+| `src/mcp.rs` | The MCP server (`/mcp`). |
 | `agent-vault` | The command to set up, unlock, lock, and read logs. |
 | `agent-vault.service` | The systemd service. It runs as the user `agent-vault`. |
 | `install.sh` | Builds the broker and installs all the files. |
+| `agent-vault-deploy` | Builds and installs a new broker after a phone approval. |
 
 Run `cargo test` to test the site match rules.
 
@@ -86,6 +89,25 @@ Limits:
    ```
 
    The vault stays unlocked for 12 hours. Unlock it again after a reboot.
+
+## Deploy from the phone
+
+After the first install, an agent can install a new version of the broker without SSH:
+
+```sh
+sudo agent-vault-deploy
+```
+
+`install.sh` adds a sudo rule that lets your user run this one command without a password, with no arguments.
+
+1. The command reads the last commit of the repository. It does not use uncommitted changes.
+2. It builds that commit as the system user `agent-vault-build`. Your user cannot change the build result. The build never runs as root.
+3. It sends a prompt to your phone: "INSTALL new agent-vault code?", with the commit, its message, the size of the change, and the binary hash.
+4. Only if you approve, it installs the broker binary and restarts the service. If the new broker does not start, it puts the previous version back.
+
+The deploy installs only the broker binary (`agent-vaultd`). Changes to `agent-vault`, `agent-vault.service`, `install.sh`, or `agent-vault-deploy` need `install.sh` over SSH. The deploy prints a list when such files changed. This keeps an agent from using a deploy to change how the service runs, or to change the command where you type your master password.
+
+When you approve, you approve a commit, not code you read. The commit message comes from the agent. Approve only when you expect a deploy.
 
 ## Commands
 
@@ -174,7 +196,44 @@ A change is not lost if something goes wrong:
 - The broker refuses a change if the item changed in Bitwarden after the request, so it does not write over your own change.
 - rbw removes note lines that start with `#` when it saves an item. The broker refuses to change such items, so you do not lose notes.
 
+## MCP server
+
+The broker is also an MCP server, at `http://127.0.0.1:8787/mcp` (Streamable HTTP). It uses the same approvals and rules as the HTTP API. Each tool waits until you answer on your phone, so the agent does not need a retry loop.
+
+| Tool | Secret | Action |
+| --- | --- | --- |
+| `get_login` | Yes | Username, password, and optional TOTP for a site. |
+| `get_card` | Yes | A card, for one use. |
+| `get_identity` | Yes | Name, email, phone, and address. |
+| `change_password` | Yes | Start a password change. Returns `write_id`. |
+| `save_new_login` | Yes | Start saving a new login. Returns `write_id`. |
+| `confirm_write` | No | Save the change to Bitwarden. |
+| `cancel_write` | No | Do not save the change. |
+| `status` | No | Shows if the vault is unlocked. |
+| `revoke_approvals` | No | Removes all approvals. |
+
+Each result has `ok`. If `ok` is `false`, the result also has `status` (the HTTP status code) and `error`.
+
+Add it to OpenCode in `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "vault": { "type": "remote", "url": "http://127.0.0.1:8787/mcp", "oauth": false, "codemode": true }
+    }
+  }
+}
+```
+
+The server sends its rules as MCP instructions, and OpenCode adds them to the system prompt.
+
+Use the MCP server only with a client that runs tools inside scripts, such as OpenCode with Code Mode (`"codemode": true`). Most other clients put a tool result directly into the model context. With such a client, the secret tools send your passwords to the model.
+
 ## Instructions for agents
+
+Use these instructions with the HTTP API. With the MCP server, the server instructions replace them.
+
 
 Add this to `~/.config/opencode/AGENTS.md`:
 

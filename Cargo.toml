@@ -12,9 +12,12 @@ path = "src/main.rs"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 humantime = "2.4.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
+rmcp = { version = "3.11.0", features = ["server", "macros", "transport-streamable-http-server"] }
+schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 tokio = { version = "1.54.1", features = ["rt", "macros", "net", "process", "signal", "sync", "time"] }
+tokio-util = "0.7"
 url = "2.5.9"
 
 [profile.release]
