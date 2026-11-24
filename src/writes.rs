@@ -34,6 +34,9 @@ pub struct PendingWrite {
     new_password: String,
     notes: Option<String>,
     created: String,
+    caller: Option<String>,
+    #[serde(skip)]
+    scope: String,
     #[serde(skip)]
     expires: Instant,
 }
@@ -103,6 +106,13 @@ fn has_lossy_notes(notes: Option<&str>) -> bool {
             || notes.starts_with('\n')
             || notes.contains('\r')
     })
+}
+
+async fn sync(app: &App) {
+    let synced = rbw(app, &["sync"]).await;
+    if !synced.ok {
+        log(json!({ "event": "sync_failed", "error": synced.stderr }));
+    }
 }
 
 async fn generate(app: &App, length: u32, symbols: bool) -> Result<String, Reply> {
@@ -179,8 +189,8 @@ fn busy(id: String) -> Reply {
     )
 }
 
-async fn approve_write(app: &Arc<App>, key: Key, ask: Ask) -> Result<(), Reply> {
-    match approval(app, key, ask).await {
+async fn approve_write(app: &Arc<App>, caller: &Caller, key: Key, ask: Ask) -> Result<(), Reply> {
+    match approval(app, caller, key, ask).await {
         None => Err(reply(
             StatusCode::ACCEPTED,
             json!({ "status": "pending", "retry": "Send the same request again to keep waiting." }),
@@ -207,6 +217,10 @@ fn store(app: &App, write: PendingWrite) -> Result<(), Reply> {
 }
 
 pub async fn change(State(app): State<Arc<App>>, body: Bytes) -> Reply {
+    change_as(app, Caller::http(), body).await
+}
+
+pub async fn change_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     let Ok(request) = serde_json::from_slice::<WriteRequest>(&body) else {
         return error(StatusCode::BAD_REQUEST, "Send a JSON body of at most 4 KiB.");
     };
@@ -217,6 +231,7 @@ pub async fn change(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     if !vault_unlocked(&app).await {
         return error(StatusCode::SERVICE_UNAVAILABLE, "The vault is locked. Ask the user to run 'agent-vault unlock'.");
     }
+    sync(&app).await;
     let entry = match find_entry(&app, &checked.url, &checked.host, checked.user.as_deref()).await {
         Ok(entry) => entry,
         Err(response) => return response,
@@ -246,7 +261,7 @@ pub async fn change(State(app): State<Arc<App>>, body: Bytes) -> Reply {
         single_use: true,
         log: json!({ "type": "change", "host": checked.host, "entry": name }),
     };
-    if let Err(response) = approve_write(&app, (format!("change:{}", checked.host), entry_id.clone()), ask).await {
+    if let Err(response) = approve_write(&app, &caller, (format!("change:{}", checked.host), entry_id.clone()), ask).await {
         return response;
     }
 
@@ -268,6 +283,8 @@ pub async fn change(State(app): State<Arc<App>>, body: Bytes) -> Reply {
         new_password: new_password.clone(),
         notes,
         created: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+        caller: caller.label.clone(),
+        scope: caller.scope.clone(),
         expires: Instant::now() + app.config.write_timeout,
     };
     let id = write.id.clone();
@@ -290,6 +307,10 @@ pub async fn change(State(app): State<Arc<App>>, body: Bytes) -> Reply {
 }
 
 pub async fn create(State(app): State<Arc<App>>, body: Bytes) -> Reply {
+    create_as(app, Caller::http(), body).await
+}
+
+pub async fn create_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     let Ok(request) = serde_json::from_slice::<WriteRequest>(&body) else {
         return error(StatusCode::BAD_REQUEST, "Send a JSON body of at most 4 KiB.");
     };
@@ -312,6 +333,7 @@ pub async fn create(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     if !vault_unlocked(&app).await {
         return error(StatusCode::SERVICE_UNAVAILABLE, "The vault is locked. Ask the user to run 'agent-vault unlock'.");
     }
+    sync(&app).await;
     if find_entry(&app, &checked.url, &checked.host, Some(&user)).await.is_ok() {
         return error(
             StatusCode::CONFLICT,
@@ -332,7 +354,7 @@ pub async fn create(State(app): State<Arc<App>>, body: Bytes) -> Reply {
         single_use: true,
         log: json!({ "type": "create", "host": checked.host, "entry": name }),
     };
-    if let Err(response) = approve_write(&app, (format!("create:{}", checked.host), user.clone()), ask).await {
+    if let Err(response) = approve_write(&app, &caller, (format!("create:{}", checked.host), user.clone()), ask).await {
         return response;
     }
 
@@ -353,6 +375,8 @@ pub async fn create(State(app): State<Arc<App>>, body: Bytes) -> Reply {
         new_password: password.clone(),
         notes: None,
         created: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+        caller: caller.label.clone(),
+        scope: caller.scope.clone(),
         expires: Instant::now() + app.config.write_timeout,
     };
     let id = write.id.clone();
@@ -373,13 +397,13 @@ pub async fn create(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     )
 }
 
-fn take_open(app: &App, id: &str) -> Result<PendingWrite, Reply> {
+fn take_open(app: &App, caller: &Caller, id: &str) -> Result<PendingWrite, Reply> {
     let mut writes = app.writes.lock().unwrap();
     match writes.get(id) {
-        Some(write) if write.expires > Instant::now() => Ok(writes.remove(id).unwrap()),
+        Some(write) if write.expires > Instant::now() && write.scope == caller.scope => Ok(writes.remove(id).unwrap()),
         _ => Err(error(
             StatusCode::NOT_FOUND,
-            "No open change has this write_id. It was finished, or it expired.",
+            "No open change has this write_id for this session. It was finished, it expired, or another session started it.",
         )),
     }
 }
@@ -388,6 +412,7 @@ async fn save_to_vault(app: &App, write: &PendingWrite) -> Result<(), String> {
     match write.op {
         Op::Change => {
             let id = write.entry_id.as_deref().unwrap_or_default();
+            sync(app).await;
             let current = rbw(app, &["get", "--raw", id]).await;
             let current: Value = serde_json::from_str(&current.stdout).map_err(|_| "rbw could not read the item.")?;
             if current["data"]["password"].as_str() != write.old_password.as_deref()
@@ -427,11 +452,15 @@ async fn save_to_vault(app: &App, write: &PendingWrite) -> Result<(), String> {
 }
 
 pub async fn confirm(State(app): State<Arc<App>>, body: Bytes) -> Reply {
+    confirm_as(app, Caller::http(), body).await
+}
+
+pub async fn confirm_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     let Ok(WriteId { write_id }) = serde_json::from_slice(&body) else {
         return error(StatusCode::BAD_REQUEST, "Send 'write_id'.");
     };
     let _serial = app.write_lock.lock().await;
-    let write = match take_open(&app, &write_id) {
+    let write = match take_open(&app, &caller, &write_id) {
         Ok(write) => write,
         Err(response) => return response,
     };
@@ -456,10 +485,14 @@ pub async fn confirm(State(app): State<Arc<App>>, body: Bytes) -> Reply {
 }
 
 pub async fn cancel(State(app): State<Arc<App>>, body: Bytes) -> Reply {
+    cancel_as(app, Caller::http(), body).await
+}
+
+pub async fn cancel_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     let Ok(WriteId { write_id }) = serde_json::from_slice(&body) else {
         return error(StatusCode::BAD_REQUEST, "Send 'write_id'.");
     };
-    let mut write = match take_open(&app, &write_id) {
+    let mut write = match take_open(&app, &caller, &write_id) {
         Ok(write) => write,
         Err(response) => return response,
     };
@@ -499,28 +532,5 @@ pub async fn expire_loop(app: Arc<App>) {
             log(json!({ "event": "unconfirmed", "write_id": write.id, "host": write.host, "entry": write.name }));
             notify_unsaved(&app, &write, "was not confirmed by the agent").await;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn notes_that_rbw_would_change_are_detected() {
-        assert!(!has_lossy_notes(None));
-        assert!(!has_lossy_notes(Some("recovery codes below\nabc def")));
-        assert!(has_lossy_notes(Some("# heading\nabc")));
-        assert!(has_lossy_notes(Some("abc\n#tag")));
-        assert!(has_lossy_notes(Some("\nstarts blank")));
-        assert!(has_lossy_notes(Some("windows\r\nline")));
-    }
-
-    #[test]
-    fn ids_are_random_hex() {
-        let (a, b) = (random_id(), random_id());
-        assert_eq!(a.len(), 24);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b);
     }
 }

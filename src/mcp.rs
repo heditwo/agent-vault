@@ -1,7 +1,8 @@
 use rmcp::{
-    ServerHandler,
+    RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
+    service::RequestContext,
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
@@ -93,6 +94,7 @@ pub struct WriteParams {
 #[derive(Clone)]
 pub struct VaultMcp {
     app: Arc<App>,
+    project: Arc<tokio::sync::OnceCell<Option<String>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -100,18 +102,77 @@ impl VaultMcp {
     pub fn new(app: Arc<App>) -> Self {
         Self {
             app,
+            project: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
 
-    async fn until_answered<F, Fut>(&self, body: Value, handler: F) -> CallToolResult
+    // Roots is deprecated in the newest MCP revision, but OpenCode's default (legacy) protocol
+    // still sends it, and it is the only way to learn which project an agent works in.
+    #[allow(deprecated)]
+    async fn project(&self, context: &RequestContext<RoleServer>) -> Option<String> {
+        self.project
+            .get_or_init(|| async {
+                let supports_roots = context
+                    .peer
+                    .peer_info()
+                    .is_some_and(|info| info.capabilities.roots.is_some());
+                if !supports_roots {
+                    return None;
+                }
+                let roots = tokio::time::timeout(Duration::from_secs(3), context.peer.list_roots())
+                    .await
+                    .ok()?
+                    .ok()?;
+                let uri = &roots.roots.first()?.uri;
+                let path = uri.strip_prefix("file://").unwrap_or(uri);
+                path.trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .map(|name| name.chars().take(40).collect())
+            })
+            .await
+            .clone()
+    }
+
+    async fn caller(&self, context: &RequestContext<RoleServer>) -> Caller {
+        let session = context
+            .meta
+            .get("ai.opencode/sessionID")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let project = self.project(context).await;
+        let short = session.as_deref().map(|id| {
+            let tail: String = id.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+            format!("…{tail}")
+        });
+        let label = match (project, short) {
+            (Some(project), Some(short)) => format!("{project} {short}"),
+            (Some(project), None) => project,
+            (None, Some(short)) => format!("session {short}"),
+            (None, None) => "unknown agent".into(),
+        };
+        Caller {
+            scope: session.map_or_else(|| "mcp".into(), |id| format!("session:{id}")),
+            label: Some(label),
+        }
+    }
+
+    async fn until_answered<F, Fut>(
+        &self,
+        context: RequestContext<RoleServer>,
+        body: Value,
+        handler: F,
+    ) -> CallToolResult
     where
-        F: Fn(State<Arc<App>>, Bytes) -> Fut,
+        F: Fn(Arc<App>, Caller, Bytes) -> Fut,
         Fut: std::future::Future<Output = Reply>,
     {
+        let caller = self.caller(&context).await;
         let bytes = Bytes::from(body.to_string());
         let reply = loop {
-            let reply = handler(State(self.app.clone()), bytes.clone()).await;
+            let reply = handler(self.app.clone(), caller.clone(), bytes.clone()).await;
             if reply.status != StatusCode::ACCEPTED {
                 break reply;
             }
@@ -147,41 +208,41 @@ fn with_type(params: &impl Serialize, kind: &str) -> Value {
 #[tool_router]
 impl VaultMcp {
     #[tool(description = "Get the username and password (and optionally the TOTP code) of a login for a site, after the user approves on their phone. Approval lasts 15 minutes for that site and login. Secret: call only inside an execute script and never return the values.")]
-    async fn get_login(&self, Parameters(params): Parameters<LoginParams>) -> CallToolResult {
-        self.until_answered(with_type(&params, "login"), secret).await
+    async fn get_login(&self, Parameters(params): Parameters<LoginParams>, context: RequestContext<RoleServer>) -> CallToolResult {
+        self.until_answered(context, with_type(&params, "login"), secret_as).await
     }
 
     #[tool(description = "Get a payment card (cardholder_name, brand, number, exp_month, exp_year, code) after the user approves on their phone. Each approval is for one use. Secret: call only inside an execute script and never return the values.")]
-    async fn get_card(&self, Parameters(params): Parameters<ItemParams>) -> CallToolResult {
-        self.until_answered(with_type(&params, "card"), secret).await
+    async fn get_card(&self, Parameters(params): Parameters<ItemParams>, context: RequestContext<RoleServer>) -> CallToolResult {
+        self.until_answered(context, with_type(&params, "card"), secret_as).await
     }
 
     #[tool(description = "Get identity details (name, email, phone, address; never ID numbers) after the user approves on their phone. Approval lasts 15 minutes for that site. Private: call only inside an execute script and never return the values.")]
-    async fn get_identity(&self, Parameters(params): Parameters<ItemParams>) -> CallToolResult {
-        self.until_answered(with_type(&params, "identity"), secret).await
+    async fn get_identity(&self, Parameters(params): Parameters<ItemParams>, context: RequestContext<RoleServer>) -> CallToolResult {
+        self.until_answered(context, with_type(&params, "identity"), secret_as).await
     }
 
     #[tool(description = "Start a password change for an existing login, after the user approves on their phone. Returns write_id, old_password, and a new_password made by the vault. Fill the site's change-password form, then call confirm_write or cancel_write. Nothing is saved before confirm_write. Secret: call only inside an execute script.")]
-    async fn change_password(&self, Parameters(params): Parameters<ChangeParams>) -> CallToolResult {
-        self.until_answered(serde_json::to_value(&params).unwrap_or_default(), writes::change)
+    async fn change_password(&self, Parameters(params): Parameters<ChangeParams>, context: RequestContext<RoleServer>) -> CallToolResult {
+        self.until_answered(context, serde_json::to_value(&params).unwrap_or_default(), writes::change_as)
             .await
     }
 
     #[tool(description = "Start saving a new login after a sign-up, after the user approves on their phone. Returns write_id and a password made by the vault. Fill the sign-up form, then call confirm_write or cancel_write. Nothing is saved before confirm_write. Secret: call only inside an execute script.")]
-    async fn save_new_login(&self, Parameters(params): Parameters<CreateParams>) -> CallToolResult {
-        self.until_answered(serde_json::to_value(&params).unwrap_or_default(), writes::create)
+    async fn save_new_login(&self, Parameters(params): Parameters<CreateParams>, context: RequestContext<RoleServer>) -> CallToolResult {
+        self.until_answered(context, serde_json::to_value(&params).unwrap_or_default(), writes::create_as)
             .await
     }
 
     #[tool(description = "Save a password change or new login to Bitwarden. Call only after the site accepted the password. Never retry a failure.")]
-    async fn confirm_write(&self, Parameters(params): Parameters<WriteParams>) -> CallToolResult {
-        self.until_answered(serde_json::to_value(&params).unwrap_or_default(), writes::confirm)
+    async fn confirm_write(&self, Parameters(params): Parameters<WriteParams>, context: RequestContext<RoleServer>) -> CallToolResult {
+        self.until_answered(context, serde_json::to_value(&params).unwrap_or_default(), writes::confirm_as)
             .await
     }
 
     #[tool(description = "Cancel a password change or new login because the site refused it. Nothing is saved. The user can still see it with `agent-vault pending`.")]
-    async fn cancel_write(&self, Parameters(params): Parameters<WriteParams>) -> CallToolResult {
-        self.until_answered(serde_json::to_value(&params).unwrap_or_default(), writes::cancel)
+    async fn cancel_write(&self, Parameters(params): Parameters<WriteParams>, context: RequestContext<RoleServer>) -> CallToolResult {
+        self.until_answered(context, serde_json::to_value(&params).unwrap_or_default(), writes::cancel_as)
             .await
     }
 

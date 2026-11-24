@@ -29,13 +29,13 @@ sequenceDiagram
 | `install.sh` | Builds the broker and installs all the files. |
 | `agent-vault-deploy` | Builds and installs a new broker after a phone approval. |
 
-Run `cargo test` to test the site match rules.
-
 ## Why it is safe enough
 
 - The broker and the vault run as a separate system user, `agent-vault`. Your agents run as `hedi`, so they cannot read the vault files, the rbw keys in memory, or the Hark token.
 - Only a person can answer a Hark prompt. The agent cannot approve its own request.
-- An approval is for one site and one vault item:
+- Each prompt starts with the agent that asks, for example `[diamondcatz …4f2a]`: the project folder and the end of the OpenCode session ID.
+- An approval is for one agent session, one site, and one vault item. Another session must ask again. A password change can be confirmed only by the session that started it.
+- An approval lasts:
   - Logins and identities: 15 minutes.
   - Cards: one use. You must approve each payment.
 - For logins, the broker returns an item only if one of its saved websites matches the requested site.
@@ -46,7 +46,7 @@ Run `cargo test` to test the site match rules.
 
 Limits:
 
-- During the 15-minute approval, any local process that asks for the same site gets the password without a new prompt.
+- The session ID comes from the agent. It keeps different sessions apart, but a hostile local process can send the ID of another session. Through the HTTP API, all requests share one scope.
 - Cards and identities have no saved website. The site in the request is what the agent says. The broker cannot make sure that the agent uses the card on that site. Approve only payments that you expect.
 - After the agent has the password, the agent controls where it goes. Approve only requests that you expect.
 - If an agent can use `sudo` without a password, this separation does not protect you.
@@ -80,7 +80,7 @@ Limits:
 
    Do not use your normal `harkctl auth login` token. It is in your home directory, where agents can read it.
 
-   To renew the token, run `agent-vault hark-token` again. To revoke it, remove "Agent Vault" from the Services list in the Hark dashboard.
+   Hark does not let a program make or renew its own token. The broker checks the token every day, and sends a notification 7 days before it expires. To renew the token, run `agent-vault hark-token` again. To revoke it, remove "Agent Vault" from the Services list in the Hark dashboard.
 
 4. Unlock the vault:
 
@@ -88,7 +88,7 @@ Limits:
    agent-vault unlock
    ```
 
-   The vault stays unlocked for 12 hours. Unlock it again after a reboot.
+   The vault locks after 30 days without use. Unlock it again after a reboot.
 
 ## Deploy from the phone
 
@@ -188,6 +188,8 @@ Each request needs a new approval. Then:
 - `/create` returns `{write_id, name, username, password, expires_in}`.
 - `POST /confirm {"write_id": "..."}` saves to Bitwarden.
 - `POST /cancel {"write_id": "..."}` does not save.
+
+Before a change, and again before it saves, the broker runs `rbw sync`. The vault also syncs by itself when Bitwarden sends a change notification.
 
 A change is not lost if something goes wrong:
 

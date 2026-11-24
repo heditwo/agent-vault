@@ -32,7 +32,7 @@ case "${1:-}" in
     read -rp "Bitwarden email: " email
     as_vault rbw config set email "$email"
     as_vault rbw config set pinentry pinentry-tty
-    as_vault rbw config set lock_timeout 43200
+    as_vault rbw config set lock_timeout 2592000
     if [[ -n "${2:-}" ]]; then
       as_vault rbw config set base_url "$2"
     else

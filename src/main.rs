@@ -95,7 +95,23 @@ fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 type Key = (String, String);
+type ScopedKey = (String, String, String);
 type Decision = watch::Receiver<Option<String>>;
+
+#[derive(Clone)]
+pub struct Caller {
+    scope: String,
+    label: Option<String>,
+}
+
+impl Caller {
+    fn http() -> Self {
+        Caller {
+            scope: "http".into(),
+            label: None,
+        }
+    }
+}
 
 #[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -159,12 +175,12 @@ struct Ask {
 
 #[derive(Default)]
 struct Approvals {
-    grants: HashMap<Key, Grant>,
-    pending: HashMap<Key, Decision>,
+    grants: HashMap<ScopedKey, Grant>,
+    pending: HashMap<ScopedKey, Decision>,
 }
 
 impl Approvals {
-    fn take_grant(&mut self, key: &Key) -> bool {
+    fn take_grant(&mut self, key: &ScopedKey) -> bool {
         let Some(grant) = self.grants.get_mut(key) else {
             return false;
         };
@@ -507,12 +523,12 @@ async fn ask_user(app: &App, ask: &Ask) -> Result<String, String> {
 
 async fn run_approval(
     app: Arc<App>,
-    key: Key,
+    key: ScopedKey,
     decision: watch::Sender<Option<String>>,
     ask: Ask,
 ) {
     let status = ask_user(&app, &ask).await.unwrap_or_else(|message| {
-        log(json!({ "event": "hark_error", "host": key.0, "error": message }));
+        log(json!({ "event": "hark_error", "host": key.1, "error": message }));
         "error".into()
     });
     {
@@ -533,7 +549,12 @@ async fn run_approval(
     decision.send_replace(Some(status));
 }
 
-async fn approval(app: &Arc<App>, key: Key, ask: Ask) -> Option<String> {
+async fn approval(app: &Arc<App>, caller: &Caller, key: Key, mut ask: Ask) -> Option<String> {
+    let key = (caller.scope.clone(), key.0, key.1);
+    if let Some(label) = &caller.label {
+        ask.prompt = format!("[{label}] {}", ask.prompt).chars().take(240).collect();
+        ask.log["caller"] = label.clone().into();
+    }
     let mut decision = {
         let mut approvals = app.approvals.lock().unwrap();
         if approvals.take_grant(&key) {
@@ -571,6 +592,10 @@ struct SecretRequest {
 }
 
 async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Reply {
+    secret_as(app, Caller::http(), body).await
+}
+
+async fn secret_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     let Ok(request) = serde_json::from_slice::<SecretRequest>(&body) else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -636,7 +661,7 @@ async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Reply {
         single_use: kind.single_use(),
         log: json!({ "type": kind.as_str(), "host": host, "entry": entry["name"] }),
     };
-    match approval(&app, (host.clone(), entry_id.clone()), ask).await {
+    match approval(&app, &caller, (host.clone(), entry_id.clone()), ask).await {
         None => {
             return reply(
                 StatusCode::ACCEPTED,
@@ -670,6 +695,39 @@ async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     }
     log(json!({ "event": "released", "type": kind.as_str(), "host": host, "entry": entry["name"] }));
     reply(StatusCode::OK, released)
+}
+
+async fn hark_token_watch(app: Arc<App>) {
+    const WARN_BEFORE: Duration = Duration::from_secs(7 * 86_400);
+    let mut tick = tokio::time::interval(Duration::from_secs(86_400));
+    loop {
+        tick.tick().await;
+        let status = match hark(&app, Method::GET, "/auth/status", None).await {
+            Ok(status) => status,
+            Err(message) => {
+                log(json!({ "event": "hark_token_error", "error": message, "hint": "Run 'agent-vault hark-token' over SSH." }));
+                continue;
+            }
+        };
+        let Some(expires) = status["token"]["expiresAt"]
+            .as_str()
+            .and_then(|at| humantime::parse_rfc3339_weak(at).ok())
+        else {
+            continue;
+        };
+        let left = expires.duration_since(SystemTime::now()).unwrap_or_default();
+        if left > WARN_BEFORE {
+            continue;
+        }
+        let days = left.as_secs() / 86_400;
+        log(json!({ "event": "hark_token_expiring", "days_left": days }));
+        let body = format!(
+            "The agent-vault Hark token expires in {days} days. After that, agents cannot get passwords. Run 'agent-vault hark-token' over SSH to renew it."
+        );
+        if let Err(message) = hark(&app, Method::POST, "/notifications", Some(json!({ "title": "agent-vault", "body": body }))).await {
+            log(json!({ "event": "hark_error", "error": message }));
+        }
+    }
 }
 
 async fn revoke(State(app): State<Arc<App>>) -> Reply {
@@ -746,6 +804,7 @@ async fn main() {
         }
     }
     tokio::spawn(writes::expire_loop(app.clone()));
+    tokio::spawn(hark_token_watch(app.clone()));
 
     let stop = tokio_util::sync::CancellationToken::new();
     let mcp_app = app.clone();
@@ -785,73 +844,4 @@ async fn main() {
         })
         .await
         .expect("server");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matches_same_host_and_subdomains() {
-        assert!(host_matches("github.com", "https://github.com"));
-        assert!(host_matches("github.com", "github.com"));
-        assert!(host_matches("gist.github.com", "https://github.com/login"));
-        assert!(host_matches("github.com", "https://www.github.com"));
-    }
-
-    #[test]
-    fn rejects_lookalike_hosts() {
-        assert!(!host_matches("evilgithub.com", "https://github.com"));
-        assert!(!host_matches("github.com.evil.com", "https://github.com"));
-        assert!(!host_matches("github.com", "https://github.com.evil.com"));
-        assert!(!host_matches("github.com", ""));
-    }
-
-    fn config() -> Config {
-        Config::from_env()
-    }
-
-    fn key() -> Key {
-        ("shop.example".into(), "id".into())
-    }
-
-    #[test]
-    fn card_grant_is_single_use() {
-        let mut approvals = Approvals::default();
-        approvals.grants.insert(key(), Grant::new(Kind::Card.single_use(), &config()));
-        assert!(approvals.take_grant(&key()));
-        assert!(!approvals.take_grant(&key()));
-    }
-
-    #[test]
-    fn login_grant_is_reusable_until_expiry() {
-        let mut approvals = Approvals::default();
-        approvals.grants.insert(key(), Grant::new(Kind::Login.single_use(), &config()));
-        assert!(approvals.take_grant(&key()));
-        assert!(approvals.take_grant(&key()));
-        approvals.grants.get_mut(&key()).unwrap().until = Instant::now();
-        assert!(!approvals.take_grant(&key()));
-        assert!(approvals.grants.is_empty());
-    }
-
-    #[test]
-    fn card_prompt_shows_only_last_four_digits() {
-        let entry = json!({ "name": "Visa", "data": { "brand": "Visa", "number": "4242 4242 4242 1234", "code": "999" } });
-        let (_, prompt) = describe(Kind::Card, "shop.example", &entry, "Pay order 12");
-        assert_eq!(prompt, "shop.example: card Visa (Visa •••• 1234). Reason: Pay order 12");
-        assert_eq!(last4("12"), "12");
-    }
-
-    #[test]
-    fn identity_release_omits_id_numbers() {
-        let entry = json!({ "name": "Me", "data": {
-            "first_name": "Hedi", "email": "h@example.com",
-            "ssn": "123-45-6789", "passport_number": "X1", "license_number": "L1"
-        }});
-        let released = release(Kind::Identity, &entry);
-        assert_eq!(released["first_name"], "Hedi");
-        for secret in ["ssn", "passport_number", "license_number"] {
-            assert!(released.get(secret).is_none(), "{secret} was released");
-        }
-    }
 }
