@@ -255,6 +255,7 @@ pub async fn change_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     let ask = Ask {
         title: "Agent wants to CHANGE a password".into(),
         style: "signal",
+        seconds: 0,
         prompt: format!("{}: {name} ({shown_user}). Reason: {}", checked.host, checked.reason)
             .chars()
             .take(240)
@@ -349,6 +350,7 @@ pub async fn create_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     let ask = Ask {
         title: "Agent wants to SAVE a new login".into(),
         style: "signal",
+        seconds: 0,
         prompt: format!("{}: new login {name} ({user}). Reason: {}", checked.host, checked.reason)
             .chars()
             .take(240)

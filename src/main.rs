@@ -171,6 +171,8 @@ impl Grant {
 struct Ask {
     title: String,
     style: &'static str,
+    /// Seconds to wait for an answer; 0 means the configured prompt time.
+    seconds: u64,
     prompt: String,
     single_use: bool,
     log: Value,
@@ -499,7 +501,7 @@ async fn ask_user(app: &App, ask: &Ask, hark_id: &Mutex<Option<String>>) -> Resu
             "style": ask.style,
             "primaryLabel": "Approve",
             "secondaryLabel": "Deny",
-            "expiresInSeconds": app.config.prompt_seconds,
+            "expiresInSeconds": ask_seconds(app, ask),
         })),
     )
     .await?;
@@ -514,7 +516,7 @@ async fn ask_user(app: &App, ask: &Ask, hark_id: &Mutex<Option<String>>) -> Resu
         return Ok("undelivered".into());
     }
 
-    let deadline = Instant::now() + Duration::from_secs(app.config.prompt_seconds + 10);
+    let deadline = Instant::now() + Duration::from_secs(ask_seconds(app, ask) + 10);
     let wait_path = format!("/interactions/{id}/wait?timeout={HARK_POLL_SECONDS}");
     while Instant::now() < deadline {
         let result = hark(app, Method::GET, &wait_path, None).await?;
@@ -551,6 +553,10 @@ async fn run_approval(
     decision.send_replace(Some(status));
 }
 
+fn ask_seconds(app: &App, ask: &Ask) -> u64 {
+    if ask.seconds > 0 { ask.seconds } else { app.config.prompt_seconds }
+}
+
 async fn decide(app: &App, key: &ScopedKey, ask: &Ask) -> String {
     let (status, by) = decide_by(app, key, ask).await;
     history::record(&app.devices.data_dir, &ask.title, &ask.prompt, &status, &by);
@@ -559,7 +565,7 @@ async fn decide(app: &App, key: &ScopedKey, ask: &Ask) -> String {
 
 async fn decide_by(app: &App, key: &ScopedKey, ask: &Ask) -> (String, String) {
     let item = writes::random_id();
-    let prompt_time = Duration::from_secs(app.config.prompt_seconds);
+    let prompt_time = Duration::from_secs(ask_seconds(app, ask));
     let mut on_page = Some(app.devices.open(&item, &ask.title, &ask.prompt, prompt_time));
     let page_answer = async |on_page: &mut Option<tokio::sync::oneshot::Receiver<(String, String)>>| match on_page {
         Some(receiver) => receiver.await.ok(),
@@ -707,6 +713,7 @@ async fn secret_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     let ask = Ask {
         title: title.into(),
         style: "signal",
+        seconds: 0,
         prompt,
         single_use: kind.single_use(),
         log: json!({ "type": kind.as_str(), "host": host, "entry": entry["name"] }),
@@ -759,6 +766,7 @@ async fn approve_deploy(State(app): State<Arc<App>>, Json(request): Json<DeployA
     let ask = Ask {
         title: request.title.chars().take(80).collect(),
         style: "shell",
+        seconds: 840,
         prompt: request.prompt.chars().take(240).collect(),
         single_use: true,
         log: json!({ "type": "deploy" }),
