@@ -808,7 +808,8 @@ fn main() {
             }),
         ],
         on_key: Some(on_key),
-        ..AppSpec::new(install::NAME, (440.0, 520.0), || State { settings: Settings::load(), ..State::default() }, view)
+        min_size: Some((520.0, 380.0)),
+        ..AppSpec::new(install::NAME, (580.0, 560.0), || State { settings: Settings::load(), ..State::default() }, view)
     })
     .titlebar(Titlebar::new(TITLEBAR))
     .keep_running()

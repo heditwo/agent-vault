@@ -94,7 +94,7 @@ impl Devices {
         }
     }
 
-    fn changed(&self) {
+    pub fn changed(&self) {
         self.version.send_modify(|version| *version += 1);
     }
 
@@ -422,6 +422,23 @@ fn secret_key(data_dir: &std::path::Path) -> std::io::Result<SecretKey> {
     Ok(key)
 }
 
+/// A deploy writes the served build after its approval; announce it to the apps' long polls
+/// at once instead of at their next timeout.
+async fn watch_desktop_build(app: Arc<App>) {
+    let path = app.devices.data_dir.join("desktop/version.json");
+    let stamp = |path: &std::path::Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut last = stamp(&path);
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tick.tick().await;
+        let now = stamp(&path);
+        if now != last {
+            last = now;
+            app.devices.changed();
+        }
+    }
+}
+
 pub async fn serve(app: Arc<App>) -> Option<IrohRouter> {
     let data_dir = app.devices.data_dir.clone();
     let key = match secret_key(&data_dir) {
@@ -441,6 +458,7 @@ pub async fn serve(app: Arc<App>) -> Option<IrohRouter> {
     let id = endpoint.id().to_string();
     let _ = fs::write(data_dir.join("endpoint-id"), format!("{id}\n"));
     let router = IrohRouter::builder(endpoint).accept(ALPN, Approvals(app.clone())).spawn();
+    tokio::spawn(watch_desktop_build(app.clone()));
     log(json!({ "event": "devices_listening", "endpoint": id }));
     Some(router)
 }
