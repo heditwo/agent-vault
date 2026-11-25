@@ -152,9 +152,16 @@ fn setup(s: &State, t: Theme, dark: bool) -> El {
                     text_input(&s.ticket, type_::BODY)
                         .key("ticket")
                         .label("Ticket")
+                        .single_line()
+                        .w_full()
                         .placeholder("av1.…", t.text_secondary)
                         .color(t.text)
-                        .on_edit(|s: &mut State| &mut s.ticket),
+                        .on_edit(|s: &mut State| &mut s.ticket)
+                        .on_submit(|s: &mut State, _| {
+                            if s.ticket.text.trim().starts_with("av1.") && s.snap.busy.is_none() {
+                                s.send(Command::Pair(s.ticket.text.trim().to_owned()));
+                            }
+                        }),
                 ),
         )
         .child(button::<State>(
