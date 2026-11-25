@@ -6,12 +6,17 @@ pub const BUILD: &str = match option_env!("AGENT_VAULT_COMMIT") {
     None => "dev",
 };
 
+pub const NAME: &str = "Agent Vault";
+
 pub fn version() -> &'static str {
     &BUILD[..BUILD.len().min(7)]
 }
 
+/// What went wrong while registering the installed app with Windows, shown in Settings.
+pub static PROBLEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 #[cfg(windows)]
-pub use windows_install::{apply_update, prepare, set_autostart};
+pub use windows_install::{apply_update, prepare, set_autostart, set_window_icon};
 
 #[cfg(not(windows))]
 pub fn prepare(_claim: impl FnOnce() -> bool) -> bool {
@@ -58,9 +63,12 @@ mod windows_install {
         install_dir().join("agent-vault.exe")
     }
 
+    fn programs() -> PathBuf {
+        PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Start Menu\\Programs")
+    }
+
     fn shortcut() -> PathBuf {
-        PathBuf::from(env::var_os("APPDATA").unwrap_or_default())
-            .join("Microsoft\\Windows\\Start Menu\\Programs\\agent-vault.lnk")
+        programs().join(format!("{}.lnk", super::NAME))
     }
 
     fn same(a: &Path, b: &Path) -> bool {
@@ -88,7 +96,8 @@ mod windows_install {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(&HSTRING::from(exe.as_os_str()))?;
-            link.SetDescription(w!("agent-vault: approve agent requests"))?;
+            link.SetIconLocation(&HSTRING::from(exe.as_os_str()), 0)?;
+            link.SetDescription(w!("Approve requests from your agents"))?;
             link.cast::<IPersistFile>()?.Save(&HSTRING::from(shortcut().as_os_str()), true)
         }
     }
@@ -107,15 +116,18 @@ mod windows_install {
 
     fn register(exe: &Path) {
         let quoted = format!("\"{}\"", exe.display());
-        set_string(UNINSTALL, w!("DisplayName"), "agent-vault");
-        set_string(UNINSTALL, w!("DisplayVersion"), super::version());
-        set_string(UNINSTALL, w!("Publisher"), "agent-vault");
+        set_string(UNINSTALL, w!("DisplayName"), super::NAME);
+        set_string(UNINSTALL, w!("DisplayVersion"), &format!("{} ({})", env!("CARGO_PKG_VERSION"), super::version()));
+        set_string(UNINSTALL, w!("Publisher"), super::NAME);
         set_string(UNINSTALL, w!("DisplayIcon"), &exe.display().to_string());
         set_string(UNINSTALL, w!("InstallLocation"), &install_dir().display().to_string());
         set_string(UNINSTALL, w!("UninstallString"), &format!("{quoted} --uninstall"));
         set_dword(UNINSTALL, w!("NoModify"), 1);
         set_dword(UNINSTALL, w!("NoRepair"), 1);
-        let _ = create_shortcut(exe);
+        let _ = fs::remove_file(programs().join("agent-vault.lnk"));
+        if let Err(e) = create_shortcut(exe) {
+            let _ = super::PROBLEM.set(format!("The Start menu entry could not be made: {}", e.message()));
+        }
     }
 
     fn uninstall() {
@@ -124,6 +136,7 @@ mod windows_install {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL);
         }
         let _ = fs::remove_file(shortcut());
+        let _ = fs::remove_file(programs().join("agent-vault.lnk"));
         let settings = PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("agent-vault");
         let script = format!(
             "taskkill /f /im agent-vault.exe >nul 2>&1 & ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\" & rmdir /s /q \"{}\"",
@@ -164,6 +177,23 @@ mod windows_install {
                 false
             }
             Err(_) => true,
+        }
+    }
+
+    pub fn set_window_icon(hwnd: isize) {
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SendMessageW, WM_SETICON},
+        };
+        let hwnd = HWND(hwnd as *mut _);
+        unsafe {
+            let Ok(module) = GetModuleHandleW(None) else { return };
+            for (kind, size) in [(ICON_BIG, 32), (ICON_SMALL, 16)] {
+                if let Ok(icon) = LoadImageW(Some(module.into()), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
+                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+                }
+            }
         }
     }
 

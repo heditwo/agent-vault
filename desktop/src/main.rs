@@ -130,7 +130,7 @@ impl Shell {
             menu.push(TrayItem::Action { id: "none".into(), label: "No open requests".into(), enabled: false });
             menu.push(TrayItem::Separator);
         }
-        menu.push(TrayItem::action("open", "Open agent-vault"));
+        menu.push(TrayItem::action("open", "Open Agent Vault"));
         menu.push(TrayItem::action("settings", "Settings"));
         match &snap.update {
             Some(version) => menu.push(TrayItem::action("install-update", format!("Install update ({version})"))),
@@ -141,9 +141,9 @@ impl Shell {
         tray.set_menu(menu);
         let _ = tray.set_icon(tray_icon(!snap.items.is_empty()));
         tray.set_tooltip(&match snap.items.len() {
-            0 => "agent-vault: no open requests".to_owned(),
-            1 => "agent-vault: 1 open request".to_owned(),
-            n => format!("agent-vault: {n} open requests"),
+            0 => "Agent Vault: no open requests".to_owned(),
+            1 => "Agent Vault: 1 open request".to_owned(),
+            n => format!("Agent Vault: {n} open requests"),
         });
     }
 
@@ -399,7 +399,7 @@ fn settings_page(s: &State, t: Theme, dark: bool) -> El {
         .radius(radius::LG)
         .fill(t.card)
         .border(1.0, t.card_border)
-        .child(setting("on-top", "Keep window on top", "The agent-vault window stays above other windows.", v.always_on_top, dark, t, |s| {
+        .child(setting("on-top", "Keep window on top", "The Agent Vault window stays above other windows.", v.always_on_top, dark, t, |s| {
             s.always_on_top = !s.always_on_top
         }))
         .child(setting("card", "Corner card", "Show new requests in the corner of the screen.", v.corner_card, dark, t, |s| {
@@ -426,14 +426,14 @@ fn settings_page(s: &State, t: Theme, dark: bool) -> El {
         .child(setting(
             "hotkey",
             "Global hotkey",
-            &format!("{} opens agent-vault from anywhere. In the window, Enter approves and Esc denies.", settings::HOTKEY_LABEL),
+            &format!("{} opens Agent Vault from anywhere. In the window, Enter approves and Esc denies.", settings::HOTKEY_LABEL),
             v.hotkey,
             dark,
             t,
             |s| s.hotkey = !s.hotkey,
         ));
     if cfg!(windows) {
-        rows = rows.child(setting("autostart", "Start with Windows", "Start agent-vault when you sign in.", v.start_with_windows, dark, t, |s| {
+        rows = rows.child(setting("autostart", "Start with Windows", "Start Agent Vault when you sign in.", v.start_with_windows, dark, t, |s| {
             s.start_with_windows = !s.start_with_windows
         }));
     }
@@ -441,7 +441,8 @@ fn settings_page(s: &State, t: Theme, dark: bool) -> El {
         .w_full()
         .gap(space::S3)
         .child(rows)
-        .child(text(format!("Version {}", install::version())).key("version").font(type_::LABEL).color(t.text_secondary))
+        .child(text(format!("{} {} ({})", install::NAME, env!("CARGO_PKG_VERSION"), install::version())).key("version").font(type_::LABEL).color(t.text_secondary))
+        .children(install::PROBLEM.get().map(|problem| text(problem.clone()).key("problem").font(type_::LABEL).color(t.text_secondary).wrap()))
 }
 
 fn titlebar(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
@@ -472,7 +473,7 @@ fn titlebar(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
         .pr(insets.trailing + space::S2)
         .window_drag()
         .child(lock_glyph(accent(cx.system_dark())))
-        .child(text("agent-vault").font(type_::TITLE).color(t.text))
+        .child(text(install::NAME).font(type_::TITLE).color(t.text))
         .child(spacer())
         .child(status(&s.snap, t))
         .child(toggle)
@@ -577,7 +578,7 @@ fn card(c: &Card, cx: &mut Cx<Card>) -> El {
                 .gap(space::S2)
                 .center_y()
                 .child(lock_glyph(accent(dark)))
-                .child(text("agent-vault").font(type_::LABEL).color(t.text_secondary))
+                .child(text(install::NAME).font(type_::LABEL).color(t.text_secondary))
                 .child(spacer())
                 .child(text(match c.snap.items.len() {
                     1 => "1 request".to_owned(),
@@ -610,6 +611,12 @@ fn sample(s: &mut State) {
 }
 
 fn tray_icon(alert: bool) -> TrayIcon {
+    let pixels: &[u8] = if alert { include_bytes!("../assets/tray-alert-32.rgba") } else { include_bytes!("../assets/tray-32.rgba") };
+    TrayIcon::rgba(32, 32, pixels.to_vec())
+}
+
+#[allow(dead_code)]
+fn drawn_tray_icon(alert: bool) -> TrayIcon {
     const SIZE: u32 = 32;
     let rgb = if alert { [245, 158, 11] } else { [34, 170, 90] };
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
@@ -628,10 +635,27 @@ fn tray_icon(alert: bool) -> TrayIcon {
     TrayIcon::rgba(SIZE, SIZE, pixels)
 }
 
+/// Rune leaves the window without an icon; give it the one embedded in the executable, for the
+/// taskbar and Alt+Tab.
+#[cfg(windows)]
+fn set_window_icon(window: &WindowHandle) {
+    if let Ok(Some(hwnd)) = window.with_raw_handle(|handle| match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }) {
+        install::set_window_icon(hwnd);
+    }
+}
+
 fn main() {
     let headless = std::env::args().any(|a| a.starts_with("--snap") || a.starts_with("--tree") || a == "--list-scenes" || a.starts_with("--script"));
     if !headless {
-        let _ = rune_notify::register(&rune_notify::Identity::new(APP_ID, "agent-vault"));
+        let icon = net::dir().join("icon.png");
+        if !icon.exists() {
+            let _ = std::fs::create_dir_all(net::dir());
+            let _ = std::fs::write(&icon, include_bytes!("../assets/icon-256.png"));
+        }
+        let _ = rune_notify::register(&rune_notify::Identity::new(APP_ID, install::NAME).icon(icon));
         let after_update = std::env::args().any(|a| a == "--after-update");
         let mut claimed = false;
         if !install::prepare(|| {
@@ -670,7 +694,7 @@ fn main() {
             }),
         ],
         on_key: Some(on_key),
-        ..AppSpec::new("agent-vault", (440.0, 520.0), || State { settings: Settings::load(), ..State::default() }, view)
+        ..AppSpec::new(install::NAME, (440.0, 520.0), || State { settings: Settings::load(), ..State::default() }, view)
     })
     .titlebar(Titlebar::new(TITLEBAR))
     .keep_running()
@@ -720,6 +744,8 @@ fn main() {
 
     let on_window = shell.clone();
     app = app.on_window(move |window| {
+        #[cfg(windows)]
+        set_window_icon(window);
         window.set_always_on_top(on_window.settings().always_on_top);
         *on_window.window.lock().unwrap() = Some(window.clone());
     });
@@ -741,9 +767,9 @@ fn main() {
 
     let menu = shell.clone();
     let tray = Tray::new(
-        TraySpec::new(APP_ID, "agent-vault", tray_icon(false))
-            .tooltip("agent-vault: no open requests")
-            .menu(vec![TrayItem::action("open", "Open agent-vault"), TrayItem::Separator, TrayItem::action("quit", "Quit")]),
+        TraySpec::new(APP_ID, install::NAME, tray_icon(false))
+            .tooltip("Agent Vault: no open requests")
+            .menu(vec![TrayItem::action("open", "Open Agent Vault"), TrayItem::Separator, TrayItem::action("quit", "Quit")]),
         move |event| match event {
             TrayEvent::Activate { .. } => menu.app.open(),
             TrayEvent::Menu(id) => match id.split_once(':') {

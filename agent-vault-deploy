@@ -46,7 +46,12 @@ broker_same=false
 [[ "$commit" != "$installed" ]] || broker_needed=false
 
 github() {
-  curl -fsSL --max-time 120 -H @"$work/github-headers" "$@"
+  local try
+  for try in 1 2 3 4 5; do
+    curl -fsSL --connect-timeout 15 --max-time 300 -H @"$work/github-headers" "$@" && return 0
+    (( try < 5 )) && sleep $((try * 5))
+  done
+  return 1
 }
 
 desktop_ready=false
