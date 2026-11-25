@@ -18,16 +18,22 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { always_on_top: false, corner_card: true, notifications: true, hotkey: true, start_with_windows: true, auto_update: true }
+        Settings { always_on_top: false, corner_card: true, notifications: false, hotkey: true, start_with_windows: true, auto_update: true }
     }
 }
 
 impl Settings {
+    /// The corner card and the Windows notification show the same request in the same place,
+    /// so only one of them is on.
     pub fn load() -> Self {
-        fs::read_to_string(crate::net::dir().join("settings.json"))
+        let mut settings: Settings = fs::read_to_string(crate::net::dir().join("settings.json"))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if settings.corner_card && settings.notifications {
+            settings.notifications = false;
+        }
+        settings
     }
 
     pub fn save(&self) {

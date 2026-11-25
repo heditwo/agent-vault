@@ -403,17 +403,25 @@ fn settings_page(s: &State, t: Theme, dark: bool) -> El {
         .child(setting("on-top", "Keep window on top", "The Agent Vault window stays above other windows.", v.always_on_top, dark, t, |s| {
             s.always_on_top = !s.always_on_top
         }))
-        .child(setting("card", "Corner card", "Show new requests in the corner of the screen.", v.corner_card, dark, t, |s| {
-            s.corner_card = !s.corner_card
+        .child(setting("card", "Corner card", "Show new requests in a card in the corner of the screen.", v.corner_card, dark, t, |s| {
+            s.corner_card = !s.corner_card;
+            if s.corner_card {
+                s.notifications = false;
+            }
         }))
         .child(setting(
             "notifications",
             "Windows notifications",
-            "Also post a notification with Approve and Deny buttons.",
+            "Show new requests as Windows notifications with Approve and Deny, instead of the corner card.",
             v.notifications,
             dark,
             t,
-            |s| s.notifications = !s.notifications,
+            |s| {
+                s.notifications = !s.notifications;
+                if s.notifications {
+                    s.corner_card = false;
+                }
+            },
         ))
         .child(setting(
             "auto-update",
