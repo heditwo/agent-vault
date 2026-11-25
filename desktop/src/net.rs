@@ -17,6 +17,7 @@ pub enum Command {
     Pair(String),
     Approve(String),
     Deny(String),
+    CheckUpdate,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -43,7 +44,7 @@ struct Config {
     broker: EndpointId,
 }
 
-fn dir() -> PathBuf {
+pub fn dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
@@ -128,7 +129,12 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>) {
     loop {
         if connection.is_none() && tokio::time::Instant::now() >= retry {
             match load_config() {
-                None => net.show(|s| s.link = Link::NotPaired),
+                None => {
+                    if net.snapshot.link != Link::NotPaired {
+                        net.show(|s| s.link = Link::NotPaired);
+                    }
+                    retry = tokio::time::Instant::now() + Duration::from_secs(2);
+                }
                 Some(config) => {
                     net.show(|s| s.link = Link::Connecting);
                     match connect(&endpoint, config.broker).await {
@@ -162,6 +168,12 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>) {
                             Err(e) => net.show(|s| { s.busy = None; s.message = Some(e); }),
                         }
                     }
+                    Command::CheckUpdate => {
+                        update_check = tokio::time::Instant::now();
+                        if install::BUILD == "dev" {
+                            net.show(|s| s.message = Some("Development builds do not update.".into()));
+                        }
+                    }
                     Command::Approve(id) | Command::Deny(id) if connection.is_none() => {
                         let _ = id;
                         net.show(|s| s.message = Some("Not connected to the vault.".into()));
@@ -189,10 +201,10 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>) {
             },
             _ = tokio::time::sleep_until(wake), if connection.is_none() => {}
             _ = tokio::time::sleep_until(update_check), if connection.is_some() => {
-                update_check = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
+                update_check = tokio::time::Instant::now() + Duration::from_secs(3600);
                 if net.snapshot.items.is_empty() && net.snapshot.busy.is_none() {
                     match update(connection.as_ref().unwrap()).await {
-                        Ok(false) => {}
+                        Ok(false) => net.show(|s| s.message = None),
                         Ok(true) => std::process::exit(0),
                         Err(e) => net.show(|s| s.message = Some(format!("Update failed: {e}"))),
                     }

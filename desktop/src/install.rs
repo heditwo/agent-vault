@@ -11,12 +11,15 @@ pub fn version() -> &'static str {
 }
 
 #[cfg(windows)]
-pub use windows_install::{apply_update, prepare};
+pub use windows_install::{apply_update, prepare, set_autostart};
 
 #[cfg(not(windows))]
 pub fn prepare(_claim: impl FnOnce() -> bool) -> bool {
     true
 }
+
+#[cfg(not(windows))]
+pub fn set_autostart(_on: bool) {}
 
 #[cfg(not(windows))]
 pub fn apply_update(_bytes: &[u8]) -> Result<(), String> {
@@ -90,9 +93,20 @@ mod windows_install {
         }
     }
 
+    pub fn set_autostart(on: bool) {
+        if on {
+            if let Ok(exe) = env::current_exe() {
+                set_string(RUN, w!("agent-vault"), &format!("\"{}\"", exe.display()));
+            }
+        } else {
+            unsafe {
+                let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("agent-vault"));
+            }
+        }
+    }
+
     fn register(exe: &Path) {
         let quoted = format!("\"{}\"", exe.display());
-        set_string(RUN, w!("agent-vault"), &quoted);
         set_string(UNINSTALL, w!("DisplayName"), "agent-vault");
         set_string(UNINSTALL, w!("DisplayVersion"), super::version());
         set_string(UNINSTALL, w!("Publisher"), "agent-vault");

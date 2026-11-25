@@ -101,6 +101,8 @@ Limits:
 - When an agent asks for something, a card shows in the corner of the screen, with Approve and Deny. The request also goes to Hark. The first answer wins, and the broker closes the other one.
 - A click on Approve is enough, like a tap in Hark. The broker accepts it only from a paired device: the app proves it with its own iroh key, which it made when you paired. Any program that runs as you on that PC can use that key, so pair only a PC that you trust.
 - If Hark fails, for example because the token expired, the app still works.
+- Other ways to answer: the tray menu lists each open request with Approve and Deny, a Windows notification has Approve and Deny buttons, and in the window Enter approves the first request and Esc denies it. Ctrl+Alt+V opens the window from anywhere.
+- Settings (in the window's title bar): keep the window on top, corner card, Windows notifications, global hotkey, start with Windows. The app saves them in `%AppData%\agent-vault\settings.json`.
 - The broker can also pair a device with a passkey (Windows Hello or a security key), so that each approval needs a signature. The app does not use this yet.
 
 Install and pair a PC:
@@ -113,7 +115,7 @@ Updates come from the broker, not from the internet:
 
 - GitHub Actions builds `agent-vault.exe` for each commit that changes the app.
 - `sudo agent-vault-deploy` gets that build for the commit it deploys (it waits for the build if necessary), and shows its hash in the phone prompt with the broker change. Only after you approve does the broker serve it.
-- Paired apps check the broker at start and every 6 hours. When no request is open, they download the build over iroh, check its SHA-256, replace themselves, and restart.
+- Paired apps check the broker 20 seconds after start, every hour, and when you click Check for updates in the tray menu. When no request is open, they download the build over iroh, check its SHA-256, replace themselves, and restart.
 - The deploy reads the builds from GitHub with a read-only token. Save it once with `agent-vault github-token` over SSH.
 
 `agent-vault device list` and `agent-vault device remove <name>` manage the paired devices.

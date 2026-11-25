@@ -126,6 +126,7 @@ dependencies = [
  "agent-vault-protocol",
  "iroh",
  "rune",
+ "rune-notify",
  "serde",
  "serde_json",
  "sha2",
@@ -3445,7 +3446,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
@@ -4310,6 +4311,22 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=a538f2c7466d0dd1529a8011cad56461e07d9112#a538f2c7466d0dd1529a8011cad56461e07d9112"
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=a538f2c7466d0dd1529a8011cad56461e07d9112#a538f2c7466d0dd1529a8011cad56461e07d9112"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "block2 0.6.2",
+ "futures-lite",
+ "objc2 0.6.5",
+ "windows",
+ "windows-core 0.62.2",
+ "windows-registry",
+ "zbus",
+]
 
 [[package]]
 name = "rune-spell"

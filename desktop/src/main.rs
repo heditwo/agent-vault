@@ -1,60 +1,231 @@
-//! agent-vault desktop: approve agent requests from the tray.
+//! agent-vault desktop: approve agent requests from the tray, a corner card, or a notification.
 //! `cargo run -- --snap target/pending.png --scene pending` renders the window headless.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod install;
 mod net;
+mod settings;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use agent_vault_protocol::Item;
 use net::{Command, Link, Snapshot};
-use rune::tok::{self, Theme, radius, space, type_};
+use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
-    App, AppSpec, Cx, El, OverlayHandle, OverlaySpec, TextEdit, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, col, el,
-    row, spacer, text, text_input,
+    App, AppHandle, AppSpec, Color, Curve, Cx, Easing, El, Key, KeyEvent, OverlayHandle, OverlaySpec, Shortcut, ShortcutId,
+    TextEdit, Titlebar, Transition, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, col, el, row, spacer,
+    text, text_input,
 };
+use settings::Settings;
 use tokio::sync::mpsc::UnboundedSender;
 
 const APP_ID: &str = "agent-vault.desktop";
+const TITLEBAR: f32 = 40.0;
 
-trait Sends {
-    fn commands(&self) -> Option<&UnboundedSender<Command>>;
+/// Everything outside the views: the handles the network thread, the tray, the notifications
+/// and the settings switches reach.
+struct Shell {
+    app: AppHandle<State>,
+    overlay: OverlayHandle<Card>,
+    commands: UnboundedSender<Command>,
+    window: Mutex<Option<WindowHandle>>,
+    tray: Mutex<Option<Tray>>,
+    hotkey: Mutex<Option<ShortcutId>>,
+    settings: Mutex<Settings>,
+    snap: Mutex<Snapshot>,
+    notified: Mutex<HashSet<String>>,
+}
+
+impl Shell {
     fn send(&self, command: Command) {
-        if let Some(commands) = self.commands() {
-            let _ = commands.send(command);
+        let _ = self.commands.send(command);
+    }
+
+    fn settings(&self) -> Settings {
+        *self.settings.lock().unwrap()
+    }
+
+    fn apply(&self, next: Settings) {
+        let previous = std::mem::replace(&mut *self.settings.lock().unwrap(), next);
+        next.save();
+        if let Some(window) = self.window.lock().unwrap().as_ref() {
+            window.set_always_on_top(next.always_on_top);
+        }
+        if previous.start_with_windows != next.start_with_windows {
+            install::set_autostart(next.start_with_windows);
+        }
+        if previous.hotkey != next.hotkey {
+            self.set_hotkey(next.hotkey);
+        }
+        if !next.notifications {
+            self.clear_notifications();
+        }
+        let snap = self.snap.lock().unwrap().clone();
+        self.show_overlay(&snap);
+    }
+
+    fn set_hotkey(&self, on: bool) {
+        let mut slot = self.hotkey.lock().unwrap();
+        if let Some(id) = slot.take() {
+            let _ = self.app.unregister_shortcut(id);
+        }
+        if on && let Ok(shortcut) = settings::HOTKEY.parse::<Shortcut>() {
+            let app = self.app.clone();
+            *slot = self.app.register_shortcut(shortcut, move |_, _| app.open()).ok();
         }
     }
+
+    fn show_overlay(&self, snap: &Snapshot) {
+        if self.settings().corner_card && !snap.items.is_empty() { self.overlay.show() } else { self.overlay.hide() }
+    }
+
+    fn clear_notifications(&self) {
+        let ids: Vec<String> = self.notified.lock().unwrap().drain().collect();
+        rune_notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    fn notify(&self, snap: &Snapshot) {
+        let open: HashSet<String> = snap.items.iter().map(|i| i.id.clone()).collect();
+        let mut notified = self.notified.lock().unwrap();
+        let gone: Vec<String> = notified.difference(&open).cloned().collect();
+        if !gone.is_empty() {
+            rune_notify::remove(&gone.iter().map(String::as_str).collect::<Vec<_>>());
+            notified.retain(|id| open.contains(id));
+        }
+        if !self.settings().notifications || rune_notify::app_focused() {
+            return;
+        }
+        for item in &snap.items {
+            if notified.insert(item.id.clone()) {
+                rune_notify::post(
+                    &rune_notify::Notification::new(item.id.clone(), item.title.clone())
+                        .body(item.prompt.clone())
+                        .info("id", item.id.clone())
+                        .action("approve", "Approve")
+                        .action("deny", "Deny"),
+                );
+            }
+        }
+    }
+
+    fn update_tray(&self, snap: &Snapshot) {
+        let guard = self.tray.lock().unwrap();
+        let Some(tray) = guard.as_ref() else { return };
+        let enabled = snap.busy.is_none() && snap.link == Link::Connected;
+        let mut menu = Vec::new();
+        for item in snap.items.iter().take(5) {
+            let what = short(&item.prompt, 52);
+            menu.push(TrayItem::Action { id: format!("approve:{}", item.id), label: format!("Approve  {what}"), enabled });
+            menu.push(TrayItem::Action { id: format!("deny:{}", item.id), label: format!("Deny  {what}"), enabled });
+            menu.push(TrayItem::Separator);
+        }
+        if snap.items.is_empty() {
+            menu.push(TrayItem::Action { id: "none".into(), label: "No open requests".into(), enabled: false });
+            menu.push(TrayItem::Separator);
+        }
+        menu.push(TrayItem::action("open", "Open agent-vault"));
+        menu.push(TrayItem::action("settings", "Settings"));
+        menu.push(TrayItem::action("update", "Check for updates"));
+        menu.push(TrayItem::Separator);
+        menu.push(TrayItem::action("quit", "Quit"));
+        tray.set_menu(menu);
+        let _ = tray.set_icon(tray_icon(!snap.items.is_empty()));
+        tray.set_tooltip(&match snap.items.len() {
+            0 => "agent-vault: no open requests".to_owned(),
+            1 => "agent-vault: 1 open request".to_owned(),
+            n => format!("agent-vault: {n} open requests"),
+        });
+    }
+
+    fn publish(&self, snap: Snapshot) {
+        let (new_items, became_unpaired) = {
+            let mut last = self.snap.lock().unwrap();
+            let known: HashSet<&String> = last.items.iter().map(|i| &i.id).collect();
+            let new = snap.items.iter().any(|i| !known.contains(&i.id));
+            let unpaired = snap.link == Link::NotPaired && last.link != Link::NotPaired;
+            *last = snap.clone();
+            (new, unpaired)
+        };
+        if became_unpaired {
+            self.app.open();
+        }
+        self.show_overlay(&snap);
+        self.update_tray(&snap);
+        self.notify(&snap);
+        let for_overlay = snap.clone();
+        self.overlay.update(move |c, tx| {
+            if new_items {
+                tx.animated();
+            }
+            c.snap = for_overlay;
+        });
+        self.app.update(move |s, tx| {
+            if new_items {
+                tx.animated();
+            }
+            s.snap = snap;
+        });
+    }
+}
+
+/// The text of a request without its caller label and reason, for menus.
+fn short(prompt: &str, max: usize) -> String {
+    let body = prompt.split_once("] ").map_or(prompt, |(_, rest)| rest);
+    let body = body.split(". Reason:").next().unwrap_or(body);
+    if body.chars().count() > max { format!("{}…", body.chars().take(max - 1).collect::<String>()) } else { body.to_owned() }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Page {
+    #[default]
+    Requests,
+    Settings,
 }
 
 #[derive(Default)]
 struct State {
     snap: Snapshot,
     ticket: TextEdit,
-    commands: Option<UnboundedSender<Command>>,
-}
-
-impl Sends for State {
-    fn commands(&self) -> Option<&UnboundedSender<Command>> {
-        self.commands.as_ref()
-    }
+    page: Page,
+    settings: Settings,
+    shell: Option<Arc<Shell>>,
 }
 
 #[derive(Default)]
 struct Card {
     snap: Snapshot,
-    commands: Option<UnboundedSender<Command>>,
+    shell: Option<Arc<Shell>>,
 }
 
-impl Sends for Card {
-    fn commands(&self) -> Option<&UnboundedSender<Command>> {
-        self.commands.as_ref()
+trait Sends {
+    fn shell(&self) -> Option<&Arc<Shell>>;
+    fn send(&self, command: Command) {
+        if let Some(shell) = self.shell() {
+            shell.send(command);
+        }
     }
 }
 
+impl Sends for State {
+    fn shell(&self) -> Option<&Arc<Shell>> {
+        self.shell.as_ref()
+    }
+}
+
+impl Sends for Card {
+    fn shell(&self) -> Option<&Arc<Shell>> {
+        self.shell.as_ref()
+    }
+}
+
+fn accent(dark: bool) -> Color {
+    tok::accent(0, dark)
+}
+
 fn button<S: 'static>(key: String, label: &str, primary: bool, enabled: bool, t: Theme, dark: bool, f: impl Fn(&mut S) + 'static) -> El {
-    let fill = if primary { tok::accent(0, dark) } else { t.card };
+    let fill = if primary { accent(dark) } else { t.card };
     let color = if primary { rune::oklch(0.99, 0.0, 0.0) } else { t.text };
     let b = row()
         .key(key)
@@ -68,55 +239,58 @@ fn button<S: 'static>(key: String, label: &str, primary: bool, enabled: bool, t:
         .border(1.0, if primary { fill } else { t.card_border })
         .opacity(if enabled { 1.0 } else { 0.5 })
         .child(text(label.to_owned()).font(type_::LABEL).color(color));
-    if enabled { b.hover(t.hover).on_press(f) } else { b }
+    if enabled { b.hover(t.hover).press(t.press).press_scale(0.97).on_press(f) } else { b }
 }
 
-fn request<S: Sends + 'static>(item: &Item, snap: &Snapshot, t: Theme, dark: bool) -> El {
+fn request<S: Sends + 'static>(item: &Item, snap: &Snapshot, t: Theme, dark: bool, hint: bool) -> El {
     let idle = snap.busy.is_none() && snap.link == Link::Connected;
     let working = snap.busy.as_deref() == Some(item.id.as_str());
     let (approve, deny) = (item.id.clone(), item.id.clone());
-    col()
+    let mut actions = row()
+        .gap(space::S2)
+        .center_y()
+        .child(button::<S>(format!("approve-{}", item.id), if working { "Working…" } else { "Approve" }, true, idle, t, dark, move |s| {
+            s.send(Command::Approve(approve.clone()))
+        }))
+        .child(button::<S>(format!("deny-{}", item.id), "Deny", false, idle, t, dark, move |s| s.send(Command::Deny(deny.clone()))));
+    if hint {
+        actions = actions.child(spacer()).child(text("Enter · Esc").font(type_::LABEL).color(t.text_secondary));
+    }
+    row()
         .key(format!("request-{}", item.id))
         .w_full()
-        .gap(space::S2)
-        .px(space::S3).py(space::S3)
         .radius(radius::LG)
         .fill(t.card)
         .border(1.0, t.card_border)
-        .child(text(item.title.clone()).font(type_::TITLE).color(t.text))
-        .child(text(item.prompt.clone()).font(type_::BODY).color(t.text_secondary).wrap().max_lines(4))
+        .clip_rounded(radius::LG)
+        .transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
+        .transition_motion(motion::SNAPPY, Curve::tween(0.12, Easing::EASE_IN))
+        .child(el().w(3.0).h_full().fill(accent(dark)))
         .child(
-            row()
+            col()
+                .grow(1.0)
                 .gap(space::S2)
-                .center_y()
-                .child(button::<S>(
-                    format!("approve-{}", item.id),
-                    if working { "Approving…" } else { "Approve" },
-                    true,
-                    idle,
-                    t,
-                    dark,
-                    move |s| s.send(Command::Approve(approve.clone())),
-                ))
-                .child(button::<S>(format!("deny-{}", item.id), "Deny", false, idle, t, dark, move |s| {
-                    s.send(Command::Deny(deny.clone()))
-                })),
+                .px(space::S3)
+                .py(space::S3)
+                .child(text(item.title.clone()).font(type_::TITLE).color(t.text))
+                .child(text(item.prompt.clone()).font(type_::BODY).color(t.text_secondary).wrap().max_lines(4))
+                .child(actions),
         )
 }
 
 fn status(snap: &Snapshot, t: Theme) -> El {
     let (label, color) = match &snap.link {
-        Link::Starting => ("Starting".to_owned(), t.text_secondary),
-        Link::NotPaired => ("Not paired".to_owned(), rune::oklch(0.75, 0.15, 75.0)),
-        Link::Connecting => ("Connecting".to_owned(), t.text_secondary),
-        Link::Connected => ("Connected".to_owned(), rune::oklch(0.7, 0.17, 150.0)),
-        Link::Offline(_) => ("Offline".to_owned(), rune::oklch(0.65, 0.2, 25.0)),
+        Link::Starting => ("Starting", t.text_secondary),
+        Link::NotPaired => ("Not paired", rune::oklch(0.75, 0.15, 75.0)),
+        Link::Connecting => ("Connecting", t.text_secondary),
+        Link::Connected => ("Connected", rune::oklch(0.7, 0.17, 150.0)),
+        Link::Offline(_) => ("Offline", rune::oklch(0.65, 0.2, 25.0)),
     };
     row()
         .key("status")
         .gap(space::S1)
         .center_y()
-        .child(el().size(8.0, 8.0).radius(4.0).fill(color))
+        .child(el().size(7.0, 7.0).radius(3.5).fill(color))
         .child(text(label).font(type_::LABEL).color(t.text_secondary))
 }
 
@@ -127,7 +301,8 @@ fn setup(s: &State, t: Theme, dark: bool) -> El {
         .key("setup")
         .w_full()
         .gap(space::S3)
-        .px(space::S3).py(space::S3)
+        .px(space::S3)
+        .py(space::S3)
         .radius(radius::LG)
         .fill(t.card)
         .border(1.0, t.card_border)
@@ -163,55 +338,175 @@ fn setup(s: &State, t: Theme, dark: bool) -> El {
                         }),
                 ),
         )
-        .child(button::<State>(
-            "pair".into(),
-            if busy { "Pairing…" } else { "Pair" },
-            true,
-            ready,
-            t,
+        .child(button::<State>("pair".into(), if busy { "Pairing…" } else { "Pair" }, true, ready, t, dark, |s| {
+            s.send(Command::Pair(s.ticket.text.trim().to_owned()))
+        }))
+}
+
+fn switch(key: &'static str, on: bool, dark: bool, t: Theme, f: fn(&mut Settings)) -> El {
+    let knob = el().key(format!("{key}-knob")).size(18.0, 18.0).radius(9.0).fill(t.knob).absolute(if on { 18.0 } else { 2.0 }, 2.0);
+    el().key(key)
+        .role("switch")
+        .checked(on)
+        .focusable(true)
+        .size(38.0, 22.0)
+        .radius(11.0)
+        .fill(if on { accent(dark) } else { t.control_off })
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut State| {
+            let mut next = s.settings;
+            f(&mut next);
+            s.settings = next;
+            if let Some(shell) = &s.shell {
+                shell.apply(next);
+            }
+        })
+        .child(knob)
+}
+
+fn setting(key: &'static str, title: &str, detail: &str, on: bool, dark: bool, t: Theme, f: fn(&mut Settings)) -> El {
+    row()
+        .key(format!("setting-{key}"))
+        .w_full()
+        .gap(space::S3)
+        .center_y()
+        .py(space::S2)
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(text(title.to_owned()).font(type_::BODY).color(t.text))
+                .child(text(detail.to_owned()).font(type_::LABEL).color(t.text_secondary).wrap()),
+        )
+        .child(switch(key, on, dark, t, f).label(title.to_owned()))
+}
+
+fn settings_page(s: &State, t: Theme, dark: bool) -> El {
+    let v = s.settings;
+    let mut rows = col()
+        .key("settings")
+        .w_full()
+        .px(space::S3)
+        .py(space::S1)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(setting("on-top", "Keep window on top", "The agent-vault window stays above other windows.", v.always_on_top, dark, t, |s| {
+            s.always_on_top = !s.always_on_top
+        }))
+        .child(setting("card", "Corner card", "Show new requests in the corner of the screen.", v.corner_card, dark, t, |s| {
+            s.corner_card = !s.corner_card
+        }))
+        .child(setting(
+            "notifications",
+            "Windows notifications",
+            "Also post a notification with Approve and Deny buttons.",
+            v.notifications,
             dark,
-            |s| s.send(Command::Pair(s.ticket.text.trim().to_owned())),
+            t,
+            |s| s.notifications = !s.notifications,
         ))
+        .child(setting(
+            "hotkey",
+            "Global hotkey",
+            &format!("{} opens agent-vault from anywhere. In the window, Enter approves and Esc denies.", settings::HOTKEY_LABEL),
+            v.hotkey,
+            dark,
+            t,
+            |s| s.hotkey = !s.hotkey,
+        ));
+    if cfg!(windows) {
+        rows = rows.child(setting("autostart", "Start with Windows", "Start agent-vault when you sign in.", v.start_with_windows, dark, t, |s| {
+            s.start_with_windows = !s.start_with_windows
+        }));
+    }
+    col()
+        .w_full()
+        .gap(space::S3)
+        .child(rows)
+        .child(text(format!("Version {}", install::version())).key("version").font(type_::LABEL).color(t.text_secondary))
+}
+
+fn titlebar(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
+    cx.titlebar_height(TITLEBAR);
+    cx.caption_color(t.text);
+    let insets = cx.chrome_insets();
+    let on_settings = s.page == Page::Settings;
+    let toggle = row()
+        .key("settings-button")
+        .role("button")
+        .label(if on_settings { "Back to requests" } else { "Settings" })
+        .no_window_drag()
+        .h(26.0)
+        .px(space::S2)
+        .center()
+        .radius(radius::SM)
+        .hover(t.hover)
+        .press(t.press)
+        .on_press(|s: &mut State| s.page = if s.page == Page::Settings { Page::Requests } else { Page::Settings })
+        .child(text(if on_settings { "Done" } else { "Settings" }).font(type_::LABEL).color(t.text));
+    row()
+        .key("titlebar")
+        .w_full()
+        .h(TITLEBAR)
+        .center_y()
+        .gap(space::S2)
+        .pl(insets.leading + space::S3)
+        .pr(insets.trailing + space::S2)
+        .window_drag()
+        .child(lock_glyph(accent(cx.system_dark())))
+        .child(text("agent-vault").font(type_::TITLE).color(t.text))
+        .child(spacer())
+        .child(status(&s.snap, t))
+        .child(toggle)
+}
+
+fn lock_glyph(color: Color) -> El {
+    col()
+        .key("glyph")
+        .w(14.0)
+        .h(16.0)
+        .items_center()
+        .child(el().size(9.0, 8.0).radius(4.5).border(2.0, color))
+        .child(el().size(14.0, 9.0).radius(2.5).fill(color).offset(0.0, -2.0))
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let t = tok::theme(dark);
-    let mut body = col().key("body").w_full().gap(space::S3);
-    if s.snap.link == Link::NotPaired || s.snap.busy.as_deref() == Some("pair") {
+    let mut body = col().key("body").w_full().gap(space::S3).px(space::S6).py(space::S3);
+    if s.page == Page::Settings {
+        body = body.child(settings_page(s, t, dark));
+    } else if s.snap.link == Link::NotPaired || s.snap.busy.as_deref() == Some("pair") {
         body = body.child(setup(s, t, dark));
     } else if s.snap.items.is_empty() {
         let note = match &s.snap.link {
             Link::Offline(reason) => reason.clone(),
-            _ => "No requests. New requests show here and in the corner of the screen.".into(),
+            _ => "No requests. New requests show here, in the corner of the screen, and in the tray menu.".into(),
         };
         body = body.child(text(note).key("empty").font(type_::BODY).color(t.text_secondary).wrap());
     } else {
-        for item in &s.snap.items {
-            body = body.child(request::<State>(item, &s.snap, t, dark));
+        for (i, item) in s.snap.items.iter().enumerate() {
+            body = body.child(request::<State>(item, &s.snap, t, dark, i == 0));
         }
     }
     if let Some(message) = &s.snap.message {
         body = body.child(text(message.clone()).key("message").font(type_::BODY).color(t.text_secondary).wrap());
     }
-    col()
-        .key("window")
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .px(space::S6).py(space::S6)
-        .gap(space::S3)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(text("agent-vault").font(type_::TITLE).color(t.text))
-                .child(spacer())
-                .child(status(&s.snap, t)),
-        )
-        .child(body)
-        .child(spacer())
-        .child(text(format!("Version {}", install::version())).key("version").font(type_::LABEL).color(t.text_secondary))
+    col().key("window").w_full().h_full().fill(t.bg).child(titlebar(s, cx, t)).child(el().w_full().h(1.0).fill(t.separator)).child(body)
+}
+
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let first = s.snap.items.first().map(|i| i.id.clone());
+    let idle = s.snap.busy.is_none() && s.snap.link == Link::Connected && s.page == Page::Requests;
+    match (&ev.key, first) {
+        (Key::Enter, Some(id)) if idle => s.send(Command::Approve(id)),
+        (Key::Escape, Some(id)) if idle => s.send(Command::Deny(id)),
+        (Key::Command(','), _) => s.page = Page::Settings,
+        (Key::Command('w'), _) => tx.close_window(),
+        _ => return false,
+    }
+    true
 }
 
 fn card(c: &Card, cx: &mut Cx<Card>) -> El {
@@ -221,19 +516,31 @@ fn card(c: &Card, cx: &mut Cx<Card>) -> El {
         return el().key("card").w_full().h_full();
     };
     let mut inner = col()
+        .key(format!("card-{}", first.id))
         .w_full()
         .gap(space::S2)
-        .px(space::S2).py(space::S2)
+        .px(space::S2)
+        .py(space::S2)
         .radius(radius::LG + 4.0)
         .fill(t.bg)
         .border(1.0, t.card_border)
-        .shadow(8.0, 24.0, t.shadow)
-        .child(request::<Card>(first, &c.snap, t, dark));
-    if c.snap.items.len() > 1 {
-        inner = inner.child(
-            text(format!("{} more open requests", c.snap.items.len() - 1)).font(type_::LABEL).color(t.text_secondary),
-        );
-    }
+        .shadow(10.0, 28.0, t.shadow)
+        .transition(Transition::offset(24.0, 0.0).combined(Transition::opacity()))
+        .transition_motion(motion::SNAPPY, Curve::tween(0.14, Easing::EASE_IN))
+        .child(
+            row()
+                .px(space::S1)
+                .gap(space::S2)
+                .center_y()
+                .child(lock_glyph(accent(dark)))
+                .child(text("agent-vault").font(type_::LABEL).color(t.text_secondary))
+                .child(spacer())
+                .child(text(match c.snap.items.len() {
+                    1 => "1 request".to_owned(),
+                    n => format!("{n} requests"),
+                }).font(type_::LABEL).color(t.text_secondary)),
+        )
+        .child(request::<Card>(first, &c.snap, t, dark, false));
     if let Some(message) = &c.snap.message {
         inner = inner.child(text(message.clone()).font(type_::LABEL).color(t.text_secondary).wrap());
     }
@@ -260,19 +567,18 @@ fn sample(s: &mut State) {
 
 fn tray_icon(alert: bool) -> TrayIcon {
     const SIZE: u32 = 32;
-    let center = (SIZE as f32 - 1.0) * 0.5;
-    let rgb = if alert { [235, 87, 68] } else { [34, 170, 90] };
+    let rgb = if alert { [245, 158, 11] } else { [34, 170, 90] };
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let (dx, dy) = (x as f32 - center, y as f32 - center);
-            let body = (y >= 14 && y <= 27 && dx.abs() <= 10.0) as u8 as f32;
-            let arc = dy < 0.0 || y < 15;
-            let ring = if arc { (1.6 - ((dx * dx + (y as f32 - 14.0).powi(2)).sqrt() - 7.0).abs()).clamp(0.0, 1.0) } else { 0.0 };
-            let ring = if y <= 14 { ring } else { 0.0 };
-            let alpha = (body.max(ring) * 255.0) as u8;
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let body = (fx >= 6.0 && fx <= 26.0 && fy >= 14.0 && fy <= 28.0) as u8 as f32;
+            let d = ((fx - 16.0).powi(2) + (fy - 14.0).powi(2)).sqrt();
+            let shackle = if fy <= 14.0 { (1.5 - (d - 7.0).abs()).clamp(0.0, 1.0) } else { 0.0 };
+            let hole = ((fx - 16.0).powi(2) + (fy - 20.0).powi(2)).sqrt() < 2.2 || (fx - 16.0).abs() < 1.0 && fy > 20.0 && fy < 24.5;
+            let alpha = if hole && body > 0.0 { 0.0 } else { body.max(shackle) };
             let i = ((y * SIZE + x) * 4) as usize;
-            pixels[i..i + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
+            pixels[i..i + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], (alpha * 255.0) as u8]);
         }
     }
     TrayIcon::rgba(SIZE, SIZE, pixels)
@@ -281,6 +587,7 @@ fn tray_icon(alert: bool) -> TrayIcon {
 fn main() {
     let headless = std::env::args().any(|a| a.starts_with("--snap") || a.starts_with("--tree") || a == "--list-scenes" || a.starts_with("--script"));
     if !headless {
+        let _ = rune_notify::register(&rune_notify::Identity::new(APP_ID, "agent-vault"));
         let after_update = std::env::args().any(|a| a == "--after-update");
         let mut claimed = false;
         if !install::prepare(|| {
@@ -302,15 +609,22 @@ fn main() {
         }
     }
 
+    let settings = Settings::load();
     let mut app = App::new(AppSpec::<State> {
         scenes: &[
             ("setup", |s| s.snap.link = Link::NotPaired),
             ("pending", sample),
             ("empty", |s| s.snap.link = Link::Connected),
             ("offline", |s| s.snap.link = Link::Offline("Cannot reach the vault: timed out".into())),
+            ("settings", |s| {
+                s.snap.link = Link::Connected;
+                s.page = Page::Settings;
+            }),
         ],
-        ..AppSpec::new("agent-vault", (420.0, 460.0), State::default, view)
+        on_key: Some(on_key),
+        ..AppSpec::new("agent-vault", (440.0, 520.0), || State { settings: Settings::load(), ..State::default() }, view)
     })
+    .titlebar(Titlebar::new(TITLEBAR))
     .keep_running()
     .windowless();
     if headless {
@@ -320,7 +634,7 @@ fn main() {
     let overlay: OverlayHandle<Card> = app.overlay(
         OverlaySpec {
             name: "agent-vault-request",
-            size: (380.0, 230.0),
+            size: (380.0, 240.0),
             edge: rune::ScreenEdge::Bottom,
             margin: 16.0,
             align: rune::Align::End,
@@ -331,38 +645,79 @@ fn main() {
         Card::default(),
     );
 
-    let window = app.handle();
-    let opened_for_setup = Arc::new(Mutex::new(false));
-    let (publish_window, publish_overlay, opened) = (window.clone(), overlay.clone(), opened_for_setup.clone());
+    let shell_slot: Arc<Mutex<Option<Arc<Shell>>>> = Arc::default();
+    let publish_slot = shell_slot.clone();
     let commands = net::start(Box::new(move |snap: Snapshot| {
-        if snap.link == Link::NotPaired {
-            let mut opened = opened.lock().unwrap();
-            if !*opened {
-                *opened = true;
-                publish_window.open();
-            }
+        if let Some(shell) = publish_slot.lock().unwrap().clone() {
+            shell.publish(snap);
         }
-        if snap.items.is_empty() { publish_overlay.hide() } else { publish_overlay.show() }
-        let for_overlay = snap.clone();
-        publish_overlay.update(move |c, _| c.snap = for_overlay);
-        publish_window.update(move |s, _| s.snap = snap);
     }));
-    let (to_window, to_overlay) = (commands.clone(), commands);
-    window.update(move |s, _| s.commands = Some(to_window));
-    overlay.update(move |c, _| c.commands = Some(to_overlay));
+    let shell = Arc::new(Shell {
+        app: app.handle(),
+        overlay: overlay.clone(),
+        commands,
+        window: Mutex::new(None),
+        tray: Mutex::new(None),
+        hotkey: Mutex::new(None),
+        settings: Mutex::new(settings),
+        snap: Mutex::new(Snapshot::default()),
+        notified: Mutex::new(HashSet::new()),
+    });
+    *shell_slot.lock().unwrap() = Some(shell.clone());
 
-    let tray_window = window.clone();
+    let on_window = shell.clone();
+    app = app.on_window(move |window| {
+        window.set_always_on_top(on_window.settings().always_on_top);
+        *on_window.window.lock().unwrap() = Some(window.clone());
+    });
+
+    let for_state = shell.clone();
+    app.handle().update(move |s, _| s.shell = Some(for_state));
+    let for_card = shell.clone();
+    overlay.update(move |c, _| c.shell = Some(for_card));
+
+    let clicks = shell.clone();
+    rune_notify::on_click(move |click| {
+        let id = click.get("id").map(str::to_owned);
+        match (click.action(), id) {
+            (Some("approve"), Some(id)) => clicks.send(Command::Approve(id)),
+            (Some("deny"), Some(id)) => clicks.send(Command::Deny(id)),
+            _ => clicks.app.open(),
+        }
+    });
+
+    let menu = shell.clone();
     let tray = Tray::new(
         TraySpec::new(APP_ID, "agent-vault", tray_icon(false))
-            .tooltip("agent-vault: approvals")
+            .tooltip("agent-vault: no open requests")
             .menu(vec![TrayItem::action("open", "Open agent-vault"), TrayItem::Separator, TrayItem::action("quit", "Quit")]),
         move |event| match event {
-            TrayEvent::Activate { .. } => tray_window.open(),
-            TrayEvent::Menu(id) if id == "open" => tray_window.open(),
-            TrayEvent::Menu(id) if id == "quit" => tray_window.quit(),
+            TrayEvent::Activate { .. } => menu.app.open(),
+            TrayEvent::Menu(id) => match id.split_once(':') {
+                Some(("approve", item)) => menu.send(Command::Approve(item.to_owned())),
+                Some(("deny", item)) => menu.send(Command::Deny(item.to_owned())),
+                _ => match id.as_str() {
+                    "open" => menu.app.open(),
+                    "settings" => {
+                        menu.app.update(|s, _| s.page = Page::Settings);
+                        menu.app.open();
+                    }
+                    "update" => menu.send(Command::CheckUpdate),
+                    "quit" => menu.app.quit(),
+                    _ => {}
+                },
+            },
             _ => {}
         },
     );
-    let _tray = tray.ok();
+    *shell.tray.lock().unwrap() = tray.ok();
+    shell.update_tray(&Snapshot::default());
+    if settings.hotkey {
+        let hotkey = shell.clone();
+        app.handle().update(move |_, _| hotkey.set_hotkey(true));
+    }
+    if cfg!(windows) && !settings.start_with_windows {
+        install::set_autostart(false);
+    }
     app.run();
 }
