@@ -114,8 +114,8 @@ Install and pair a PC:
 Updates come from the broker, not from the internet:
 
 - GitHub Actions builds `agent-vault.exe` for each commit that changes the app.
-- `sudo agent-vault-deploy` gets that build for the commit it deploys (it waits for the build if necessary), and shows its hash in the phone prompt with the broker change. Only after you approve does the broker serve it.
-- Paired apps check the broker 20 seconds after start, every hour, and when you click Check for updates in the tray menu. When no request is open, they download the build over iroh, check its SHA-256, replace themselves, and restart.
+- `sudo agent-vault-deploy` gets that build for the commit it deploys (it waits for the build if necessary), and shows its hash in the INSTALL prompt with the broker change. The prompt goes to Hark and to the paired desktops, through a socket in `/run/agent-vault` that only root can reach; if the broker does not answer, it goes to Hark only. Only after you approve does the broker serve the build.
+- Paired apps check the broker 20 seconds after start, every hour, and when you click Check for updates in the tray menu. With Install updates automatically on (the default), they download the build over iroh when no request is open, check its SHA-256, replace themselves, and restart. Otherwise the window shows Update available with an Install button, and the tray menu shows Install update.
 - The deploy reads the builds from GitHub with a read-only token. Save it once with `agent-vault github-token` over SSH.
 
 `agent-vault device list` and `agent-vault device remove <name>` manage the paired devices.

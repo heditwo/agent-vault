@@ -42,6 +42,7 @@ short="${commit:0:7}"
 installed="$(cat "$STATE/installed-commit" 2>/dev/null || true)"
 desktop_installed="$(jq -r '.commit // empty' "$DESKTOP_DIR/version.json" 2>/dev/null || true)"
 broker_needed=true
+broker_same=false
 [[ "$commit" != "$installed" ]] || broker_needed=false
 
 github() {
@@ -57,7 +58,7 @@ fetch_desktop() {
   [[ "$desktop_installed" != "$commit" ]] || return 0
   printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\nX-GitHub-Api-Version: 2022-11-28\n' \
     "$(cat "$GITHUB_TOKEN_FILE")" >"$work/github-headers"
-  local api="https://api.github.com/repos/$GITHUB_REPO/actions" deadline=$((SECONDS + 3600)) runs run
+  local api="https://api.github.com/repos/$GITHUB_REPO/actions" deadline=$((SECONDS + 3600)) appear_deadline=$((SECONDS + 300)) runs run
   local run_id run_status run_conclusion
   while :; do
     runs="$(github "$api/workflows/desktop.yml/runs?head_sha=$commit&event=push&per_page=10")" || {
@@ -68,6 +69,11 @@ fetch_desktop() {
       and .path == ".github/workflows/desktop.yml")] | sort_by(.run_number) | last // empty
       | [.id, .status, (.conclusion // "-")] | @tsv' <<<"$runs")"
     if [[ -z "$run" ]]; then
+      if $desktop_expected && (( SECONDS < appear_deadline )); then
+        echo "Waiting for GitHub to start the desktop build..."
+        sleep 15
+        continue
+      fi
       echo "No desktop build for $short (the desktop app did not change)."
       return 0
     fi
@@ -122,10 +128,25 @@ as_build cargo build --release --locked --manifest-path "$BUILD_HOME/src/Cargo.t
 pkill -KILL -u "$BUILD_USER" 2>/dev/null || true
 install -m755 "$BUILD_HOME/target/release/agent-vaultd" "$work/agent-vaultd"
 digest="$(sha256sum "$work/agent-vaultd" | cut -c1-12)"
+if [[ "$(sha256sum <"$work/agent-vaultd")" == "$(sha256sum <"$INSTALLED_BIN")" ]]; then
+  echo "The broker binary did not change."
+  broker_needed=false
+  broker_same=true
+fi
+fi
+
+desktop_expected=true
+if [[ -n "$desktop_installed" ]] && as_build git -C "$BUILD_HOME/src" cat-file -e "$desktop_installed^{commit}" 2>/dev/null \
+  && as_build git -C "$BUILD_HOME/src" diff --quiet "$desktop_installed" "$commit" -- desktop crates/protocol .github/workflows/desktop.yml; then
+  desktop_expected=false
 fi
 
 fetch_desktop
 if ! $broker_needed && ! $desktop_ready; then
+  if $broker_same; then
+    install -d -m700 "$STATE"
+    echo "$commit" >"$STATE/installed-commit"
+  fi
   echo "Commit $short is already installed."
   exit 0
 fi
@@ -148,20 +169,30 @@ fi
 if $desktop_ready; then
   prompt+=" Desktop app ${desktop_sha:0:12}."
 fi
-request="$(jq -n --arg prompt "${prompt:0:240}" --argjson expires "$PROMPT_SECONDS" '{
-  title: "INSTALL new agent-vault code?", prompt: $prompt, kind: "approval",
-  presentation: "live_activity", style: "shell",
-  primaryLabel: "Install", secondaryLabel: "Deny", expiresInSeconds: $expires }')"
-echo "Waiting for approval on the phone: $prompt"
-created="$(hark POST /interactions "$request")"
-id="$(jq -r '.interaction.id' <<<"$created")"
-[[ "$(jq -r '.accepted' <<<"$created")" != "0" ]] || { echo "The prompt did not reach a phone. Nothing was installed." >&2; exit 1; }
-
-status=pending
-deadline=$((SECONDS + PROMPT_SECONDS + 10))
-while [[ "$status" == pending && $SECONDS -lt $deadline ]]; do
-  status="$(hark GET "/interactions/$id/wait?timeout=25" | jq -r '.interaction.status')"
-done
+title="INSTALL new agent-vault code?"
+status=""
+if [[ -S /run/agent-vault/deploy.sock ]]; then
+  echo "Waiting for approval on the phone or a paired desktop: $prompt"
+  answer="$(jq -n --arg title "$title" --arg prompt "${prompt:0:240}" '{title: $title, prompt: $prompt}' |
+    curl -fsS --max-time 900 --unix-socket /run/agent-vault/deploy.sock \
+      -H 'Content-Type: application/json' --data @- http://localhost/approve 2>/dev/null)" || answer=""
+  status="$(jq -r '.status // empty' <<<"$answer" 2>/dev/null || true)"
+fi
+if [[ -z "$status" || "$status" == error ]]; then
+  request="$(jq -n --arg title "$title" --arg prompt "${prompt:0:240}" --argjson expires "$PROMPT_SECONDS" '{
+    title: $title, prompt: $prompt, kind: "approval",
+    presentation: "live_activity", style: "shell",
+    primaryLabel: "Install", secondaryLabel: "Deny", expiresInSeconds: $expires }')"
+  echo "Waiting for approval on the phone: $prompt"
+  created="$(hark POST /interactions "$request")"
+  id="$(jq -r '.interaction.id' <<<"$created")"
+  [[ "$(jq -r '.accepted' <<<"$created")" != "0" ]] || { echo "The prompt did not reach a phone. Nothing was installed." >&2; exit 1; }
+  status=pending
+  deadline=$((SECONDS + PROMPT_SECONDS + 10))
+  while [[ "$status" == pending && $SECONDS -lt $deadline ]]; do
+    status="$(hark GET "/interactions/$id/wait?timeout=25" | jq -r '.interaction.status')"
+  done
+fi
 if [[ "$status" != approved ]]; then
   echo "Not approved ($status). Nothing was installed."
   exit 1
@@ -179,6 +210,10 @@ if $desktop_ready; then
   echo "The desktop app $short is ready. Paired apps update when they are idle."
 fi
 if ! $broker_needed; then
+  if $broker_same; then
+    install -d -m700 "$STATE"
+    echo "$commit" >"$STATE/installed-commit"
+  fi
   exit 0
 fi
 install -d -m700 "$STATE"

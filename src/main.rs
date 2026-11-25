@@ -168,7 +168,8 @@ impl Grant {
 }
 
 struct Ask {
-    title: &'static str,
+    title: String,
+    style: &'static str,
     prompt: String,
     single_use: bool,
     log: Value,
@@ -494,7 +495,7 @@ async fn ask_user(app: &App, ask: &Ask, hark_id: &Mutex<Option<String>>) -> Resu
             "prompt": ask.prompt,
             "kind": "approval",
             "presentation": "live_activity",
-            "style": "signal",
+            "style": ask.style,
             "primaryLabel": "Approve",
             "secondaryLabel": "Deny",
             "expiresInSeconds": app.config.prompt_seconds,
@@ -552,7 +553,7 @@ async fn run_approval(
 async fn decide(app: &App, key: &ScopedKey, ask: &Ask) -> String {
     let item = writes::random_id();
     let prompt_time = Duration::from_secs(app.config.prompt_seconds);
-    let mut on_page = Some(app.devices.open(&item, ask.title, &ask.prompt, prompt_time));
+    let mut on_page = Some(app.devices.open(&item, &ask.title, &ask.prompt, prompt_time));
     let page_answer = async |on_page: &mut Option<tokio::sync::oneshot::Receiver<String>>| match on_page {
         Some(receiver) => receiver.await.ok(),
         None => std::future::pending().await,
@@ -693,7 +694,8 @@ async fn secret_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
 
     let (title, prompt) = describe(kind, &host, &entry, &reason);
     let ask = Ask {
-        title,
+        title: title.into(),
+        style: "signal",
         prompt,
         single_use: kind.single_use(),
         log: json!({ "type": kind.as_str(), "host": host, "entry": entry["name"] }),
@@ -732,6 +734,46 @@ async fn secret_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     }
     log(json!({ "event": "released", "type": kind.as_str(), "host": host, "entry": entry["name"] }));
     reply(StatusCode::OK, released)
+}
+
+#[derive(Deserialize)]
+struct DeployApproval {
+    title: String,
+    prompt: String,
+}
+
+/// Approvals for `agent-vault-deploy` (root): the same path as agent requests, so the INSTALL
+/// prompt reaches Hark and the paired desktops. Only root can reach the socket.
+async fn approve_deploy(State(app): State<Arc<App>>, Json(request): Json<DeployApproval>) -> Reply {
+    let ask = Ask {
+        title: request.title.chars().take(80).collect(),
+        style: "shell",
+        prompt: request.prompt.chars().take(240).collect(),
+        single_use: true,
+        log: json!({ "type": "deploy" }),
+    };
+    log(json!({ "event": "request", "type": "deploy", "prompt": ask.prompt }));
+    let status = decide(&app, &("root".into(), "deploy".into(), String::new()), &ask).await;
+    log(json!({ "event": "decision", "type": "deploy", "status": status }));
+    reply(StatusCode::OK, json!({ "status": status }))
+}
+
+async fn serve_deploy_socket(app: Arc<App>) {
+    let path = std::path::PathBuf::from(setting("AGENT_VAULT_DEPLOY_SOCKET", "/run/agent-vault/deploy.sock".to_owned()));
+    let _ = std::fs::remove_file(&path);
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(e) => {
+            log(json!({ "event": "deploy_socket_failed", "error": e.to_string() }));
+            return;
+        }
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let router = Router::new().route("/approve", post(approve_deploy)).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)).with_state(app);
+    if let Err(e) = axum::serve(listener, router).await {
+        log(json!({ "event": "deploy_socket_failed", "error": e.to_string() }));
+    }
 }
 
 async fn hark_token_watch(app: Arc<App>) {
@@ -852,6 +894,7 @@ async fn main() {
     tokio::spawn(writes::report_interrupted(app.clone()));
     tokio::spawn(writes::expire_loop(app.clone()));
     tokio::spawn(hark_token_watch(app.clone()));
+    tokio::spawn(serve_deploy_socket(app.clone()));
 
     let stop = tokio_util::sync::CancellationToken::new();
     let mcp_app = app.clone();

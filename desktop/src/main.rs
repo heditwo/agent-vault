@@ -36,6 +36,7 @@ struct Shell {
     settings: Mutex<Settings>,
     snap: Mutex<Snapshot>,
     notified: Mutex<HashSet<String>>,
+    auto_update: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Shell {
@@ -50,6 +51,10 @@ impl Shell {
     fn apply(&self, next: Settings) {
         let previous = std::mem::replace(&mut *self.settings.lock().unwrap(), next);
         next.save();
+        self.auto_update.store(next.auto_update, std::sync::atomic::Ordering::Relaxed);
+        if next.auto_update && !previous.auto_update {
+            self.send(Command::CheckUpdate);
+        }
         if let Some(window) = self.window.lock().unwrap().as_ref() {
             window.set_always_on_top(next.always_on_top);
         }
@@ -127,7 +132,10 @@ impl Shell {
         }
         menu.push(TrayItem::action("open", "Open agent-vault"));
         menu.push(TrayItem::action("settings", "Settings"));
-        menu.push(TrayItem::action("update", "Check for updates"));
+        match &snap.update {
+            Some(version) => menu.push(TrayItem::action("install-update", format!("Install update ({version})"))),
+            None => menu.push(TrayItem::action("update", "Check for updates")),
+        }
         menu.push(TrayItem::Separator);
         menu.push(TrayItem::action("quit", "Quit"));
         tray.set_menu(menu);
@@ -407,6 +415,15 @@ fn settings_page(s: &State, t: Theme, dark: bool) -> El {
             |s| s.notifications = !s.notifications,
         ))
         .child(setting(
+            "auto-update",
+            "Install updates automatically",
+            "Install new versions from your vault when no request is open. When off, an Install button shows here.",
+            v.auto_update,
+            dark,
+            t,
+            |s| s.auto_update = !s.auto_update,
+        ))
+        .child(setting(
             "hotkey",
             "Global hotkey",
             &format!("{} opens agent-vault from anywhere. In the window, Enter approves and Esc denies.", settings::HOTKEY_LABEL),
@@ -471,10 +488,37 @@ fn lock_glyph(color: Color) -> El {
         .child(el().size(14.0, 9.0).radius(2.5).fill(color).offset(0.0, -2.0))
 }
 
+fn update_banner(version: &str, busy: bool, t: Theme, dark: bool) -> El {
+    row()
+        .key("update-banner")
+        .w_full()
+        .gap(space::S3)
+        .center_y()
+        .px(space::S3)
+        .py(space::S2)
+        .radius(radius::LG)
+        .fill(accent(dark).alpha(0.14))
+        .border(1.0, accent(dark).alpha(0.4))
+        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(text("Update available").font(type_::TITLE).color(t.text))
+                .child(text(format!("Version {version} is ready on your vault.")).font(type_::LABEL).color(t.text_secondary)),
+        )
+        .child(button::<State>("install-update".into(), if busy { "Installing…" } else { "Install" }, true, !busy, t, dark, |s| {
+            s.send(Command::InstallUpdate)
+        }))
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let t = tok::theme(dark);
     let mut body = col().key("body").w_full().gap(space::S3).px(space::S6).py(space::S3);
+    if let Some(version) = &s.snap.update {
+        body = body.child(update_banner(version, s.snap.busy.as_deref() == Some("update"), t, dark));
+    }
     if s.page == Page::Settings {
         body = body.child(settings_page(s, t, dark));
     } else if s.snap.link == Link::NotPaired || s.snap.busy.as_deref() == Some("pair") {
@@ -620,6 +664,10 @@ fn main() {
                 s.snap.link = Link::Connected;
                 s.page = Page::Settings;
             }),
+            ("update", |s| {
+                sample(s);
+                s.snap.update = Some("2408c73".into());
+            }),
         ],
         on_key: Some(on_key),
         ..AppSpec::new("agent-vault", (440.0, 520.0), || State { settings: Settings::load(), ..State::default() }, view)
@@ -647,11 +695,15 @@ fn main() {
 
     let shell_slot: Arc<Mutex<Option<Arc<Shell>>>> = Arc::default();
     let publish_slot = shell_slot.clone();
-    let commands = net::start(Box::new(move |snap: Snapshot| {
-        if let Some(shell) = publish_slot.lock().unwrap().clone() {
-            shell.publish(snap);
-        }
-    }));
+    let auto_update = Arc::new(std::sync::atomic::AtomicBool::new(settings.auto_update));
+    let commands = net::start(
+        Box::new(move |snap: Snapshot| {
+            if let Some(shell) = publish_slot.lock().unwrap().clone() {
+                shell.publish(snap);
+            }
+        }),
+        auto_update.clone(),
+    );
     let shell = Arc::new(Shell {
         app: app.handle(),
         overlay: overlay.clone(),
@@ -662,6 +714,7 @@ fn main() {
         settings: Mutex::new(settings),
         snap: Mutex::new(Snapshot::default()),
         notified: Mutex::new(HashSet::new()),
+        auto_update,
     });
     *shell_slot.lock().unwrap() = Some(shell.clone());
 
@@ -703,6 +756,7 @@ fn main() {
                         menu.app.open();
                     }
                     "update" => menu.send(Command::CheckUpdate),
+                    "install-update" => menu.send(Command::InstallUpdate),
                     "quit" => menu.app.quit(),
                     _ => {}
                 },

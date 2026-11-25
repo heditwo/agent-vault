@@ -13,11 +13,12 @@ pub struct Settings {
     pub notifications: bool,
     pub hotkey: bool,
     pub start_with_windows: bool,
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { always_on_top: false, corner_card: true, notifications: true, hotkey: true, start_with_windows: true }
+        Settings { always_on_top: false, corner_card: true, notifications: true, hotkey: true, start_with_windows: true, auto_update: true }
     }
 }
 

@@ -1,7 +1,15 @@
 //! The connection to the broker: an iroh endpoint with this device's own key, a long poll for
 //! open requests, and the commands the window and the overlay send.
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use agent_vault_protocol::{ALPN, Item, Request, Ticket, call, fetch};
 use iroh::{
@@ -18,6 +26,7 @@ pub enum Command {
     Approve(String),
     Deny(String),
     CheckUpdate,
+    InstallUpdate,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,6 +46,8 @@ pub struct Snapshot {
     pub items: Vec<Item>,
     pub busy: Option<String>,
     pub message: Option<String>,
+    /// A newer build the broker serves that this app did not install yet (short commit).
+    pub update: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,11 +106,11 @@ impl Net {
     }
 }
 
-pub fn start(publish: Publish) -> mpsc::UnboundedSender<Command> {
+pub fn start(publish: Publish, auto_update: Arc<AtomicBool>) -> mpsc::UnboundedSender<Command> {
     let (commands, receiver) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-        runtime.block_on(run(Net { publish, snapshot: Snapshot::default() }, receiver));
+        runtime.block_on(run(Net { publish, snapshot: Snapshot::default() }, receiver, auto_update));
     });
     commands
 }
@@ -111,7 +122,7 @@ async fn connect(endpoint: &Endpoint, broker: EndpointId) -> Result<Connection, 
         .map_err(|e| format!("Cannot reach the vault: {e}"))
 }
 
-async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>) {
+async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_update: Arc<AtomicBool>) {
     let endpoint = match device_key() {
         Ok(key) => Endpoint::builder(presets::N0).secret_key(key).bind().await.map_err(|e| e.to_string()),
         Err(e) => Err(e),
@@ -174,6 +185,20 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>) {
                             net.show(|s| s.message = Some("Development builds do not update.".into()));
                         }
                     }
+                    Command::InstallUpdate => match connection.as_ref() {
+                        None => net.show(|s| s.message = Some("Not connected to the vault.".into())),
+                        Some(conn) => match available(conn).await {
+                            Ok(Some((_, sha256))) => {
+                                net.show(|s| { s.busy = Some("update".into()); s.message = Some("Installing the update…".into()); });
+                                match install_update(conn, &sha256).await {
+                                    Ok(()) => std::process::exit(0),
+                                    Err(e) => net.show(|s| { s.busy = None; s.message = Some(format!("Update failed: {e}")); }),
+                                }
+                            }
+                            Ok(None) => net.show(|s| { s.update = None; s.message = Some("agent-vault is up to date.".into()); }),
+                            Err(e) => net.show(|s| s.message = Some(format!("Update check failed: {e}"))),
+                        },
+                    },
                     Command::Approve(id) | Command::Deny(id) if connection.is_none() => {
                         let _ = id;
                         net.show(|s| s.message = Some("Not connected to the vault.".into()));
@@ -202,12 +227,24 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>) {
             _ = tokio::time::sleep_until(wake), if connection.is_none() => {}
             _ = tokio::time::sleep_until(update_check), if connection.is_some() => {
                 update_check = tokio::time::Instant::now() + Duration::from_secs(3600);
-                if net.snapshot.items.is_empty() && net.snapshot.busy.is_none() {
-                    match update(connection.as_ref().unwrap()).await {
-                        Ok(false) => net.show(|s| s.message = None),
-                        Ok(true) => std::process::exit(0),
-                        Err(e) => net.show(|s| s.message = Some(format!("Update failed: {e}"))),
+                let conn = connection.as_ref().unwrap();
+                match available(conn).await {
+                    Ok(None) => net.show(|s| s.update = None),
+                    Ok(Some((commit, sha256))) => {
+                        let idle = net.snapshot.items.is_empty() && net.snapshot.busy.is_none();
+                        if auto_update.load(Ordering::Relaxed) && idle {
+                            match install_update(conn, &sha256).await {
+                                Ok(()) => std::process::exit(0),
+                                Err(e) => net.show(|s| s.message = Some(format!("Update failed: {e}"))),
+                            }
+                        } else {
+                            if auto_update.load(Ordering::Relaxed) {
+                                update_check = tokio::time::Instant::now() + Duration::from_secs(60);
+                            }
+                            net.show(|s| s.update = Some(commit.chars().take(7).collect()));
+                        }
                     }
+                    Err(e) => net.show(|s| s.message = Some(format!("Update check failed: {e}"))),
                 }
             }
         }
@@ -237,26 +274,26 @@ async fn pair(endpoint: &Endpoint, ticket: &str) -> Result<Connection, String> {
     Ok(conn)
 }
 
-/// Installs the build the broker serves when it differs from this one. True: the new build is
-/// starting and this process must exit.
-async fn update(connection: &Connection) -> Result<bool, String> {
+/// The build the broker serves, when it differs from this one: (commit, sha256).
+async fn available(connection: &Connection) -> Result<Option<(String, String)>, String> {
     if install::BUILD == "dev" {
-        return Ok(false);
+        return Ok(None);
     }
     let info = call(connection, &Request::UpdateInfo).await?;
     let update = &info["update"];
-    let (Some(commit), Some(expected)) = (update["commit"].as_str(), update["sha256"].as_str()) else {
-        return Ok(false);
+    let (Some(commit), Some(sha256)) = (update["commit"].as_str(), update["sha256"].as_str()) else {
+        return Ok(None);
     };
-    if commit == install::BUILD {
-        return Ok(false);
-    }
+    Ok((commit != install::BUILD).then(|| (commit.to_owned(), sha256.to_owned())))
+}
+
+/// Downloads the build, checks it, and starts it. On success this process must exit.
+async fn install_update(connection: &Connection, sha256: &str) -> Result<(), String> {
     let bytes = fetch(connection, &Request::UpdateDownload).await?;
     use sha2::Digest as _;
     let digest: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    if !digest.eq_ignore_ascii_case(expected) {
+    if !digest.eq_ignore_ascii_case(sha256) {
         return Err("The download does not match its checksum.".into());
     }
-    install::apply_update(&bytes)?;
-    Ok(true)
+    install::apply_update(&bytes)
 }

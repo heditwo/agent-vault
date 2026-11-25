@@ -253,7 +253,8 @@ pub async fn change_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
 
     let shown_user = username.as_deref().filter(|u| !u.is_empty()).unwrap_or("no username");
     let ask = Ask {
-        title: "Agent wants to CHANGE a password",
+        title: "Agent wants to CHANGE a password".into(),
+        style: "signal",
         prompt: format!("{}: {name} ({shown_user}). Reason: {}", checked.host, checked.reason)
             .chars()
             .take(240)
@@ -346,7 +347,8 @@ pub async fn create_as(app: Arc<App>, caller: Caller, body: Bytes) -> Reply {
     log(json!({ "event": "request", "type": "create", "host": checked.host, "entry": name, "reason": checked.reason }));
 
     let ask = Ask {
-        title: "Agent wants to SAVE a new login",
+        title: "Agent wants to SAVE a new login".into(),
+        style: "signal",
         prompt: format!("{}: new login {name} ({user}). Reason: {}", checked.host, checked.reason)
             .chars()
             .take(240)

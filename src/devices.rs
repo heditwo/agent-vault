@@ -27,7 +27,7 @@ const CEREMONY_SECONDS: u64 = 300;
 const USER_ID: u128 = 0x6167_656e_742d_7661_756c_742d_6f77_6e65;
 
 struct Open {
-    title: &'static str,
+    title: String,
     prompt: String,
     expires: Instant,
     decide: Option<oneshot::Sender<String>>,
@@ -76,13 +76,13 @@ impl Devices {
         })
     }
 
-    pub fn open(&self, id: &str, title: &'static str, prompt: &str, expires_in: Duration) -> oneshot::Receiver<String> {
+    pub fn open(&self, id: &str, title: &str, prompt: &str, expires_in: Duration) -> oneshot::Receiver<String> {
         let (decide, decision) = oneshot::channel();
         {
             let mut open = self.open.lock().unwrap();
             let now = Instant::now();
             open.retain(|_, item| item.expires > now);
-            open.insert(id.to_owned(), Open { title, prompt: prompt.to_owned(), expires: now + expires_in, decide: Some(decide) });
+            open.insert(id.to_owned(), Open { title: title.to_owned(), prompt: prompt.to_owned(), expires: now + expires_in, decide: Some(decide) });
         }
         self.changed();
         decision
@@ -122,7 +122,7 @@ impl Devices {
             .map(|(id, item)| {
                 (item.expires, Item {
                     id: id.clone(),
-                    title: item.title.to_owned(),
+                    title: item.title.clone(),
                     prompt: item.prompt.clone(),
                     expires_in: item.expires.saturating_duration_since(now).as_secs(),
                 })
