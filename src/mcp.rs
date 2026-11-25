@@ -191,12 +191,8 @@ fn result(reply: Reply) -> CallToolResult {
     if !ok {
         body.insert("status".into(), reply.status.as_u16().into());
     }
-    let body = Value::Object(body);
-    if ok {
-        CallToolResult::structured(body)
-    } else {
-        CallToolResult::structured_error(body)
-    }
+    // An MCP error result makes OpenCode Code Mode throw, so failures are normal results with ok: false.
+    CallToolResult::structured(Value::Object(body))
 }
 
 fn with_type(params: &impl Serialize, kind: &str) -> Value {

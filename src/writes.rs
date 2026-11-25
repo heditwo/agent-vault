@@ -516,6 +516,42 @@ async fn notify_unsaved(app: &App, write: &PendingWrite, what: &str) {
     }
 }
 
+pub async fn report_interrupted(app: Arc<App>) {
+    let Ok(entries) = fs::read_dir(&app.config.state_dir) else {
+        return;
+    };
+    let mut sites = Vec::new();
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let Ok(mut write) = serde_json::from_str::<Value>(&text) else { continue };
+        if write["status"] != "pending" {
+            continue;
+        }
+        write["status"] = "interrupted".into();
+        let saved = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| file.write_all(serde_json::to_string_pretty(&write).unwrap_or_default().as_bytes()));
+        if saved.is_ok() {
+            sites.push(write["host"].as_str().unwrap_or("?").to_owned());
+        }
+    }
+    if sites.is_empty() {
+        return;
+    }
+    log(json!({ "event": "interrupted", "count": sites.len() }));
+    let body = format!(
+        "agent-vault restarted during {} unsaved change(s) ({}). Nothing was saved to Bitwarden. Run 'agent-vault pending' to see them.",
+        sites.len(),
+        sites.join(", ")
+    );
+    if let Err(message) = hark(&app, Method::POST, "/notifications", Some(json!({ "title": "agent-vault", "body": body }))).await {
+        log(json!({ "event": "hark_error", "error": message }));
+    }
+}
+
 pub async fn expire_loop(app: Arc<App>) {
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {

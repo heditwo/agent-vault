@@ -803,6 +803,7 @@ async fn main() {
             std::process::exit(1);
         }
     }
+    tokio::spawn(writes::report_interrupted(app.clone()));
     tokio::spawn(writes::expire_loop(app.clone()));
     tokio::spawn(hark_token_watch(app.clone()));
 
