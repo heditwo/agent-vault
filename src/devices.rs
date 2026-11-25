@@ -45,7 +45,8 @@ struct Device {
     name: String,
     endpoint: EndpointId,
     created: String,
-    passkey: Passkey,
+    #[serde(default)]
+    passkey: Option<Passkey>,
 }
 
 pub struct Devices {
@@ -170,6 +171,23 @@ impl Devices {
     }
 }
 
+async fn add_device(devices: &Devices, endpoint: EndpointId, name: String, passkey: Option<Passkey>) -> Result<(), String> {
+    let method = if passkey.is_some() { "passkey" } else { "click" };
+    let _guard = devices.file_lock.lock().await;
+    let mut all = devices.load();
+    all.retain(|d| d.endpoint != endpoint);
+    all.push(Device {
+        name: name.clone(),
+        endpoint,
+        created: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+        passkey,
+    });
+    devices.save(&all).map_err(|e| format!("Could not save the device: {e}"))?;
+    let _ = fs::remove_file(devices.data_dir.join("device-enroll"));
+    log(json!({ "event": "device_added", "name": name, "endpoint": endpoint.fmt_short().to_string(), "method": method }));
+    Ok(())
+}
+
 fn sweep<T>(map: &mut HashMap<String, Ceremony<T>>) {
     map.retain(|_, ceremony| ceremony.started.elapsed() < Duration::from_secs(CEREMONY_SECONDS));
 }
@@ -199,12 +217,25 @@ async fn handle(app: &App, device: EndpointId, request: Request) -> Answer {
 async fn handle_json(app: &App, device: EndpointId, request: Request) -> Value {
     let devices = &app.devices;
     match request {
-        Request::PairStart { token, name } => {
+        Request::PairStart { token, name, passkey } => {
             let Some(enroll_name) = devices.enrollment(&token) else {
                 return fail("This ticket is not valid or expired. Run 'agent-vault device add' again.");
             };
-            let name: String = if name.trim().is_empty() { enroll_name } else { name.trim().chars().take(60).collect() };
-            let existing: Vec<CredentialID> = devices.load().iter().map(|d| d.passkey.cred_id().clone()).collect();
+            let name: String = if !enroll_name.is_empty() && enroll_name != "device" {
+                enroll_name
+            } else if name.trim().is_empty() {
+                "device".into()
+            } else {
+                name.trim().chars().take(60).collect()
+            };
+            if !passkey {
+                return match add_device(devices, device, name.clone(), None).await {
+                    Ok(()) => ok(json!({ "name": name, "paired": true })),
+                    Err(e) => fail(e),
+                };
+            }
+            let existing: Vec<CredentialID> =
+                devices.load().iter().filter_map(|d| d.passkey.as_ref().map(|p| p.cred_id().clone())).collect();
             let started = devices.webauthn.start_passkey_registration(Uuid::from_u128(USER_ID), "agent-vault", "agent-vault approvals", Some(existing));
             let (options, state) = match started {
                 Ok(started) => started,
@@ -233,21 +264,10 @@ async fn handle_json(app: &App, device: EndpointId, request: Request) -> Value {
                 Ok(passkey) => passkey,
                 Err(e) => return fail(format!("The passkey was not accepted: {e}")),
             };
-            let _guard = devices.file_lock.lock().await;
-            let mut all = devices.load();
-            all.retain(|d| d.endpoint != device);
-            all.push(Device {
-                name: ceremony.item.clone(),
-                endpoint: device,
-                created: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
-                passkey,
-            });
-            if let Err(e) = devices.save(&all) {
-                return fail(format!("Could not save the device: {e}"));
+            match add_device(devices, device, ceremony.item.clone(), Some(passkey)).await {
+                Ok(()) => ok(json!({ "name": ceremony.item, "paired": true })),
+                Err(e) => fail(e),
             }
-            let _ = fs::remove_file(devices.data_dir.join("device-enroll"));
-            log(json!({ "event": "device_added", "name": ceremony.item, "endpoint": device.fmt_short().to_string() }));
-            ok(json!({ "name": ceremony.item }))
         }
         other => {
             let Some(paired) = devices.load().into_iter().find(|d| d.endpoint == device) else {
@@ -268,6 +288,17 @@ async fn authorized(app: &App, paired: Device, request: Request) -> Value {
             let version = *devices.version.borrow();
             ok(json!({ "version": version, "items": devices.items() }))
         }
+        Request::Approve { id } => {
+            if paired.passkey.is_some() {
+                return fail("This device approves with its passkey.");
+            }
+            if devices.decide(&id, "approved") {
+                log(json!({ "event": "device_decision", "device": paired.name, "item": id, "status": "approved", "method": "click" }));
+                ok(json!({}))
+            } else {
+                fail("This request was already answered or expired.")
+            }
+        }
         Request::Deny { id } => {
             if devices.decide(&id, "denied") {
                 log(json!({ "event": "device_decision", "device": paired.name, "item": id, "status": "denied" }));
@@ -280,7 +311,10 @@ async fn authorized(app: &App, paired: Device, request: Request) -> Value {
             if !devices.is_open(&id) {
                 return fail("This request was already answered or expired.");
             }
-            let (options, state) = match devices.webauthn.start_passkey_authentication(std::slice::from_ref(&paired.passkey)) {
+            let Some(passkey) = paired.passkey.as_ref() else {
+                return fail("This device was paired without a passkey. Use Approve.");
+            };
+            let (options, state) = match devices.webauthn.start_passkey_authentication(std::slice::from_ref(passkey)) {
                 Ok(started) => started,
                 Err(e) => return fail(e.to_string()),
             };
@@ -311,7 +345,9 @@ async fn authorized(app: &App, paired: Device, request: Request) -> Value {
                 let _guard = devices.file_lock.lock().await;
                 let mut all = devices.load();
                 for device in all.iter_mut().filter(|d| d.endpoint == paired.endpoint) {
-                    device.passkey.update_credential(&result);
+                    if let Some(passkey) = device.passkey.as_mut() {
+                        passkey.update_credential(&result);
+                    }
                 }
                 let _ = devices.save(&all);
             }

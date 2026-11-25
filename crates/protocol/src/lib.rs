@@ -18,13 +18,22 @@ pub const ORIGIN: &str = "https://agent-vault.local";
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    /// Starts pairing with a one-time token from `agent-vault device add`. Answers with passkey
-    /// registration options (`ceremony`, `options`).
-    PairStart { token: String, name: String },
+    /// Starts pairing with a one-time token from `agent-vault device add`. Without `passkey`, the
+    /// device is paired at once and approves with `Approve`. With it, the answer has passkey
+    /// registration options (`ceremony`, `options`) for `PairFinish`, and the device approves
+    /// with `ApproveStart` and `ApproveFinish`.
+    PairStart {
+        token: String,
+        name: String,
+        #[serde(default)]
+        passkey: bool,
+    },
     PairFinish { token: String, ceremony: String, credential: Value },
     /// Waits up to `wait` seconds for the list to change from version `since`.
     Pending { since: u64, wait: u64 },
     Deny { id: String },
+    /// Approves for a device paired without a passkey: the paired device key is the proof.
+    Approve { id: String },
     /// Answers with passkey authentication options (`ceremony`, `options`).
     ApproveStart { id: String },
     ApproveFinish { ceremony: String, credential: Value },

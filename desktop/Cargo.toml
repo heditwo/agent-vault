@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 agent-vault-protocol = { path = "../crates/protocol" }
-base64 = "0.23.1"
 iroh = "1.5.0"
 # Rune is pre-release: pinned to one rev of its dev branch, bumped together with the patches below.
 rune = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
@@ -22,7 +21,7 @@ sha2 = "0.11.2"
 tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }

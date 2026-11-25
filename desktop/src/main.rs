@@ -1,9 +1,8 @@
-//! agent-vault desktop: approve agent requests from the tray with Windows Hello.
+//! agent-vault desktop: approve agent requests from the tray.
 //! `cargo run -- --snap target/pending.png --scene pending` renders the window headless.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod hello;
 mod install;
 mod net;
 
@@ -92,7 +91,7 @@ fn request<S: Sends + 'static>(item: &Item, snap: &Snapshot, t: Theme, dark: boo
                 .center_y()
                 .child(button::<S>(
                     format!("approve-{}", item.id),
-                    if working { "Waiting for Windows Hello…" } else { "Approve" },
+                    if working { "Approving…" } else { "Approve" },
                     true,
                     idle,
                     t,
@@ -134,7 +133,7 @@ fn setup(s: &State, t: Theme, dark: bool) -> El {
         .border(1.0, t.card_border)
         .child(text("Pair this PC with your vault").font(type_::TITLE).color(t.text))
         .child(
-            text("1. Over SSH, run:  agent-vault device add\n2. Paste the ticket it shows here.\n3. Confirm with Windows Hello.")
+            text("1. Over SSH, run:  agent-vault device add \"Windows PC\"\n2. Paste the ticket it shows here, then press Pair.")
                 .font(type_::BODY)
                 .color(t.text_secondary)
                 .wrap(),
@@ -166,7 +165,7 @@ fn setup(s: &State, t: Theme, dark: bool) -> El {
         )
         .child(button::<State>(
             "pair".into(),
-            if busy { "Waiting for Windows Hello…" } else { "Pair with Windows Hello" },
+            if busy { "Pairing…" } else { "Pair" },
             true,
             ready,
             t,

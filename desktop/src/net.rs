@@ -3,16 +3,15 @@
 
 use std::{fs, path::PathBuf, time::Duration};
 
-use agent_vault_protocol::{ALPN, Item, ORIGIN, Request, Ticket, call, fetch};
+use agent_vault_protocol::{ALPN, Item, Request, Ticket, call, fetch};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{Connection, presets},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::{hello, install};
+use crate::install;
 
 pub enum Command {
     Pair(String),
@@ -169,8 +168,8 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>) {
                     }
                     Command::Approve(id) => {
                         net.show(|s| { s.busy = Some(id.clone()); s.message = None; });
-                        let result = approve(connection.as_ref().unwrap(), &id).await;
-                        net.show(|s| { s.busy = None; s.message = result.err().filter(|e| !e.contains("cancelled")); });
+                        let result = call(connection.as_ref().unwrap(), &Request::Approve { id }).await;
+                        net.show(|s| { s.busy = None; s.message = result.err(); });
                     }
                     Command::Deny(id) => {
                         net.show(|s| { s.busy = Some(id.clone()); s.message = None; });
@@ -221,26 +220,9 @@ async fn poll(connection: Connection, updates: mpsc::UnboundedSender<Result<Vec<
 async fn pair(endpoint: &Endpoint, ticket: &str) -> Result<Connection, String> {
     let ticket: Ticket = ticket.parse()?;
     let conn = connect(endpoint, ticket.broker).await?;
-    let started = call(&conn, &Request::PairStart { token: ticket.token.clone(), name: device_name() }).await?;
-    let options = started["options"].clone();
-    let credential = tokio::task::spawn_blocking(move || hello::register(&options, ORIGIN))
-        .await
-        .map_err(|e| e.to_string())??;
-    let ceremony = started["ceremony"].as_str().unwrap_or_default().to_owned();
-    call(&conn, &Request::PairFinish { token: ticket.token, ceremony, credential }).await?;
+    call(&conn, &Request::PairStart { token: ticket.token, name: device_name(), passkey: false }).await?;
     save_config(&Config { broker: ticket.broker })?;
     Ok(conn)
-}
-
-async fn approve(connection: &Connection, id: &str) -> Result<(), String> {
-    let started = call(connection, &Request::ApproveStart { id: id.to_owned() }).await?;
-    let options = started["options"].clone();
-    let credential: Value = tokio::task::spawn_blocking(move || hello::approve(&options, ORIGIN))
-        .await
-        .map_err(|e| e.to_string())??;
-    let ceremony = started["ceremony"].as_str().unwrap_or_default().to_owned();
-    call(connection, &Request::ApproveFinish { ceremony, credential }).await?;
-    Ok(())
 }
 
 /// Installs the build the broker serves when it differs from this one. True: the new build is

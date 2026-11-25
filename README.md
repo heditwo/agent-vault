@@ -99,14 +99,15 @@ Limits:
 `desktop/` is a tray app for Windows, made with [Rune](https://github.com/anomalyco/rune). It connects to the broker with [iroh](https://www.iroh.computer): an encrypted QUIC connection to the broker's public key, direct when possible, through n0's relays if not. It needs no open port, certificate, or Tailscale.
 
 - When an agent asks for something, a card shows in the corner of the screen, with Approve and Deny. The request also goes to Hark. The first answer wins, and the broker closes the other one.
-- Approve needs Windows Hello (PIN, fingerprint, or face). The app signs the request with a passkey that Windows Hello keeps, and the broker checks the signature with the passkey it saved when you paired. A click alone, or a copy of the app's files, cannot approve.
+- A click on Approve is enough, like a tap in Hark. The broker accepts it only from a paired device: the app proves it with its own iroh key, which it made when you paired. Any program that runs as you on that PC can use that key, so pair only a PC that you trust.
 - If Hark fails, for example because the token expired, the app still works.
+- The broker can also pair a device with a passkey (Windows Hello or a security key), so that each approval needs a signature. The app does not use this yet.
 
 Install and pair a PC:
 
 1. Download `agent-vault.exe` from the GitHub release, and start it. It installs itself for your user in `%LocalAppData%\agent-vault`, with a Start menu entry, an entry in Settings > Apps (to uninstall), and a start at login. No administrator rights are necessary.
 2. Over SSH, run `agent-vault device add "Windows PC"`. It shows a ticket (`av1.…`), valid for 10 minutes and one device.
-3. Paste the ticket into the app, and confirm with Windows Hello.
+3. Paste the ticket into the app, and press Pair.
 
 Updates come from the broker, not from the internet:
 

@@ -124,7 +124,6 @@ name = "agent-vault-desktop"
 version = "0.1.0"
 dependencies = [
  "agent-vault-protocol",
- "base64 0.23.1",
  "iroh",
  "rune",
  "serde",
