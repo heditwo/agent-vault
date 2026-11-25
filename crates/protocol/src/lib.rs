@@ -10,6 +10,7 @@ use serde_json::Value;
 
 pub const ALPN: &[u8] = b"agent-vault/approvals/1";
 pub const MAX_MESSAGE: usize = 256 * 1024;
+pub const MAX_DOWNLOAD: usize = 256 * 1024 * 1024;
 /// The WebAuthn relying party for device passkeys. Apps are native, so no web page serves it.
 pub const RP_ID: &str = "agent-vault.local";
 pub const ORIGIN: &str = "https://agent-vault.local";
@@ -27,6 +28,10 @@ pub enum Request {
     /// Answers with passkey authentication options (`ceremony`, `options`).
     ApproveStart { id: String },
     ApproveFinish { ceremony: String, credential: Value },
+    /// The desktop build the broker serves: `{"update": {"commit", "sha256", "size"}}` or `null`.
+    UpdateInfo,
+    /// Answers with the raw bytes of that build, not JSON.
+    UpdateDownload,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -79,4 +84,13 @@ pub async fn call(connection: &Connection, request: &Request) -> Result<Value, S
     } else {
         Err(answer["error"].as_str().unwrap_or("The broker refused the request.").to_owned())
     }
+}
+
+/// Sends one request and reads a raw answer, for `UpdateDownload`.
+pub async fn fetch(connection: &Connection, request: &Request) -> Result<Vec<u8>, String> {
+    let (mut send, mut recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
+    let body = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    send.write_all(&body).await.map_err(|e| e.to_string())?;
+    send.finish().map_err(|e| e.to_string())?;
+    recv.read_to_end(MAX_DOWNLOAD).await.map_err(|e| e.to_string())
 }

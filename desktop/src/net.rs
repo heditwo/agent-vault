@@ -3,7 +3,7 @@
 
 use std::{fs, path::PathBuf, time::Duration};
 
-use agent_vault_protocol::{ALPN, Item, ORIGIN, Request, Ticket, call};
+use agent_vault_protocol::{ALPN, Item, ORIGIN, Request, Ticket, call, fetch};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{Connection, presets},
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::hello;
+use crate::{hello, install};
 
 pub enum Command {
     Pair(String),
@@ -124,6 +124,7 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>) {
     let (updates, mut update_rx) = mpsc::unbounded_channel::<Result<Vec<Item>, String>>();
     let mut connection: Option<Connection> = None;
     let mut retry = tokio::time::Instant::now();
+    let mut update_check = tokio::time::Instant::now() + Duration::from_secs(20);
 
     loop {
         if connection.is_none() && tokio::time::Instant::now() >= retry {
@@ -188,6 +189,16 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>) {
                 None => return,
             },
             _ = tokio::time::sleep_until(wake), if connection.is_none() => {}
+            _ = tokio::time::sleep_until(update_check), if connection.is_some() => {
+                update_check = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
+                if net.snapshot.items.is_empty() && net.snapshot.busy.is_none() {
+                    match update(connection.as_ref().unwrap()).await {
+                        Ok(false) => {}
+                        Ok(true) => std::process::exit(0),
+                        Err(e) => net.show(|s| s.message = Some(format!("Update failed: {e}"))),
+                    }
+                }
+            }
         }
     }
 }
@@ -230,4 +241,28 @@ async fn approve(connection: &Connection, id: &str) -> Result<(), String> {
     let ceremony = started["ceremony"].as_str().unwrap_or_default().to_owned();
     call(connection, &Request::ApproveFinish { ceremony, credential }).await?;
     Ok(())
+}
+
+/// Installs the build the broker serves when it differs from this one. True: the new build is
+/// starting and this process must exit.
+async fn update(connection: &Connection) -> Result<bool, String> {
+    if install::BUILD == "dev" {
+        return Ok(false);
+    }
+    let info = call(connection, &Request::UpdateInfo).await?;
+    let update = &info["update"];
+    let (Some(commit), Some(expected)) = (update["commit"].as_str(), update["sha256"].as_str()) else {
+        return Ok(false);
+    };
+    if commit == install::BUILD {
+        return Ok(false);
+    }
+    let bytes = fetch(connection, &Request::UpdateDownload).await?;
+    use sha2::Digest as _;
+    let digest: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if !digest.eq_ignore_ascii_case(expected) {
+        return Err("The download does not match its checksum.".into());
+    }
+    install::apply_update(&bytes)?;
+    Ok(true)
 }

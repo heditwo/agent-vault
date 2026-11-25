@@ -102,11 +102,18 @@ Limits:
 - Approve needs Windows Hello (PIN, fingerprint, or face). The app signs the request with a passkey that Windows Hello keeps, and the broker checks the signature with the passkey it saved when you paired. A click alone, or a copy of the app's files, cannot approve.
 - If Hark fails, for example because the token expired, the app still works.
 
-Pair a PC:
+Install and pair a PC:
 
-1. Download `agent-vault.exe` from the latest `desktop` workflow run on GitHub (Actions > desktop > Artifacts), and start it. It adds itself to the programs that start with Windows.
+1. Download `agent-vault.exe` from the GitHub release, and start it. It installs itself for your user in `%LocalAppData%\agent-vault`, with a Start menu entry, an entry in Settings > Apps (to uninstall), and a start at login. No administrator rights are necessary.
 2. Over SSH, run `agent-vault device add "Windows PC"`. It shows a ticket (`av1.…`), valid for 10 minutes and one device.
 3. Paste the ticket into the app, and confirm with Windows Hello.
+
+Updates come from the broker, not from the internet:
+
+- GitHub Actions builds `agent-vault.exe` for each commit that changes the app.
+- `sudo agent-vault-deploy` gets that build for the commit it deploys (it waits for the build if necessary), and shows its hash in the phone prompt with the broker change. Only after you approve does the broker serve it.
+- Paired apps check the broker at start and every 6 hours. When no request is open, they download the build over iroh, check its SHA-256, replace themselves, and restart.
+- The deploy reads the builds from GitHub with a read-only token. Save it once with `agent-vault github-token` over SSH.
 
 `agent-vault device list` and `agent-vault device remove <name>` manage the paired devices.
 

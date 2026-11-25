@@ -6,6 +6,11 @@ use std::{
 };
 
 use agent_vault_protocol::{ALPN, Item, MAX_MESSAGE, ORIGIN, RP_ID, Request};
+
+enum Answer {
+    Json(Value),
+    Bytes(Vec<u8>),
+}
 use iroh::{
     Endpoint, EndpointId, SecretKey,
     endpoint::{Connection, presets},
@@ -178,7 +183,20 @@ fn fail(message: impl Into<String>) -> Value {
     json!({ "ok": false, "error": message.into() })
 }
 
-async fn handle(app: &App, device: EndpointId, request: Request) -> Value {
+async fn handle(app: &App, device: EndpointId, request: Request) -> Answer {
+    if let Request::UpdateDownload = request {
+        if !app.devices.load().iter().any(|d| d.endpoint == device) {
+            return Answer::Json(fail("This device is not paired."));
+        }
+        return match fs::read(app.devices.data_dir.join("desktop/agent-vault.exe")) {
+            Ok(bytes) => Answer::Bytes(bytes),
+            Err(_) => Answer::Json(fail("The broker has no desktop build.")),
+        };
+    }
+    Answer::Json(handle_json(app, device, request).await)
+}
+
+async fn handle_json(app: &App, device: EndpointId, request: Request) -> Value {
     let devices = &app.devices;
     match request {
         Request::PairStart { token, name } => {
@@ -304,7 +322,14 @@ async fn authorized(app: &App, paired: Device, request: Request) -> Value {
                 fail("This request was already answered or expired.")
             }
         }
-        Request::PairStart { .. } | Request::PairFinish { .. } => fail("This device is already paired."),
+        Request::UpdateInfo => {
+            let update = fs::read_to_string(devices.data_dir.join("desktop/version.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .unwrap_or(Value::Null);
+            ok(json!({ "update": update }))
+        }
+        Request::PairStart { .. } | Request::PairFinish { .. } | Request::UpdateDownload => fail("This device is already paired."),
     }
 }
 
@@ -326,11 +351,15 @@ impl ProtocolHandler for Approvals {
                 let answer = match recv.read_to_end(MAX_MESSAGE).await {
                     Ok(bytes) => match serde_json::from_slice::<Request>(&bytes) {
                         Ok(request) => handle(&app, device, request).await,
-                        Err(_) => fail("The request is not valid."),
+                        Err(_) => Answer::Json(fail("The request is not valid.")),
                     },
                     Err(_) => return,
                 };
-                let _ = send.write_all(answer.to_string().as_bytes()).await;
+                let bytes = match answer {
+                    Answer::Json(value) => value.to_string().into_bytes(),
+                    Answer::Bytes(bytes) => bytes,
+                };
+                let _ = send.write_all(&bytes).await;
                 let _ = send.finish();
             });
         }

@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod hello;
+mod install;
 mod net;
 
 use std::sync::{Arc, Mutex};
@@ -203,6 +204,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(status(&s.snap, t)),
         )
         .child(body)
+        .child(spacer())
+        .child(text(format!("Version {}", install::version())).key("version").font(type_::LABEL).color(t.text_secondary))
 }
 
 fn card(c: &Card, cx: &mut Cx<Card>) -> El {
@@ -269,30 +272,28 @@ fn tray_icon(alert: bool) -> TrayIcon {
     TrayIcon::rgba(SIZE, SIZE, pixels)
 }
 
-#[cfg(windows)]
-fn start_with_windows() {
-    use windows::{
-        Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW},
-        core::w,
-    };
-    let Ok(exe) = std::env::current_exe() else { return };
-    let value: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        let _ = RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            w!("agent-vault"),
-            REG_SZ.0,
-            Some(value.as_ptr().cast()),
-            (value.len() * 2) as u32,
-        );
-    }
-}
-
 fn main() {
     let headless = std::env::args().any(|a| a.starts_with("--snap") || a.starts_with("--tree") || a == "--list-scenes" || a.starts_with("--script"));
-    if !headless && !rune::single_instance(APP_ID) {
-        return;
+    if !headless {
+        let after_update = std::env::args().any(|a| a == "--after-update");
+        let mut claimed = false;
+        if !install::prepare(|| {
+            claimed = rune::single_instance(APP_ID);
+            claimed
+        }) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if after_update { 15 } else { 0 });
+        while !claimed {
+            claimed = rune::single_instance(APP_ID);
+            if claimed || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        if !claimed {
+            return;
+        }
     }
 
     let mut app = App::new(AppSpec::<State> {
@@ -309,9 +310,6 @@ fn main() {
     if headless {
         return app.run();
     }
-
-    #[cfg(windows)]
-    start_with_windows();
 
     let overlay: OverlayHandle<Card> = app.overlay(
         OverlaySpec {

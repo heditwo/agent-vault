@@ -18,6 +18,8 @@ INSTALLED_BIN=/usr/local/lib/agent-vault/agent-vaultd
 HARK_API=https://hark.fyi/api/agent
 HARK_TOKEN_FILE=/etc/agent-vault/hark-token
 PROMPT_SECONDS=300
+GITHUB_TOKEN_FILE=/etc/agent-vault-deploy/github-token
+DESKTOP_DIR=/var/lib/agent-vault/desktop
 
 exec 9>/run/agent-vault-deploy.lock
 flock -n 9 || { echo "Another deploy is running." >&2; exit 1; }
@@ -38,10 +40,60 @@ commit="$(head -c 4096 "$work/repo.bundle" | grep -a -m1 -E '^[0-9a-f]{40} HEAD$
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "Could not read the commit." >&2; exit 1; }
 short="${commit:0:7}"
 installed="$(cat "$STATE/installed-commit" 2>/dev/null || true)"
-if [[ "$commit" == "$installed" ]]; then
-  echo "Commit $short is already installed."
-  exit 0
-fi
+desktop_installed="$(jq -r '.commit // empty' "$DESKTOP_DIR/version.json" 2>/dev/null || true)"
+broker_needed=true
+[[ "$commit" != "$installed" ]] || broker_needed=false
+
+github() {
+  curl -fsSL --max-time 120 -H @"$work/github-headers" "$@"
+}
+
+desktop_ready=false
+fetch_desktop() {
+  if [[ ! -s "$GITHUB_TOKEN_FILE" || -z "${GITHUB_REPO:-}" ]]; then
+    echo "No GitHub token, so the desktop app is not updated. Run 'agent-vault github-token' over SSH."
+    return 0
+  fi
+  [[ "$desktop_installed" != "$commit" ]] || return 0
+  printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\nX-GitHub-Api-Version: 2022-11-28\n' \
+    "$(cat "$GITHUB_TOKEN_FILE")" >"$work/github-headers"
+  local api="https://api.github.com/repos/$GITHUB_REPO/actions" deadline=$((SECONDS + 3600)) runs run
+  local run_id run_status run_conclusion
+  while :; do
+    runs="$(github "$api/workflows/desktop.yml/runs?head_sha=$commit&event=push&per_page=10")" || {
+      echo "GitHub did not answer, so the desktop app is not updated."
+      return 0
+    }
+    run="$(jq -r --arg c "$commit" '[.workflow_runs[] | select(.head_sha == $c and .head_branch == "main"
+      and .path == ".github/workflows/desktop.yml")] | sort_by(.run_number) | last // empty
+      | [.id, .status, (.conclusion // "-")] | @tsv' <<<"$runs")"
+    if [[ -z "$run" ]]; then
+      echo "No desktop build for $short (the desktop app did not change)."
+      return 0
+    fi
+    IFS=$'\t' read -r run_id run_status run_conclusion <<<"$run"
+    [[ "$run_status" != completed ]] || break
+    if (( SECONDS >= deadline )); then
+      echo "The desktop build did not finish in time, so the desktop app is not updated."
+      return 0
+    fi
+    echo "Waiting for the desktop build on GitHub ($run_status)..."
+    sleep 30
+  done
+  if [[ "$run_conclusion" != success ]]; then
+    echo "The desktop build failed on GitHub, so the desktop app is not updated."
+    return 0
+  fi
+  local url
+  url="$(github "$api/runs/$run_id/artifacts" | jq -r '.artifacts[] | select(.name == "agent-vault-windows" and (.expired | not))
+    | .archive_download_url' | head -1)" || true
+  [[ -n "$url" ]] || { echo "The desktop build has no download."; return 0; }
+  github -o "$work/desktop.zip" "$url" || { echo "The desktop download failed."; return 0; }
+  bsdtar -xOf "$work/desktop.zip" agent-vault.exe >"$work/agent-vault.exe" 2>/dev/null || true
+  [[ -s "$work/agent-vault.exe" ]] || { echo "The desktop download has no agent-vault.exe."; return 0; }
+  desktop_sha="$(sha256sum "$work/agent-vault.exe" | cut -d' ' -f1)"
+  desktop_ready=true
+}
 
 install -m644 -o "$BUILD_USER" "$work/repo.bundle" "$BUILD_HOME/repo.bundle"
 [[ -d "$BUILD_HOME/src/.git" ]] || as_build git init -q "$BUILD_HOME/src"
@@ -60,6 +112,7 @@ else
   since=""
 fi
 
+if $broker_needed; then
 echo "Building $short: $subject"
 as_build cargo build --release --locked --manifest-path "$BUILD_HOME/src/Cargo.toml" >"$work/build.log" 2>&1 || {
   tail -20 "$work/build.log" >&2
@@ -69,6 +122,13 @@ as_build cargo build --release --locked --manifest-path "$BUILD_HOME/src/Cargo.t
 pkill -KILL -u "$BUILD_USER" 2>/dev/null || true
 install -m755 "$BUILD_HOME/target/release/agent-vaultd" "$work/agent-vaultd"
 digest="$(sha256sum "$work/agent-vaultd" | cut -c1-12)"
+fi
+
+fetch_desktop
+if ! $broker_needed && ! $desktop_ready; then
+  echo "Commit $short is already installed."
+  exit 0
+fi
 
 hark() {
   local method="$1" path="$2" body="${3:-}"
@@ -79,7 +139,15 @@ hark() {
     ${body:+--data "$body"}
 }
 
-prompt="Commit $short \"$subject\". $changes $since. Binary $digest."
+prompt="Commit $short \"$subject\"."
+if $broker_needed; then
+  prompt+=" Broker: $changes $since, binary $digest."
+else
+  prompt+=" Broker unchanged."
+fi
+if $desktop_ready; then
+  prompt+=" Desktop app ${desktop_sha:0:12}."
+fi
 request="$(jq -n --arg prompt "${prompt:0:240}" --argjson expires "$PROMPT_SECONDS" '{
   title: "INSTALL new agent-vault code?", prompt: $prompt, kind: "approval",
   presentation: "live_activity", style: "shell",
@@ -100,6 +168,19 @@ if [[ "$status" != approved ]]; then
 fi
 
 echo "Approved. Installing $short..."
+if $desktop_ready; then
+  install -d -m755 -o agent-vault -g agent-vault "$DESKTOP_DIR"
+  install -m644 -o agent-vault -g agent-vault "$work/agent-vault.exe" "$DESKTOP_DIR/agent-vault.exe.new"
+  mv -f "$DESKTOP_DIR/agent-vault.exe.new" "$DESKTOP_DIR/agent-vault.exe"
+  jq -n --arg commit "$commit" --arg sha256 "$desktop_sha" --argjson size "$(stat -c %s "$work/agent-vault.exe")" \
+    '{commit: $commit, sha256: $sha256, size: $size}' >"$work/version.json"
+  install -m644 -o agent-vault -g agent-vault "$work/version.json" "$DESKTOP_DIR/version.json.new"
+  mv -f "$DESKTOP_DIR/version.json.new" "$DESKTOP_DIR/version.json"
+  echo "The desktop app $short is ready. Paired apps update when they are idle."
+fi
+if ! $broker_needed; then
+  exit 0
+fi
 install -d -m700 "$STATE"
 cp -p "$INSTALLED_BIN" "$STATE/agent-vaultd.previous"
 install -m755 -o root -g root "$work/agent-vaultd" "$INSTALLED_BIN"

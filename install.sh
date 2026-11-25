@@ -27,7 +27,9 @@ install -d -m700 -o agent-vault -g agent-vault /etc/agent-vault
 install -d -m700 -o agent-vault -g agent-vault /var/lib/agent-vault/pending
 
 install -Dm755 -o root -g root agent-vault-deploy /usr/local/sbin/agent-vault-deploy
-printf 'REPO=%q\nREPO_USER=%q\n' "$PWD" "$repo_user" >/etc/agent-vault-deploy.conf
+github_repo="$(runuser -u "$repo_user" -- git -C "$PWD" remote get-url origin 2>/dev/null | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##')"
+printf 'REPO=%q\nREPO_USER=%q\nGITHUB_REPO=%q\n' "$PWD" "$repo_user" "$github_repo" >/etc/agent-vault-deploy.conf
+install -d -m700 /etc/agent-vault-deploy
 chmod 644 /etc/agent-vault-deploy.conf
 install -d -m700 /var/lib/agent-vault-deploy
 if [[ -n "$commit" ]]; then

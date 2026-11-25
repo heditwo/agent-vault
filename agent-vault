@@ -24,6 +24,7 @@ Usage: agent-vault <command>
   pending             Show password changes and new logins that were not saved
   pending show <id>   Show one of them, with its passwords
   pending clear <id>  Delete one of them (use --all for all)
+  github-token        Save a read-only GitHub token so deploys can ship the desktop app
   device add [name]   Show a one-time ticket to pair the desktop app
   device list         List the paired devices
   device remove <n>   Remove a paired device by name
@@ -62,6 +63,20 @@ case "${1:-}" in
     printf '%s\n' "$token" | sudo install -m600 -o "$VAULT_USER" -g "$VAULT_USER" /dev/stdin /etc/agent-vault/hark-token
     sudo systemctl restart agent-vault
     echo "Saved. The broker restarted."
+    ;;
+  github-token)
+    repo="$(sed -n 's/^GITHUB_REPO=//p' /etc/agent-vault-deploy.conf 2>/dev/null)"
+    [[ -n "$repo" ]] || { echo "Run install.sh first." >&2; exit 1; }
+    echo "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new"
+    echo "  Repository access: only $repo"
+    echo "  Permissions: Actions: Read-only (Metadata: Read-only is added by itself)"
+    read -rsp "Token: " token
+    echo
+    status="$(printf 'Authorization: Bearer %s\n' "$token" |
+      curl -s -o /dev/null -w '%{http_code}' -H @- "https://api.github.com/repos/$repo/actions/workflows/desktop.yml")"
+    [[ "$status" == 200 ]] || { echo "GitHub refused the token (HTTP $status). Check the repository and the Actions permission." >&2; exit 1; }
+    printf '%s\n' "$token" | sudo install -m600 -o root -g root /dev/stdin /etc/agent-vault-deploy/github-token
+    echo "Saved. Deploys now ship the desktop app."
     ;;
   unlock)
     as_vault rbw unlock
