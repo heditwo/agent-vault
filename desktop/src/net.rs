@@ -182,12 +182,20 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
                             Err(e) => net.show(|s| { s.busy = None; s.message = Some(e); }),
                         }
                     }
-                    Command::CheckUpdate => {
-                        update_check = tokio::time::Instant::now();
-                        if install::BUILD == "dev" {
-                            net.show(|s| s.message = Some("Development builds do not update.".into()));
-                        }
-                    }
+                    Command::CheckUpdate => match connection.as_ref() {
+                        None => net.show(|s| s.message = Some("Not connected to the vault.".into())),
+                        Some(_) if install::BUILD == "dev" => net.show(|s| s.message = Some("Development builds do not update.".into())),
+                        Some(conn) => match available(conn).await {
+                            Ok(None) => net.show(|s| { s.update = None; s.message = Some("Agent Vault is up to date.".into()); }),
+                            Ok(Some((commit, _))) => {
+                                net.show(|s| { s.update = Some(commit.chars().take(7).collect()); s.message = None; });
+                                if auto_update.load(Ordering::Relaxed) {
+                                    update_check = tokio::time::Instant::now();
+                                }
+                            }
+                            Err(e) => net.show(|s| s.message = Some(format!("Update check failed: {e}"))),
+                        },
+                    },
                     Command::LoadHistory => {
                         if let Some(conn) = connection.as_ref() {
                             match load_history(conn).await {

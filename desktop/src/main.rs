@@ -442,7 +442,24 @@ fn settings_page(s: &State, t: Theme, dark: bool) -> El {
         .w_full()
         .gap(space::S3)
         .child(rows)
-        .child(text(format!("{} {} ({})", install::NAME, env!("CARGO_PKG_VERSION"), install::version())).key("version").font(type_::LABEL).color(t.text_secondary))
+        .child(
+            row()
+                .w_full()
+                .gap(space::S3)
+                .center_y()
+                .child(text(format!("{} {} ({})", install::NAME, env!("CARGO_PKG_VERSION"), install::version())).key("version").font(type_::LABEL).color(t.text_secondary))
+                .child(spacer())
+                .child(button::<State>(
+                    "check-update".into(),
+                    if s.snap.update.is_some() { "Install update" } else { "Check for updates" },
+                    s.snap.update.is_some(),
+                    s.snap.busy.is_none() && s.snap.link == Link::Connected,
+                    t,
+                    dark,
+                    |s| s.send(if s.snap.update.is_some() { Command::InstallUpdate } else { Command::CheckUpdate }),
+                )),
+        )
+        .children(s.snap.message.clone().map(|message| text(message).key("update-message").font(type_::LABEL).color(t.text_secondary).wrap()))
         .children(install::PROBLEM.get().map(|problem| text(problem.clone()).key("problem").font(type_::LABEL).color(t.text_secondary).wrap()))
 }
 
