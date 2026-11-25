@@ -286,7 +286,11 @@ async fn authorized(app: &App, paired: Device, request: Request) -> Value {
             let wait = Duration::from_secs(wait.min(55));
             let _ = tokio::time::timeout(wait, version.wait_for(|current| *current != since)).await;
             let version = *devices.version.borrow();
-            ok(json!({ "version": version, "items": devices.items() }))
+            let update = fs::read_to_string(devices.data_dir.join("desktop/version.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|info| info["commit"].as_str().map(str::to_owned));
+            ok(json!({ "version": version, "items": devices.items(), "update": update }))
         }
         Request::Approve { id } => {
             if paired.passkey.is_some() {

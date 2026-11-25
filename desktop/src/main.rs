@@ -489,7 +489,14 @@ fn lock_glyph(color: Color) -> El {
         .child(el().size(14.0, 9.0).radius(2.5).fill(color).offset(0.0, -2.0))
 }
 
-fn update_banner(version: &str, busy: bool, t: Theme, dark: bool) -> El {
+fn update_banner(version: &str, busy: bool, auto: bool, t: Theme, dark: bool) -> El {
+    let detail = if busy {
+        format!("Installing version {version}. Agent Vault restarts in a moment.")
+    } else if auto {
+        format!("Version {version} is ready. It installs when no request is open.")
+    } else {
+        format!("Version {version} is ready on your vault.")
+    };
     row()
         .key("update-banner")
         .w_full()
@@ -506,7 +513,7 @@ fn update_banner(version: &str, busy: bool, t: Theme, dark: bool) -> El {
                 .grow(1.0)
                 .gap(2.0)
                 .child(text("Update available").font(type_::TITLE).color(t.text))
-                .child(text(format!("Version {version} is ready on your vault.")).font(type_::LABEL).color(t.text_secondary)),
+                .child(text(detail).font(type_::LABEL).color(t.text_secondary).wrap()),
         )
         .child(button::<State>("install-update".into(), if busy { "Installing…" } else { "Install" }, true, !busy, t, dark, |s| {
             s.send(Command::InstallUpdate)
@@ -518,7 +525,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tok::theme(dark);
     let mut body = col().key("body").w_full().gap(space::S3).px(space::S6).py(space::S3);
     if let Some(version) = &s.snap.update {
-        body = body.child(update_banner(version, s.snap.busy.as_deref() == Some("update"), t, dark));
+        body = body.child(update_banner(version, s.snap.busy.as_deref() == Some("update"), s.settings.auto_update, t, dark));
     }
     if s.page == Page::Settings {
         body = body.child(settings_page(s, t, dark));

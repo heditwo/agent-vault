@@ -132,7 +132,7 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
         Err(e) => return net.show(|s| s.link = Link::Offline(format!("Network setup failed: {e}"))),
     };
 
-    let (updates, mut update_rx) = mpsc::unbounded_channel::<Result<Vec<Item>, String>>();
+    let (updates, mut update_rx) = mpsc::unbounded_channel::<Result<(Vec<Item>, Option<String>), String>>();
     let mut connection: Option<Connection> = None;
     let mut retry = tokio::time::Instant::now();
     let mut update_check = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -216,7 +216,14 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
                 }
             }
             update = update_rx.recv() => match update {
-                Some(Ok(items)) => net.show(|s| s.items = items),
+                Some(Ok((items, served))) => {
+                    let newer = served.filter(|commit| install::BUILD != "dev" && commit != install::BUILD);
+                    let short = newer.as_ref().map(|commit| commit.chars().take(7).collect::<String>());
+                    if short.is_some() && net.snapshot.update != short && auto_update.load(Ordering::Relaxed) {
+                        update_check = tokio::time::Instant::now() + Duration::from_secs(3);
+                    }
+                    net.show(|s| { s.items = items; s.update = short; });
+                }
                 Some(Err(e)) => {
                     connection = None;
                     retry = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -233,9 +240,10 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
                     Ok(Some((commit, sha256))) => {
                         let idle = net.snapshot.items.is_empty() && net.snapshot.busy.is_none();
                         if auto_update.load(Ordering::Relaxed) && idle {
+                            net.show(|s| { s.update = Some(commit.chars().take(7).collect()); s.busy = Some("update".into()); });
                             match install_update(conn, &sha256).await {
                                 Ok(()) => std::process::exit(0),
-                                Err(e) => net.show(|s| s.message = Some(format!("Update failed: {e}"))),
+                                Err(e) => net.show(|s| { s.busy = None; s.message = Some(format!("Update failed: {e}")); }),
                             }
                         } else {
                             if auto_update.load(Ordering::Relaxed) {
@@ -251,13 +259,14 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
     }
 }
 
-async fn poll(connection: Connection, updates: mpsc::UnboundedSender<Result<Vec<Item>, String>>) {
+async fn poll(connection: Connection, updates: mpsc::UnboundedSender<Result<(Vec<Item>, Option<String>), String>>) {
     let mut since = 0u64;
     loop {
         let answer = call(&connection, &Request::Pending { since, wait: 25 }).await;
         let result = answer.and_then(|answer| {
             since = answer["version"].as_u64().unwrap_or(since);
-            serde_json::from_value::<Vec<Item>>(answer["items"].clone()).map_err(|e| e.to_string())
+            let items = serde_json::from_value::<Vec<Item>>(answer["items"].clone()).map_err(|e| e.to_string())?;
+            Ok((items, answer["update"].as_str().map(str::to_owned)))
         });
         let failed = result.is_err();
         if updates.send(result).is_err() || failed {
