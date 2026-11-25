@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use agent_vault_protocol::{ALPN, Item, Request, Ticket, call, fetch};
+use agent_vault_protocol::{ALPN, HistoryEntry, Item, Request, Ticket, call, fetch};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{Connection, presets},
@@ -27,6 +27,7 @@ pub enum Command {
     Deny(String),
     CheckUpdate,
     InstallUpdate,
+    LoadHistory,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,6 +49,8 @@ pub struct Snapshot {
     pub message: Option<String>,
     /// A newer build the broker serves that this app did not install yet (short commit).
     pub update: Option<String>,
+    /// Finished requests, newest first, once the History page asked for them.
+    pub history: Option<Vec<HistoryEntry>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -185,6 +188,14 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
                             net.show(|s| s.message = Some("Development builds do not update.".into()));
                         }
                     }
+                    Command::LoadHistory => {
+                        if let Some(conn) = connection.as_ref() {
+                            match load_history(conn).await {
+                                Ok(entries) => net.show(|s| s.history = Some(entries)),
+                                Err(e) => net.show(|s| s.message = Some(format!("History failed: {e}"))),
+                            }
+                        }
+                    }
                     Command::InstallUpdate => match connection.as_ref() {
                         None => net.show(|s| s.message = Some("Not connected to the vault.".into())),
                         Some(conn) => match available(conn).await {
@@ -222,7 +233,14 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
                     if short.is_some() && net.snapshot.update != short && auto_update.load(Ordering::Relaxed) {
                         update_check = tokio::time::Instant::now() + Duration::from_secs(3);
                     }
+                    let changed = net.snapshot.items != items;
                     net.show(|s| { s.items = items; s.update = short; });
+                    if changed && net.snapshot.history.is_some() && let Some(conn) = connection.as_ref() {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        if let Ok(entries) = load_history(conn).await {
+                            net.show(|s| s.history = Some(entries));
+                        }
+                    }
                 }
                 Some(Err(e)) => {
                     connection = None;
@@ -305,4 +323,9 @@ async fn install_update(connection: &Connection, sha256: &str) -> Result<(), Str
         return Err("The download does not match its checksum.".into());
     }
     install::apply_update(&bytes)
+}
+
+async fn load_history(connection: &Connection) -> Result<Vec<HistoryEntry>, String> {
+    let answer = call(connection, &Request::History { limit: 200 }).await?;
+    serde_json::from_value(answer["entries"].clone()).map_err(|e| e.to_string())
 }

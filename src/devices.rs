@@ -30,7 +30,7 @@ struct Open {
     title: String,
     prompt: String,
     expires: Instant,
-    decide: Option<oneshot::Sender<String>>,
+    decide: Option<oneshot::Sender<(String, String)>>,
 }
 
 struct Ceremony<T> {
@@ -50,7 +50,7 @@ struct Device {
 }
 
 pub struct Devices {
-    data_dir: PathBuf,
+    pub data_dir: PathBuf,
     webauthn: Webauthn,
     open: Mutex<HashMap<String, Open>>,
     auths: Mutex<HashMap<String, Ceremony<PasskeyAuthentication>>>,
@@ -76,7 +76,7 @@ impl Devices {
         })
     }
 
-    pub fn open(&self, id: &str, title: &str, prompt: &str, expires_in: Duration) -> oneshot::Receiver<String> {
+    pub fn open(&self, id: &str, title: &str, prompt: &str, expires_in: Duration) -> oneshot::Receiver<(String, String)> {
         let (decide, decision) = oneshot::channel();
         {
             let mut open = self.open.lock().unwrap();
@@ -98,9 +98,9 @@ impl Devices {
         self.version.send_modify(|version| *version += 1);
     }
 
-    fn decide(&self, id: &str, status: &str) -> bool {
+    fn decide(&self, id: &str, status: &str, by: &str) -> bool {
         let sender = self.open.lock().unwrap().get_mut(id).and_then(|item| item.decide.take());
-        let sent = sender.is_some_and(|sender| sender.send(status.to_owned()).is_ok());
+        let sent = sender.is_some_and(|sender| sender.send((status.to_owned(), by.to_owned())).is_ok());
         if sent {
             self.changed();
         }
@@ -296,7 +296,7 @@ async fn authorized(app: &App, paired: Device, request: Request) -> Value {
             if paired.passkey.is_some() {
                 return fail("This device approves with its passkey.");
             }
-            if devices.decide(&id, "approved") {
+            if devices.decide(&id, "approved", &paired.name) {
                 log(json!({ "event": "device_decision", "device": paired.name, "item": id, "status": "approved", "method": "click" }));
                 ok(json!({}))
             } else {
@@ -304,7 +304,7 @@ async fn authorized(app: &App, paired: Device, request: Request) -> Value {
             }
         }
         Request::Deny { id } => {
-            if devices.decide(&id, "denied") {
+            if devices.decide(&id, "denied", &paired.name) {
                 log(json!({ "event": "device_decision", "device": paired.name, "item": id, "status": "denied" }));
                 ok(json!({}))
             } else {
@@ -355,13 +355,14 @@ async fn authorized(app: &App, paired: Device, request: Request) -> Value {
                 }
                 let _ = devices.save(&all);
             }
-            if devices.decide(&ceremony.item, "approved") {
+            if devices.decide(&ceremony.item, "approved", &paired.name) {
                 log(json!({ "event": "device_decision", "device": paired.name, "item": ceremony.item, "status": "approved" }));
                 ok(json!({}))
             } else {
                 fail("This request was already answered or expired.")
             }
         }
+        Request::History { limit } => ok(json!({ "entries": crate::history::read(&devices.data_dir, limit.min(500) as usize) })),
         Request::UpdateInfo => {
             let update = fs::read_to_string(devices.data_dir.join("desktop/version.json"))
                 .ok()

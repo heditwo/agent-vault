@@ -102,6 +102,7 @@ Limits:
 - A click on Approve is enough, like a tap in Hark. The broker accepts it only from a paired device: the app proves it with its own iroh key, which it made when you paired. Any program that runs as you on that PC can use that key, so pair only a PC that you trust.
 - If Hark fails, for example because the token expired, the app still works.
 - Other ways to answer: the tray menu lists each open request with Approve and Deny, a Windows notification has Approve and Deny buttons, and in the window Enter approves the first request and Esc denies it. Ctrl+Alt+V opens the window from anywhere.
+- History (in the window's title bar) lists the last 200 finished requests: the result, who answered, and when. The broker keeps the last 1000 in `/var/lib/agent-vault/history.jsonl`, with the prompt text but never a secret.
 - Settings (in the window's title bar): keep the window on top, corner card, Windows notifications, global hotkey, start with Windows. The app saves them in `%AppData%\agent-vault\settings.json`.
 - The broker can also pair a device with a passkey (Windows Hello or a security key), so that each approval needs a signature. The app does not use this yet.
 
@@ -152,6 +153,7 @@ When you approve, you approve a commit, not code you read. The commit message co
 | `agent-vault revoke` | Remove all approvals. The vault stays unlocked. |
 | `agent-vault status` | Show the service and vault state. |
 | `agent-vault logs` | Follow the request log (sites and reasons, never passwords). |
+| `agent-vault history [n]` | Show the last finished requests: result, who answered (phone, a device, or an earlier approval), title, and prompt. |
 | `agent-vault pending` | List password changes and new logins that were not saved to Bitwarden. |
 | `agent-vault pending show <id>` | Show one of them, with the old and new password. |
 | `agent-vault pending clear <id>` | Delete one of them after you fix it. `--all` deletes all. |

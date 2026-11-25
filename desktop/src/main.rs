@@ -10,7 +10,7 @@ mod settings;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use agent_vault_protocol::Item;
+use agent_vault_protocol::{HistoryEntry, Item};
 use net::{Command, Link, Snapshot};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
@@ -189,6 +189,7 @@ fn short(prompt: &str, max: usize) -> String {
 enum Page {
     #[default]
     Requests,
+    History,
     Settings,
 }
 
@@ -449,20 +450,28 @@ fn titlebar(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
     cx.titlebar_height(TITLEBAR);
     cx.caption_color(t.text);
     let insets = cx.chrome_insets();
-    let on_settings = s.page == Page::Settings;
-    let toggle = row()
-        .key("settings-button")
-        .role("button")
-        .label(if on_settings { "Back to requests" } else { "Settings" })
-        .no_window_drag()
-        .h(26.0)
-        .px(space::S2)
-        .center()
-        .radius(radius::SM)
-        .hover(t.hover)
-        .press(t.press)
-        .on_press(|s: &mut State| s.page = if s.page == Page::Settings { Page::Requests } else { Page::Settings })
-        .child(text(if on_settings { "Done" } else { "Settings" }).font(type_::LABEL).color(t.text));
+    let tab = |key: &'static str, label: &'static str, page: Page| {
+        let active = s.page == page;
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .no_window_drag()
+            .h(26.0)
+            .px(space::S2)
+            .center()
+            .radius(radius::SM)
+            .fill(if active { t.hover } else { Color::TRANSPARENT })
+            .hover(t.hover)
+            .press(t.press)
+            .on_press(move |s: &mut State| {
+                s.page = if s.page == page { Page::Requests } else { page };
+                if s.page == Page::History {
+                    s.send(Command::LoadHistory);
+                }
+            })
+            .child(text(label).font(type_::LABEL).color(t.text))
+    };
     row()
         .key("titlebar")
         .w_full()
@@ -476,7 +485,8 @@ fn titlebar(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
         .child(text(install::NAME).font(type_::TITLE).color(t.text))
         .child(spacer())
         .child(status(&s.snap, t))
-        .child(toggle)
+        .child(tab("history-button", "History", Page::History))
+        .child(tab("settings-button", "Settings", Page::Settings))
 }
 
 fn lock_glyph(color: Color) -> El {
@@ -487,6 +497,65 @@ fn lock_glyph(color: Color) -> El {
         .items_center()
         .child(el().size(9.0, 8.0).radius(4.5).border(2.0, color))
         .child(el().size(14.0, 9.0).radius(2.5).fill(color).offset(0.0, -2.0))
+}
+
+fn ago(time: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(time);
+    match now.saturating_sub(time) {
+        0..60 => "just now".into(),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s @ 3600..86400 => format!("{} h ago", s / 3600),
+        s => format!("{} d ago", s / 86400),
+    }
+}
+
+fn history_row(entry: &HistoryEntry, i: usize, t: Theme) -> El {
+    let (label, color) = match entry.status.as_str() {
+        "approved" => ("Approved", rune::oklch(0.7, 0.17, 150.0)),
+        "denied" => ("Denied", rune::oklch(0.65, 0.2, 25.0)),
+        "expired" => ("Expired", t.text_secondary),
+        "undelivered" => ("Not delivered", t.text_secondary),
+        _ => ("Error", rune::oklch(0.65, 0.2, 25.0)),
+    };
+    let by = match entry.by.as_str() {
+        "" => String::new(),
+        "phone" => " · on phone".into(),
+        "earlier approval" => " · earlier approval".into(),
+        device => format!(" · on {device}"),
+    };
+    col()
+        .key(format!("history-{i}"))
+        .w_full()
+        .gap(2.0)
+        .py(space::S2)
+        .child(
+            row()
+                .w_full()
+                .gap(space::S2)
+                .center_y()
+                .child(row().px(6.0).h(18.0).center().radius(9.0).fill(color.alpha(0.16)).child(text(label).font(type_::LABEL).color(color)))
+                .child(text(entry.title.clone()).font(type_::LABEL).color(t.text).truncate())
+                .child(spacer())
+                .child(text(format!("{}{by}", ago(entry.time))).font(type_::LABEL).color(t.text_secondary)),
+        )
+        .child(text(entry.prompt.clone()).font(type_::LABEL).color(t.text_secondary).wrap().max_lines(2))
+}
+
+fn history_page(s: &State, t: Theme) -> El {
+    let Some(entries) = &s.snap.history else {
+        return text("Loading…").key("history-loading").font(type_::BODY).color(t.text_secondary);
+    };
+    if entries.is_empty() {
+        return text("No finished requests yet.").key("history-empty").font(type_::BODY).color(t.text_secondary);
+    }
+    let mut list = col().key("history").w_full().px(space::S3).radius(radius::LG).fill(t.card).border(1.0, t.card_border);
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            list = list.child(el().w_full().h(1.0).fill(t.separator));
+        }
+        list = list.child(history_row(entry, i, t));
+    }
+    col().key("history-scroll").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).child(list)
 }
 
 fn update_banner(version: &str, busy: bool, auto: bool, t: Theme, dark: bool) -> El {
@@ -523,12 +592,14 @@ fn update_banner(version: &str, busy: bool, auto: bool, t: Theme, dark: bool) ->
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let t = tok::theme(dark);
-    let mut body = col().key("body").w_full().gap(space::S3).px(space::S6).py(space::S3);
+    let mut body = col().key("body").w_full().grow(1.0).min_h(0.0).gap(space::S3).px(space::S6).py(space::S3);
     if let Some(version) = &s.snap.update {
         body = body.child(update_banner(version, s.snap.busy.as_deref() == Some("update"), s.settings.auto_update, t, dark));
     }
     if s.page == Page::Settings {
         body = body.child(settings_page(s, t, dark));
+    } else if s.page == Page::History {
+        body = body.child(history_page(s, t));
     } else if s.snap.link == Link::NotPaired || s.snap.busy.as_deref() == Some("pair") {
         body = body.child(setup(s, t, dark));
     } else if s.snap.items.is_empty() {
@@ -694,6 +765,17 @@ fn main() {
             ("settings", |s| {
                 s.snap.link = Link::Connected;
                 s.page = Page::Settings;
+            }),
+            ("history", |s| {
+                s.snap.link = Link::Connected;
+                s.page = Page::History;
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                s.snap.history = Some(vec![
+                    HistoryEntry { time: now - 40, title: "Agent wants a password".into(), prompt: "[diamondcatz …4f2a] github.com: GitHub (hedi). Reason: Sign in to check Actions".into(), status: "approved".into(), by: "Windows PC".into() },
+                    HistoryEntry { time: now - 300, title: "Agent wants a card (one use)".into(), prompt: "[shop …9c1d] shop.example: card Visa (Visa •••• 4242). Reason: Pay for order 1234".into(), status: "denied".into(), by: "phone".into() },
+                    HistoryEntry { time: now - 3900, title: "INSTALL new agent-vault code?".into(), prompt: "Commit 4d3079e \"Give the desktop app an icon\". Broker unchanged. Desktop app fb4c7093d222.".into(), status: "approved".into(), by: "Windows PC".into() },
+                    HistoryEntry { time: now - 90000, title: "Agent wants identity info".into(), prompt: "[shop …9c1d] www.uniqlo.com: identity Me. Reason: Fill shipping address".into(), status: "expired".into(), by: "".into() },
+                ]);
             }),
             ("update", |s| {
                 sample(s);

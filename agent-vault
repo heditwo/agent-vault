@@ -21,6 +21,7 @@ Usage: agent-vault <command>
   revoke              Remove all approvals, keep the vault unlocked
   status              Show the broker and vault state
   logs                Follow the request log
+  history [n]         Show the last n finished requests (default 20)
   pending             Show password changes and new logins that were not saved
   pending show <id>   Show one of them, with its passwords
   pending clear <id>  Delete one of them (use --all for all)
@@ -93,6 +94,14 @@ case "${1:-}" in
     systemctl is-active agent-vault || true
     curl -fsS "http://127.0.0.1:$PORT/health" || echo "The broker does not answer."
     echo
+    ;;
+  history)
+    n="${2:-20}"
+    [[ "$n" =~ ^[0-9]+$ ]] || { echo "Usage: agent-vault history [n]" >&2; exit 2; }
+    sudo -u "$VAULT_USER" test -s /var/lib/agent-vault/history.jsonl || { echo "No history yet."; exit 0; }
+    sudo -u "$VAULT_USER" tail -n "$n" /var/lib/agent-vault/history.jsonl |
+      jq -r '[(.time | strflocaltime("%Y-%m-%d %H:%M")), .status, (if .by == "" then "-" else .by end), .title, .prompt] | @tsv' |
+      column -t -s $'\t' -N TIME,RESULT,BY,TITLE,PROMPT -T PROMPT
     ;;
   logs)
     journalctl -u agent-vault -f -o cat

@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use tokio::{process::Command, sync::watch};
 
 mod devices;
+mod history;
 mod mcp;
 mod writes;
 
@@ -551,10 +552,16 @@ async fn run_approval(
 }
 
 async fn decide(app: &App, key: &ScopedKey, ask: &Ask) -> String {
+    let (status, by) = decide_by(app, key, ask).await;
+    history::record(&app.devices.data_dir, &ask.title, &ask.prompt, &status, &by);
+    status
+}
+
+async fn decide_by(app: &App, key: &ScopedKey, ask: &Ask) -> (String, String) {
     let item = writes::random_id();
     let prompt_time = Duration::from_secs(app.config.prompt_seconds);
     let mut on_page = Some(app.devices.open(&item, &ask.title, &ask.prompt, prompt_time));
-    let page_answer = async |on_page: &mut Option<tokio::sync::oneshot::Receiver<String>>| match on_page {
+    let page_answer = async |on_page: &mut Option<tokio::sync::oneshot::Receiver<(String, String)>>| match on_page {
         Some(receiver) => receiver.await.ok(),
         None => std::future::pending().await,
     };
@@ -564,23 +571,26 @@ async fn decide(app: &App, key: &ScopedKey, ask: &Ask) -> String {
 
     let status = tokio::select! {
         answer = &mut from_hark => match answer {
-            Ok(status) if status != "undelivered" => status,
+            Ok(status) if status != "undelivered" => {
+                let by = if matches!(status.as_str(), "approved" | "denied") { "phone" } else { "" };
+                (status, by.to_owned())
+            }
             other => {
                 if let Err(message) = other {
                     log(json!({ "event": "hark_error", "host": key.1, "error": message }));
                 }
                 match tokio::time::timeout(prompt_time, page_answer(&mut on_page)).await {
-                    Ok(Some(status)) => status,
-                    _ => "expired".into(),
+                    Ok(Some(answer)) => answer,
+                    _ => ("expired".into(), String::new()),
                 }
             }
         },
-        Some(status) = page_answer(&mut on_page) => {
+        Some(answer) = page_answer(&mut on_page) => {
             let id = hark_id.lock().unwrap().clone();
             if let Some(id) = id {
                 let _ = hark(app, Method::POST, &format!("/interactions/{id}/cancel"), Some(json!({}))).await;
             }
-            status
+            answer
         }
     };
     app.devices.close(&item);
@@ -596,6 +606,7 @@ async fn approval(app: &Arc<App>, caller: &Caller, key: Key, mut ask: Ask) -> Op
     let mut decision = {
         let mut approvals = app.approvals.lock().unwrap();
         if approvals.take_grant(&key) {
+            history::record(&app.devices.data_dir, &ask.title, &ask.prompt, "approved", "earlier approval");
             return Some("approved".into());
         }
         match approvals.pending.get(&key).cloned() {

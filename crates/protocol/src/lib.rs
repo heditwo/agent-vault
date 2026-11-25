@@ -37,6 +37,8 @@ pub enum Request {
     /// Answers with passkey authentication options (`ceremony`, `options`).
     ApproveStart { id: String },
     ApproveFinish { ceremony: String, credential: Value },
+    /// The newest finished requests first: `{"entries": [HistoryEntry]}`.
+    History { limit: u32 },
     /// The desktop build the broker serves: `{"update": {"commit", "sha256", "size"}}` or `null`.
     UpdateInfo,
     /// Answers with the raw bytes of that build, not JSON.
@@ -49,6 +51,18 @@ pub struct Item {
     pub title: String,
     pub prompt: String,
     pub expires_in: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct HistoryEntry {
+    /// Unix time in seconds.
+    pub time: u64,
+    pub title: String,
+    pub prompt: String,
+    /// `approved`, `denied`, `expired`, `error`, or `undelivered`.
+    pub status: String,
+    /// Who answered: `phone`, a paired device's name, `earlier approval`, or empty.
+    pub by: String,
 }
 
 /// What `agent-vault device add` shows: the broker's endpoint and a one-time token.
