@@ -893,7 +893,7 @@ async fn main() {
             std::process::exit(1);
         }),
     });
-    let _iroh = devices::serve(app.clone()).await;
+    let iroh = devices::serve(app.clone()).await;
     match writes::prepare_state_dir(&app.config.state_dir) {
         Ok(0) => {}
         Ok(kept) => log(json!({ "event": "kept_changes", "count": kept, "hint": "Run 'agent-vault pending'." })),
@@ -942,6 +942,11 @@ async fn main() {
         .with_graceful_shutdown(async move {
             shutdown().await;
             stop.cancel();
+            // Close the iroh connections so paired apps reconnect at once instead of waiting
+            // for an idle timeout.
+            if let Some(router) = iroh {
+                let _ = tokio::time::timeout(Duration::from_secs(3), router.shutdown()).await;
+            }
         })
         .await
         .expect("server");

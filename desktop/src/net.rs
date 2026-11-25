@@ -288,7 +288,10 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
 async fn poll(connection: Connection, updates: mpsc::UnboundedSender<Result<(Vec<Item>, Option<String>), String>>) {
     let mut since = 0u64;
     loop {
-        let answer = call(&connection, &Request::Pending { since, wait: 25 }).await;
+        let answer = match tokio::time::timeout(Duration::from_secs(35), call(&connection, &Request::Pending { since, wait: 25 })).await {
+            Ok(answer) => answer,
+            Err(_) => Err("The vault stopped answering.".into()),
+        };
         let result = answer.and_then(|answer| {
             since = answer["version"].as_u64().unwrap_or(since);
             let items = serde_json::from_value::<Vec<Item>>(answer["items"].clone()).map_err(|e| e.to_string())?;
