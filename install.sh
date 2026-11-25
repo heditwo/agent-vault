@@ -11,7 +11,7 @@ fi
 [[ "${1:-}" == --commit ]] && commit="${2:-}" || commit=""
 repo_user="${SUDO_USER:?Run install.sh as your user, not as root}"
 
-pacman -S --needed --noconfirm rbw pinentry util-linux jq git curl
+pacman -S --needed --noconfirm rbw pinentry util-linux jq git curl qrencode
 
 for user in agent-vault agent-vault-build; do
   if ! id "$user" &>/dev/null; then
@@ -51,6 +51,7 @@ systemctl enable agent-vault
 if [[ -s /etc/agent-vault/hark-token ]]; then
   systemctl restart agent-vault
   echo "Updated and restarted agent-vault."
+  echo "Pair the desktop app: agent-vault device add"
 else
   echo
   echo "Installed. Next steps:"

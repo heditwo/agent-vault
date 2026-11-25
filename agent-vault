@@ -24,6 +24,9 @@ Usage: agent-vault <command>
   pending             Show password changes and new logins that were not saved
   pending show <id>   Show one of them, with its passwords
   pending clear <id>  Delete one of them (use --all for all)
+  device add [name]   Show a one-time ticket to pair the desktop app
+  device list         List the paired devices
+  device remove <n>   Remove a paired device by name
 EOF
 }
 
@@ -78,6 +81,40 @@ case "${1:-}" in
     ;;
   logs)
     journalctl -u agent-vault -f -o cat
+    ;;
+  device)
+    devices=/var/lib/agent-vault/devices.json
+    case "${2:-}" in
+      add)
+        endpoint="$(sudo -u "$VAULT_USER" cat /var/lib/agent-vault/endpoint-id 2>/dev/null | tr -d '[:space:]')"
+        [[ -n "$endpoint" ]] || { echo "The broker has no device endpoint yet. Check 'agent-vault logs'." >&2; exit 1; }
+        name="${3:-}"
+        name="$(tr -cd '[:alnum:] ._-' <<<"$name" | cut -c1-60)"
+        token="$(head -c 24 /dev/urandom | basenc --base64url | tr -d '=')"
+        printf '%s\n%s\n' "$token" "$name" |
+          sudo -u "$VAULT_USER" sh -c 'umask 077; cat > /var/lib/agent-vault/device-enroll'
+        ticket="av1.$endpoint.$token"
+        echo "Paste this ticket into the agent-vault app on the new device (one device, valid for 10 minutes):"
+        echo
+        echo "  $ticket"
+        echo
+        command -v qrencode >/dev/null && qrencode -t ANSIUTF8 "$ticket"
+        ;;
+      list)
+        sudo -u "$VAULT_USER" test -s "$devices" || { echo "No devices."; exit 0; }
+        sudo -u "$VAULT_USER" cat "$devices" | jq -r '.[] | [.name, .endpoint[0:10], .created] | @tsv' |
+          column -t -s $'\t' -N NAME,ENDPOINT,ADDED
+        ;;
+      remove)
+        [[ -n "${3:-}" ]] || { echo "Usage: agent-vault device remove <name>" >&2; exit 2; }
+        sudo -u "$VAULT_USER" cat "$devices" | jq --arg name "$3" 'map(select(.name != $name))' |
+          sudo -u "$VAULT_USER" sh -c 'umask 077; cat > /var/lib/agent-vault/devices.json.tmp && mv /var/lib/agent-vault/devices.json.tmp /var/lib/agent-vault/devices.json'
+        echo "Removed."
+        ;;
+      *)
+        usage
+        ;;
+    esac
     ;;
   pending)
     dir=/var/lib/agent-vault/pending

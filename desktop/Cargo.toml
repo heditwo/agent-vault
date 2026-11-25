@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "agent-vault-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "agent-vault"
+path = "src/main.rs"
+
+[dependencies]
+agent-vault-protocol = { path = "../crates/protocol" }
+base64 = "0.23.1"
+iroh = "1.5.0"
+# Rune is pre-release: pinned to one rev of its dev branch, bumped together with the patches below.
+rune = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -24,6 +24,10 @@ sequenceDiagram
 | `src/main.rs` | The broker (`agent-vaultd`): Rust, axum, one thread. |
 | `src/writes.rs` | Password changes and new logins. |
 | `src/mcp.rs` | The MCP server (`/mcp`). |
+| `src/devices.rs` | Paired devices and approvals over iroh. |
+| `crates/protocol` | The protocol between the broker and the desktop app. |
+| `desktop/` | The desktop app (Rune). |
+| `.github/workflows/desktop.yml` | Builds `agent-vault.exe` on Windows. |
 | `agent-vault` | The command to set up, unlock, lock, and read logs. |
 | `agent-vault.service` | The systemd service. It runs as the user `agent-vault`. |
 | `install.sh` | Builds the broker and installs all the files. |
@@ -89,6 +93,26 @@ Limits:
    ```
 
    The vault locks after 30 days without use. Unlock it again after a reboot.
+
+## Desktop app
+
+`desktop/` is a tray app for Windows, made with [Rune](https://github.com/anomalyco/rune). It connects to the broker with [iroh](https://www.iroh.computer): an encrypted QUIC connection to the broker's public key, direct when possible, through n0's relays if not. It needs no open port, certificate, or Tailscale.
+
+- When an agent asks for something, a card shows in the corner of the screen, with Approve and Deny. The request also goes to Hark. The first answer wins, and the broker closes the other one.
+- Approve needs Windows Hello (PIN, fingerprint, or face). The app signs the request with a passkey that Windows Hello keeps, and the broker checks the signature with the passkey it saved when you paired. A click alone, or a copy of the app's files, cannot approve.
+- If Hark fails, for example because the token expired, the app still works.
+
+Pair a PC:
+
+1. Download `agent-vault.exe` from the latest `desktop` workflow run on GitHub (Actions > desktop > Artifacts), and start it. It adds itself to the programs that start with Windows.
+2. Over SSH, run `agent-vault device add "Windows PC"`. It shows a ticket (`av1.…`), valid for 10 minutes and one device.
+3. Paste the ticket into the app, and confirm with Windows Hello.
+
+`agent-vault device list` and `agent-vault device remove <name>` manage the paired devices.
+
+To render the app's screens without a display: `cargo run --manifest-path desktop/Cargo.toml -- --snap pending.png --scene pending` (scenes: `setup`, `pending`, `empty`, `offline`).
+
+The app has no code signature, so Windows SmartScreen warns the first time you start it.
 
 ## Deploy from the phone
 

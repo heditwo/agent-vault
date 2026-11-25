@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::{process::Command, sync::watch};
 
+mod devices;
 mod mcp;
 mod writes;
 
@@ -207,6 +208,7 @@ struct App {
     approvals: Mutex<Approvals>,
     writes: Mutex<HashMap<String, writes::PendingWrite>>,
     write_lock: tokio::sync::Mutex<()>,
+    devices: devices::Devices,
 }
 
 fn log(fields: Value) {
@@ -482,7 +484,7 @@ async fn hark(app: &App, method: Method, path: &str, body: Option<Value>) -> Res
     response.json().await.map_err(|e| fail(e.to_string()))
 }
 
-async fn ask_user(app: &App, ask: &Ask) -> Result<String, String> {
+async fn ask_user(app: &App, ask: &Ask, hark_id: &Mutex<Option<String>>) -> Result<String, String> {
     let created = hark(
         app,
         Method::POST,
@@ -503,6 +505,7 @@ async fn ask_user(app: &App, ask: &Ask) -> Result<String, String> {
         .as_str()
         .ok_or("Hark returned no interaction ID")?
         .to_owned();
+    *hark_id.lock().unwrap() = Some(id.clone());
 
     if created["accepted"].as_u64().unwrap_or(0) == 0 {
         let _ = hark(app, Method::POST, &format!("/interactions/{id}/cancel"), Some(json!({}))).await;
@@ -527,10 +530,7 @@ async fn run_approval(
     decision: watch::Sender<Option<String>>,
     ask: Ask,
 ) {
-    let status = ask_user(&app, &ask).await.unwrap_or_else(|message| {
-        log(json!({ "event": "hark_error", "host": key.1, "error": message }));
-        "error".into()
-    });
+    let status = decide(&app, &key, &ask).await;
     {
         let mut approvals = app.approvals.lock().unwrap();
         if status == "approved" {
@@ -547,6 +547,43 @@ async fn run_approval(
     line["status"] = status.clone().into();
     log(line);
     decision.send_replace(Some(status));
+}
+
+async fn decide(app: &App, key: &ScopedKey, ask: &Ask) -> String {
+    let item = writes::random_id();
+    let prompt_time = Duration::from_secs(app.config.prompt_seconds);
+    let mut on_page = Some(app.devices.open(&item, ask.title, &ask.prompt, prompt_time));
+    let page_answer = async |on_page: &mut Option<tokio::sync::oneshot::Receiver<String>>| match on_page {
+        Some(receiver) => receiver.await.ok(),
+        None => std::future::pending().await,
+    };
+    let hark_id = Mutex::new(None);
+    let from_hark = ask_user(app, ask, &hark_id);
+    tokio::pin!(from_hark);
+
+    let status = tokio::select! {
+        answer = &mut from_hark => match answer {
+            Ok(status) if status != "undelivered" => status,
+            other => {
+                if let Err(message) = other {
+                    log(json!({ "event": "hark_error", "host": key.1, "error": message }));
+                }
+                match tokio::time::timeout(prompt_time, page_answer(&mut on_page)).await {
+                    Ok(Some(status)) => status,
+                    _ => "expired".into(),
+                }
+            }
+        },
+        Some(status) = page_answer(&mut on_page) => {
+            let id = hark_id.lock().unwrap().clone();
+            if let Some(id) = id {
+                let _ = hark(app, Method::POST, &format!("/interactions/{id}/cancel"), Some(json!({}))).await;
+            }
+            status
+        }
+    };
+    app.devices.close(&item);
+    status
 }
 
 async fn approval(app: &Arc<App>, caller: &Caller, key: Key, mut ask: Ask) -> Option<String> {
@@ -794,7 +831,16 @@ async fn main() {
         approvals: Mutex::default(),
         writes: Mutex::default(),
         write_lock: tokio::sync::Mutex::new(()),
+        devices: devices::Devices::new(std::path::PathBuf::from(setting(
+            "AGENT_VAULT_DATA_DIR",
+            "/var/lib/agent-vault".to_owned(),
+        )))
+        .unwrap_or_else(|e| {
+            eprintln!("Cannot start device approvals: {e}");
+            std::process::exit(1);
+        }),
     });
+    let _iroh = devices::serve(app.clone()).await;
     match writes::prepare_state_dir(&app.config.state_dir) {
         Ok(0) => {}
         Ok(kept) => log(json!({ "event": "kept_changes", "count": kept, "hint": "Run 'agent-vault pending'." })),

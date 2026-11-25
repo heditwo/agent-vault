@@ -9,8 +9,10 @@ name = "agent-vaultd"
 path = "src/main.rs"
 
 [dependencies]
+agent-vault-protocol = { version = "0.1.0", path = "crates/protocol" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 humantime = "2.4.0"
+iroh = "1.5.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
 rmcp = { version = "3.11.0", features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1.2.3"
@@ -19,6 +21,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 tokio = { version = "1.54.1", features = ["rt", "macros", "net", "process", "signal", "sync", "time"] }
 tokio-util = "0.7"
 url = "2.5.9"
+webauthn-rs = "0.6.2"
 
 [profile.release]
 lto = "fat"

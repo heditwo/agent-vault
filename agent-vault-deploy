@@ -123,7 +123,7 @@ fi
 echo "$commit" >"$STATE/installed-commit"
 echo "Installed $short. The broker restarted."
 
-other="$(grep -vE '^(src/|Cargo\.(toml|lock)$|README\.md$|\.gitignore$)' <<<"$changed_files" || true)"
+other="$(grep -vE '^(src/|crates/|desktop/|\.github/|Cargo\.(toml|lock)$|README\.md$|\.gitignore$)' <<<"$changed_files" || true)"
 if [[ -n "$other" ]]; then
   echo "These files changed but deploy does not install them. Run install.sh over SSH:"
   sed 's/^/  /' <<<"$other"
