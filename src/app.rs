@@ -17,7 +17,7 @@ pub struct App {
 impl App {
     pub fn new(config: Config, hark_token: String) -> Result<Self, String> {
         Ok(App {
-            vault: Vault::new(config.rbw.clone()),
+            vault: Vault::new(config.data_dir.clone()),
             hark: Hark::new(config.hark_api.clone(), hark_token),
             history: History::new(config.data_dir.join("history.jsonl")),
             approvals: Approvals::default(),

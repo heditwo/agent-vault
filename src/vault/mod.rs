@@ -1,0 +1,712 @@
+//! The Bitwarden vault, in this process. The broker logs in to the server, keeps the encrypted
+//! items from the last sync on disk, and keeps the keys in memory only while the vault is
+//! unlocked. It decrypts an item only for the request that asks for it.
+//!
+//! | Part | Contents |
+//! | --- | --- |
+//! | `store` | The files in the data directory, and their format. |
+//! | `server` | The Bitwarden server. |
+//! | `items` | Keys, decryption, and one-time codes. |
+//! | `limit` | The limit on wrong master passwords. |
+
+mod items;
+mod limit;
+mod server;
+mod store;
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use axum::http::StatusCode;
+use rbw::{api::TwoFactorProviderType, error::Error as RbwError, locked};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub use self::items::Entry;
+use self::{
+    items::Unlocked,
+    limit::Limit,
+    server::{RequestError, Server},
+    store::{Account, Cache, Session, Store},
+};
+use crate::{app::App, log, reply::Reply, site::Site};
+
+pub use self::server::DEFAULT_SERVER;
+
+/// Longer passwords do not fit in the locked memory that rbw keeps them in.
+const MAX_PASSWORD_BYTES: usize = 1024;
+const PERIODIC_SYNC: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Login,
+    Card,
+    Identity,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Login => "login",
+            Kind::Card => "card",
+            Kind::Identity => "identity",
+        }
+    }
+
+    /// The only fields an agent gets. An identity has more (SSN, passport and license numbers),
+    /// and those never leave the broker.
+    fn released_fields(self) -> &'static [&'static str] {
+        match self {
+            Kind::Login => &["username", "password"],
+            Kind::Card => &["cardholder_name", "brand", "number", "exp_month", "exp_year", "code"],
+            Kind::Identity => &[
+                "title",
+                "first_name",
+                "middle_name",
+                "last_name",
+                "email",
+                "phone",
+                "address1",
+                "address2",
+                "address3",
+                "city",
+                "state",
+                "postal_code",
+                "country",
+                "username",
+            ],
+        }
+    }
+}
+
+pub enum LookupError {
+    Locked,
+    NoLogin,
+    SeveralLogins,
+    NoneNamed { kind: Kind, available: Vec<Value> },
+    SeveralNamed { kind: Kind, available: Vec<Value> },
+    Unreadable(String),
+}
+
+impl From<LookupError> for Reply {
+    fn from(error: LookupError) -> Reply {
+        match error {
+            LookupError::Locked => Reply::vault_locked(),
+            LookupError::NoLogin => Reply::error(StatusCode::NOT_FOUND, "No entry matches this site."),
+            LookupError::SeveralLogins => Reply::error(
+                StatusCode::CONFLICT,
+                "Several entries match this site. Send the 'user' field to select one.",
+            ),
+            LookupError::NoneNamed { kind, available } => Reply::new(
+                StatusCode::NOT_FOUND,
+                json!({ "error": format!("No {} item has this name.", kind.as_str()), "available": available }),
+            ),
+            LookupError::SeveralNamed { kind, available } => Reply::new(
+                StatusCode::CONFLICT,
+                json!({ "error": format!("Several {} items match. Send 'name' with one of these.", kind.as_str()), "available": available }),
+            ),
+            LookupError::Unreadable(message) => Reply::error(StatusCode::BAD_GATEWAY, &message),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VaultState {
+    /// No Bitwarden account is set up.
+    LoggedOut,
+    /// The account is set up, and the keys are not in memory.
+    Locked,
+    Unlocked,
+}
+
+impl VaultState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VaultState::LoggedOut => "logged_out",
+            VaultState::Locked => "locked",
+            VaultState::Unlocked => "unlocked",
+        }
+    }
+}
+
+pub enum UnlockError {
+    NotLoggedIn,
+    WrongPassword,
+    /// Too many wrong passwords. All ways to unlock share this limit.
+    TooManyAttempts {
+        retry_in: Duration,
+    },
+    Failed(String),
+}
+
+impl UnlockError {
+    /// The text for the person who typed the password.
+    pub fn message(&self) -> String {
+        match self {
+            UnlockError::NotLoggedIn => {
+                "No Bitwarden account is set up. Run 'agent-vaultd login' on the vault machine.".into()
+            }
+            UnlockError::WrongPassword => "The master password is wrong.".into(),
+            UnlockError::TooManyAttempts { retry_in } => {
+                format!("Too many wrong passwords. Try again in {} seconds.", retry_in.as_secs().max(1))
+            }
+            UnlockError::Failed(reason) => format!("The vault did not unlock: {reason}"),
+        }
+    }
+}
+
+/// The two-step login methods that a person can complete from a terminal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TwoFactor {
+    Authenticator,
+    Email,
+}
+
+impl TwoFactor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TwoFactor::Authenticator => "authenticator",
+            TwoFactor::Email => "email",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<TwoFactor> {
+        [TwoFactor::Authenticator, TwoFactor::Email].into_iter().find(|method| method.as_str() == name)
+    }
+
+    fn provider(self) -> TwoFactorProviderType {
+        match self {
+            TwoFactor::Authenticator => TwoFactorProviderType::Authenticator,
+            TwoFactor::Email => TwoFactorProviderType::Email,
+        }
+    }
+}
+
+pub enum LoginError {
+    BadRequest(String),
+    /// The server refused the email address or the master password. The text is the server's.
+    WrongPassword(String),
+    /// The server wants a code from this method. Send the login again with the code.
+    TwoFactorRequired(TwoFactor),
+    WrongCode,
+    TwoFactorUnsupported,
+    /// Bitwarden's cloud does not know this device. A personal API key registers it.
+    RegistrationRequired,
+    WrongApiKey,
+    Failed(String),
+}
+
+impl LoginError {
+    pub fn message(&self) -> String {
+        match self {
+            LoginError::BadRequest(message) | LoginError::Failed(message) => message.clone(),
+            LoginError::WrongPassword(reason) => format!("The server refused the login: {reason}"),
+            LoginError::TwoFactorRequired(TwoFactor::Authenticator) => {
+                "Send the 6-digit code from the authenticator app.".into()
+            }
+            LoginError::TwoFactorRequired(TwoFactor::Email) => "Send the code that the server sent by email.".into(),
+            LoginError::WrongCode => "The server refused the two-step login code.".into(),
+            LoginError::TwoFactorUnsupported => "This account uses a two-step login method that agent-vault cannot use. Turn on an authenticator app or email codes for the account.".into(),
+            LoginError::RegistrationRequired => "The server does not know this device yet. Register it with the account's personal API key (web vault: Settings, Security, Keys, View API key), then log in again.".into(),
+            LoginError::WrongApiKey => "The server refused the API key.".into(),
+        }
+    }
+}
+
+fn locked_password(text: &str) -> Option<locked::Password> {
+    (text.len() <= MAX_PASSWORD_BYTES).then(|| {
+        let mut bytes = locked::Vec::new();
+        bytes.extend(text.bytes());
+        locked::Password::new(bytes)
+    })
+}
+
+fn open_keys(
+    email: &str,
+    password: &locked::Password,
+    session: &Session,
+    cache: &Cache,
+) -> rbw::error::Result<Unlocked> {
+    let identity = rbw::identity::Identity::new(
+        email,
+        password,
+        session.kdf,
+        session.iterations,
+        session.memory,
+        session.parallelism,
+    )?;
+    Unlocked::open(&identity.keys, &session.protected_key, &cache.protected_private_key, &cache.org_keys)
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| "The key derivation stopped.".to_owned())
+}
+
+#[derive(Default)]
+struct State {
+    account: Option<Account>,
+    session: Option<Session>,
+    cache: Option<Arc<Cache>>,
+    keys: Option<Arc<Unlocked>>,
+    access_token: Option<String>,
+    limit: Limit,
+}
+
+pub struct Vault {
+    store: Store,
+    http: reqwest::Client,
+    state: Mutex<State>,
+    /// One login or unlock at a time, so that the limit counts each attempt.
+    unlocking: tokio::sync::Mutex<()>,
+    syncing: tokio::sync::Mutex<()>,
+}
+
+impl Vault {
+    /// Reads the files of an earlier run. The vault starts locked.
+    pub fn new(dir: PathBuf) -> Self {
+        let store = Store::new(dir);
+        let state = State {
+            account: store.load(store::ACCOUNT),
+            session: store.load(store::SESSION),
+            cache: store.load(store::CACHE).map(Arc::new),
+            ..State::default()
+        };
+        Vault {
+            store,
+            http: reqwest::Client::new(),
+            state: Mutex::new(state),
+            unlocking: tokio::sync::Mutex::default(),
+            syncing: tokio::sync::Mutex::default(),
+        }
+    }
+
+    fn state_now(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    pub async fn is_unlocked(&self) -> bool {
+        self.state().await == VaultState::Unlocked
+    }
+
+    pub async fn state(&self) -> VaultState {
+        let state = self.state_now();
+        match (&state.keys, &state.account, &state.session) {
+            (Some(_), _, _) => VaultState::Unlocked,
+            (None, Some(_), Some(_)) => VaultState::Locked,
+            _ => VaultState::LoggedOut,
+        }
+    }
+
+    /// The server and the email address of the account, when one is set up.
+    pub fn account(&self) -> Option<(String, String)> {
+        let state = self.state_now();
+        state
+            .session
+            .as_ref()
+            .and(state.account.as_ref())
+            .map(|account| (account.server.clone(), account.email.clone()))
+    }
+
+    fn logged_in(&self) -> Option<(Account, Session)> {
+        let state = self.state_now();
+        Some((state.account.clone()?, state.session.clone()?))
+    }
+
+    fn unlocked(&self) -> Option<(Arc<Unlocked>, Arc<Cache>)> {
+        let state = self.state_now();
+        Some((state.keys.clone()?, state.cache.clone()?))
+    }
+
+    /// Puts the keys in memory. The key derivation runs on another thread, so the broker
+    /// answers other requests while it runs.
+    pub async fn unlock(&self, master_password: &str) -> Result<(), UnlockError> {
+        let _one_at_a_time = self.unlocking.lock().await;
+        let (account, session, cache) = {
+            let state = self.state_now();
+            state.limit.check(Instant::now()).map_err(|retry_in| UnlockError::TooManyAttempts { retry_in })?;
+            let (Some(account), Some(session)) = (state.account.clone(), state.session.clone()) else {
+                return Err(UnlockError::NotLoggedIn);
+            };
+            let cache = state.cache.clone().ok_or_else(|| {
+                UnlockError::Failed("there are no items from the server. Run 'agent-vaultd login' again.".into())
+            })?;
+            (account, session, cache)
+        };
+        let password = locked_password(master_password);
+        let opened = blocking(move || password.map(|password| open_keys(&account.email, &password, &session, &cache)))
+            .await
+            .map_err(UnlockError::Failed)?;
+
+        let mut state = self.state_now();
+        match opened {
+            Some(Ok(keys)) => {
+                state.limit.right_password();
+                state.keys = Some(Arc::new(keys));
+                log::event(json!({ "event": "unlocked" }));
+                Ok(())
+            }
+            None | Some(Err(RbwError::IncorrectPassword { .. })) => {
+                state.limit.wrong_password(Instant::now());
+                log::event(json!({ "event": "unlock_refused" }));
+                Err(UnlockError::WrongPassword)
+            }
+            Some(Err(e)) => Err(UnlockError::Failed(e.to_string())),
+        }
+    }
+
+    /// Removes the keys from memory.
+    pub async fn lock(&self) {
+        if self.state_now().keys.take().is_some() {
+            log::event(json!({ "event": "locked" }));
+        }
+    }
+
+    fn device_id(&self) -> String {
+        self.state_now()
+            .account
+            .as_ref()
+            .map_or_else(|| uuid::Uuid::new_v4().to_string(), |account| account.device_id.clone())
+    }
+
+    /// Logs in to the server, gets the items, and unlocks the vault. A login replaces the
+    /// account and the items of an earlier login.
+    pub async fn login(
+        &self,
+        server: &str,
+        email: &str,
+        master_password: &str,
+        two_factor: Option<(TwoFactor, &str)>,
+    ) -> Result<(), LoginError> {
+        let server = server::normalize(server).map_err(LoginError::BadRequest)?;
+        let email = email.trim().to_owned();
+        if email.is_empty() || email.chars().any(char::is_control) {
+            return Err(LoginError::BadRequest("Send the email address of the Bitwarden account.".into()));
+        }
+        let Some(password) = locked_password(master_password) else {
+            return Err(LoginError::BadRequest("The master password is too long.".into()));
+        };
+        let _one_at_a_time = self.unlocking.lock().await;
+        let _no_sync = self.syncing.lock().await;
+        let device_id = self.device_id();
+        let client = Server::new(&server).client();
+        let unreachable = |e: RbwError| LoginError::Failed(format!("The server did not answer as expected: {e}"));
+
+        let (kdf, iterations, memory, parallelism) = client.prelogin(&email).await.map_err(unreachable)?;
+        let identity = {
+            let (email, password) = (email.clone(), password.clone());
+            blocking(move || rbw::identity::Identity::new(&email, &password, kdf, iterations, memory, parallelism))
+                .await
+                .map_err(LoginError::Failed)?
+                .map_err(|e| LoginError::Failed(format!("The key derivation failed: {e}")))?
+        };
+        let (code, provider) = two_factor.map(|(method, code)| (code, method.provider())).unzip();
+        let tokens = client.login(&email, None, &device_id, &identity.master_password_hash, code, provider).await;
+        drop(identity);
+        let (access_token, refresh_token, protected_key) = match tokens {
+            Ok(tokens) => tokens,
+            Err(RbwError::TwoFactorRequired { .. }) if two_factor.is_some() => return Err(LoginError::WrongCode),
+            Err(RbwError::TwoFactorRequired { providers, sso_email_2fa_session_token }) => {
+                if providers.contains(&TwoFactorProviderType::Authenticator) {
+                    return Err(LoginError::TwoFactorRequired(TwoFactor::Authenticator));
+                }
+                if !providers.contains(&TwoFactorProviderType::Email) {
+                    return Err(LoginError::TwoFactorUnsupported);
+                }
+                // Without this token the server sends the email itself, as rbw expects.
+                if let Some(token) = sso_email_2fa_session_token {
+                    client.send_email_login(&email, &device_id, &token).await.map_err(unreachable)?;
+                }
+                return Err(LoginError::TwoFactorRequired(TwoFactor::Email));
+            }
+            Err(RbwError::RegistrationRequired) => return Err(LoginError::RegistrationRequired),
+            Err(RbwError::IncorrectPassword { message }) => return Err(LoginError::WrongPassword(message)),
+            Err(e) => return Err(unreachable(e)),
+        };
+
+        let (_, protected_private_key, org_keys, entries) = client.sync(&access_token).await.map_err(unreachable)?;
+        let account = Account { server, email, device_id };
+        let session = Session { refresh_token, kdf, iterations, memory, parallelism, protected_key };
+        let cache = Arc::new(Cache { protected_private_key, org_keys, entries });
+        let keys = {
+            let (email, session, cache) = (account.email.clone(), session.clone(), cache.clone());
+            blocking(move || open_keys(&email, &password, &session, &cache))
+                .await
+                .map_err(LoginError::Failed)?
+                .map_err(|e| LoginError::Failed(format!("The vault key does not decrypt: {e}")))?
+        };
+        let saved = self
+            .store
+            .save(store::ACCOUNT, &account)
+            .and_then(|()| self.store.save(store::SESSION, &session))
+            .and_then(|()| self.store.save(store::CACHE, &*cache));
+        saved.map_err(|e| LoginError::Failed(format!("Cannot save the login: {e}")))?;
+
+        let mut state = self.state_now();
+        log::event(json!({ "event": "logged_in", "server": account.server, "items": cache.entries.len() }));
+        *state = State {
+            account: Some(account),
+            session: Some(session),
+            cache: Some(cache),
+            keys: Some(Arc::new(keys)),
+            access_token: Some(access_token),
+            limit: Limit::default(),
+        };
+        Ok(())
+    }
+
+    /// Registers this device with the server, which Bitwarden's cloud asks for before the
+    /// first login.
+    pub async fn register(
+        &self,
+        server: &str,
+        email: &str,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<(), LoginError> {
+        let server = server::normalize(server).map_err(LoginError::BadRequest)?;
+        let email = email.trim().to_owned();
+        let secret = |text: &str| locked_password(text.trim()).filter(|_| !text.trim().is_empty());
+        let (Some(id), Some(secret)) = (secret(client_id), secret(client_secret)) else {
+            return Err(LoginError::BadRequest("Send 'client_id' and 'client_secret' of the API key.".into()));
+        };
+        let _one_at_a_time = self.unlocking.lock().await;
+        let device_id = self.device_id();
+        Server::new(&server).client().register(&email, &device_id, &locked::ApiKey::new(id, secret)).await.map_err(
+            |e| match e {
+                RbwError::IncorrectApiKey => LoginError::WrongApiKey,
+                e => LoginError::Failed(format!("The server did not register the device: {e}")),
+            },
+        )?;
+        // The server now knows this device ID, so it must stay.
+        let mut state = self.state_now();
+        if state.session.is_none() {
+            let account = Account { server, email, device_id };
+            self.store
+                .save(store::ACCOUNT, &account)
+                .map_err(|e| LoginError::Failed(format!("Cannot save the account: {e}")))?;
+            state.account = Some(account);
+        }
+        Ok(())
+    }
+
+    async fn access_token(&self, client: &rbw::api::Client, session: &Session, renew: bool) -> Result<String, String> {
+        if !renew && let Some(token) = self.state_now().access_token.clone() {
+            return Ok(token);
+        }
+        let token = client
+            .exchange_refresh_token_async(&session.refresh_token)
+            .await
+            .map_err(|e| format!("The server did not accept the saved login ({e}). Run 'agent-vaultd login' again."))?;
+        self.state_now().access_token = Some(token.clone());
+        Ok(token)
+    }
+
+    /// Gets the items from the server and replaces the copy on disk. A failure goes to the log,
+    /// and the vault continues with the items that it has.
+    pub async fn sync(&self) {
+        if let Err(error) = self.try_sync().await {
+            log::event(json!({ "event": "sync_failed", "error": error }));
+        }
+    }
+
+    pub async fn try_sync(&self) -> Result<(), String> {
+        let _one_at_a_time = self.syncing.lock().await;
+        let (account, mut session) = self.logged_in().ok_or("No Bitwarden account is set up.")?;
+        let client = Server::new(&account.server).client();
+        let token = self.access_token(&client, &session, false).await?;
+        let synced = match client.sync(&token).await {
+            Err(RbwError::RequestUnauthorized) => client.sync(&self.access_token(&client, &session, true).await?).await,
+            synced => synced,
+        };
+        let (protected_key, protected_private_key, org_keys, entries) =
+            synced.map_err(|e| format!("The sync failed: {e}"))?;
+        let cache = Cache { protected_private_key, org_keys, entries };
+        self.store.save(store::CACHE, &cache).map_err(|e| format!("Cannot save the items: {e}"))?;
+        let rotated = protected_key != session.protected_key;
+        if rotated {
+            session.protected_key = protected_key;
+            self.store.save(store::SESSION, &session).map_err(|e| format!("Cannot save the session: {e}"))?;
+        }
+
+        let mut state = self.state_now();
+        log::event(json!({ "event": "synced", "items": cache.entries.len() }));
+        if let Some(keys) = state.keys.as_mut().filter(|keys| keys.lacks_organizations(&cache.org_keys))
+            && let Err(e) = Arc::make_mut(keys).add_organizations(&cache.org_keys)
+        {
+            log::event(json!({ "event": "organization_key_failed", "error": e.to_string() }));
+        }
+        state.cache = Some(Arc::new(cache));
+        if rotated {
+            // The keys in memory do not open the items of a new vault key.
+            state.keys = None;
+            state.session = Some(session);
+            log::event(json!({ "event": "locked", "why": "The account has a new encryption key." }));
+        }
+        Ok(())
+    }
+
+    /// The login for a site: one of its saved websites must be the site or a parent domain of
+    /// it, and with `user`, its username must be `user`.
+    pub async fn find_login(&self, site: &Site, user: Option<&str>) -> Result<Entry, LookupError> {
+        let (keys, cache) = self.unlocked().ok_or(LookupError::Locked)?;
+        let mut found = None;
+        for entry in &cache.entries {
+            let rbw::db::EntryData::Login { username, uris, .. } = &entry.data else { continue };
+            let Ok(key) = keys.key_of(entry) else { continue };
+            let covers = uris.iter().any(|uri| {
+                uri.match_type != Some(rbw::api::UriMatchType::Never)
+                    && items::decrypt(&key, &uri.uri).is_ok_and(|saved| site.is_covered_by(&saved))
+            });
+            let user_matches = || {
+                user.is_none_or(|user| {
+                    items::decrypt_optional(&key, username.as_deref()).is_ok_and(|saved| saved.as_deref() == Some(user))
+                })
+            };
+            if covers && user_matches() {
+                if found.is_some() {
+                    return Err(LookupError::SeveralLogins);
+                }
+                found = Some(entry);
+            }
+        }
+        Entry::open(&keys, found.ok_or(LookupError::NoLogin)?).map_err(LookupError::Unreadable)
+    }
+
+    /// A card or an identity by name. Without a name, the only item of that kind.
+    pub async fn find_named(&self, kind: Kind, name: Option<&str>) -> Result<Entry, LookupError> {
+        let (keys, cache) = self.unlocked().ok_or(LookupError::Locked)?;
+        let wanted = name.map(str::to_lowercase);
+        let mut available = Vec::new();
+        let mut matches = Vec::new();
+        for entry in cache.entries.iter().filter(|entry| items::kind_of(&entry.data) == Some(kind)) {
+            let Ok(item_name) = keys.key_of(entry).and_then(|key| items::decrypt(&key, &entry.name)) else {
+                continue;
+            };
+            if wanted.as_deref().is_none_or(|wanted| item_name.to_lowercase() == wanted) {
+                matches.push(entry);
+            }
+            available.push(Value::from(item_name));
+        }
+        match matches.as_slice() {
+            [only] => Entry::open(&keys, only).map_err(LookupError::Unreadable),
+            [] => Err(LookupError::NoneNamed { kind, available }),
+            _ => Err(LookupError::SeveralNamed { kind, available }),
+        }
+    }
+
+    pub async fn get(&self, id: &str) -> Option<Entry> {
+        let (keys, cache) = self.unlocked()?;
+        let entry = cache.entries.iter().find(|entry| entry.id == id && items::kind_of(&entry.data).is_some())?;
+        Entry::open(&keys, entry).ok()
+    }
+
+    pub async fn one_time_code(&self, id: &str) -> Option<String> {
+        let secret = self.get(id).await?.field("totp")?.to_owned();
+        items::one_time_code(&secret)
+            .inspect_err(|error| log::event(json!({ "event": "code_failed", "error": error })))
+            .ok()
+    }
+
+    pub fn generate_password(&self, length: u32, symbols: bool) -> String {
+        let kind = if symbols { rbw::pwgen::Type::AllChars } else { rbw::pwgen::Type::NoSymbols };
+        rbw::pwgen::pwgen(kind, length as usize)
+    }
+
+    /// Saves a new password for a login, only if the item on the server still has
+    /// `old_password` and `notes`. All other parts of the item stay as they are, and the old
+    /// password goes to the front of the item's password history.
+    pub async fn set_password(
+        &self,
+        id: &str,
+        old_password: Option<&str>,
+        notes: Option<&str>,
+        new_password: &str,
+    ) -> Result<(), String> {
+        let (account, session) = self.logged_in().ok_or("No Bitwarden account is set up.")?;
+        let server = Server::new(&account.server);
+        let client = server.client();
+        let token = self.access_token(&client, &session, false).await?;
+        let (token, cipher) = match server.get_cipher(&self.http, &token, id).await {
+            Err(RequestError::Unauthorized) => {
+                let token = self.access_token(&client, &session, true).await?;
+                let cipher = server.get_cipher(&self.http, &token, id).await;
+                (token, cipher)
+            }
+            cipher => (token, cipher),
+        };
+        let cipher = cipher.map_err(|e| match e {
+            RequestError::Unauthorized => "The server refused the access token.".to_owned(),
+            RequestError::Failed(message) => message,
+        })?;
+
+        let request = {
+            let (keys, _) = self.unlocked().ok_or("The vault is locked.")?;
+            let key = keys.item_key(cipher["organizationId"].as_str(), cipher["key"].as_str())?;
+            let saved_password = cipher["login"]["password"].as_str();
+            let current = items::decrypt_optional(&key, saved_password)?;
+            let current_notes = items::decrypt_optional(&key, cipher["notes"].as_str())?;
+            if cipher["login"].is_null() || current.as_deref() != old_password || current_notes.as_deref() != notes {
+                return Err("The item changed in the vault after the request.".into());
+            }
+            let now = humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string();
+            let mut request = server::edit_request(&cipher);
+            request["login"]["password"] = items::encrypt(&key, new_password)?.into();
+            request["login"]["passwordRevisionDate"] = now.clone().into();
+            if let (Some(saved), true) = (saved_password, current.is_some_and(|old| !old.is_empty())) {
+                let mut history = request["passwordHistory"].as_array().cloned().unwrap_or_default();
+                history.insert(0, json!({ "lastUsedDate": now, "password": saved }));
+                request["passwordHistory"] = history.into();
+            }
+            request
+        };
+        server.put_cipher(&self.http, &token, id, &request).await.map_err(|e| match e {
+            RequestError::Unauthorized => "The server refused the access token.".to_owned(),
+            RequestError::Failed(message) => message,
+        })
+    }
+
+    pub async fn add_login(&self, name: &str, user: &str, website: &str, password: &str) -> Result<(), String> {
+        let (account, session) = self.logged_in().ok_or("No Bitwarden account is set up.")?;
+        let (name, data) = {
+            let (keys, _) = self.unlocked().ok_or("The vault is locked.")?;
+            let encrypt = |text: &str| items::encrypt(&keys.vault, text);
+            let data = rbw::db::EntryData::Login {
+                username: Some(encrypt(user)?),
+                password: Some(encrypt(password)?),
+                totp: None,
+                uris: vec![rbw::db::Uri { uri: encrypt(website)?, match_type: None }],
+            };
+            (encrypt(name)?, data)
+        };
+        let client = Server::new(&account.server).client();
+        let add = |token: String| {
+            let (client, name, data) = (Server::new(&account.server).client(), name.clone(), data.clone());
+            // rbw's client makes this request with a blocking HTTP client.
+            blocking(move || client.add(&token, &name, &data, None, None))
+        };
+        let token = self.access_token(&client, &session, false).await?;
+        let added = match add(token).await? {
+            Err(RbwError::RequestUnauthorized) => add(self.access_token(&client, &session, true).await?).await?,
+            added => added,
+        };
+        added.map_err(|e| format!("The server did not save the login: {e}"))
+    }
+}
+
+/// Gets the items from the server at intervals, as the Bitwarden apps do, so that a login that
+/// the person saves elsewhere reaches the broker.
+pub async fn sync_loop(app: Arc<App>) {
+    let mut tick = tokio::time::interval(PERIODIC_SYNC);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if app.vault.state().await != VaultState::LoggedOut {
+            app.vault.sync().await;
+        }
+    }
+}

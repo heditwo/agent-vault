@@ -85,7 +85,7 @@ pub struct WriteId {
 pub struct Writes {
     dir: PathBuf,
     open: Mutex<HashMap<String, PendingWrite>>,
-    /// One save to Bitwarden at a time: `rbw edit` reads and then writes the whole item.
+    /// One save to Bitwarden at a time: a change reads the item and then writes all of it.
     saving: tokio::sync::Mutex<()>,
 }
 
@@ -167,13 +167,6 @@ fn busy(id: String) -> Reply {
     )
 }
 
-/// `rbw edit` drops note lines that start with `#` and changes some line breaks.
-fn has_lossy_notes(notes: Option<&str>) -> bool {
-    notes.is_some_and(|notes| {
-        notes.lines().any(|line| line.starts_with('#')) || notes.starts_with('\n') || notes.contains('\r')
-    })
-}
-
 struct Checked {
     site: Site,
     reason: String,
@@ -195,13 +188,6 @@ fn check(request: &WriteRequest) -> Result<Checked, Reply> {
     Ok(Checked { site, reason, length, symbols: request.symbols.unwrap_or(true) })
 }
 
-async fn new_password(app: &App, checked: &Checked) -> Result<String, Reply> {
-    app.vault
-        .generate_password(checked.length, checked.symbols)
-        .await
-        .ok_or_else(|| Reply::error(StatusCode::BAD_GATEWAY, "rbw could not generate a password."))
-}
-
 pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> Result<Reply, Reply> {
     let checked = check(&request)?;
     if !app.vault.is_unlocked().await {
@@ -211,12 +197,6 @@ pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     let entry = app.vault.find_login(&checked.site, given(&request.user)).await?;
     let host = checked.site.host.as_str();
     let name = entry.name().to_owned();
-    if has_lossy_notes(entry.notes()) {
-        return Err(Reply::error(
-            StatusCode::CONFLICT,
-            "This item's notes would change if rbw saves it. Ask the user to change this password by hand.",
-        ));
-    }
     if let Some(id) = app.writes.open_for(Op::Change, host, entry.id()) {
         return Err(busy(id));
     }
@@ -238,7 +218,7 @@ pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     };
     approvals::request(app, Subject::new(caller, format!("change:{host}"), entry.id()), ask).await.refusal()?;
 
-    let new_password = new_password(app, &checked).await?;
+    let new_password = app.vault.generate_password(checked.length, checked.symbols);
     let write = PendingWrite {
         id: files::random_id(),
         op: Op::Change,
@@ -317,7 +297,7 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     };
     approvals::request(app, Subject::new(caller, format!("create:{host}"), user.as_str()), ask).await.refusal()?;
 
-    let password = new_password(app, &checked).await?;
+    let password = app.vault.generate_password(checked.length, checked.symbols);
     let write = PendingWrite {
         id: files::random_id(),
         op: Op::Create,
@@ -352,21 +332,23 @@ async fn save_to_vault(app: &App, write: &PendingWrite) -> Result<(), String> {
     match write.op {
         Op::Change => {
             let id = write.entry_id.as_deref().unwrap_or_default();
-            app.vault.sync().await;
-            let current = app.vault.get(id).await.ok_or("rbw could not read the item.")?;
-            if current.password() != write.old_password.as_deref() || current.notes() != write.notes.as_deref() {
-                return Err("The item changed in the vault after the request.".into());
-            }
-            app.vault.set_password(id, &write.new_password, write.notes.as_deref()).await?;
-            let saved = app.vault.get(id).await;
-            if saved.as_ref().and_then(|entry| entry.password()) != Some(write.new_password.as_str()) {
-                return Err("rbw edit did not save the new password.".into());
+            app.vault
+                .set_password(id, write.old_password.as_deref(), write.notes.as_deref(), &write.new_password)
+                .await?;
+            // The server accepted the change. A failed sync only means that it cannot be checked.
+            if app.vault.try_sync().await.is_ok()
+                && app.vault.get(id).await.as_ref().and_then(|entry| entry.password())
+                    != Some(write.new_password.as_str())
+            {
+                return Err("The server did not keep the new password.".into());
             }
             Ok(())
         }
         Op::Create => {
             let user = write.username.as_deref().unwrap_or_default();
-            app.vault.add_login(&write.name, user, &write.url, &write.new_password).await
+            app.vault.add_login(&write.name, user, &write.url, &write.new_password).await?;
+            app.vault.sync().await;
+            Ok(())
         }
     }
 }
