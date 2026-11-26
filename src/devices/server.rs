@@ -3,7 +3,7 @@
 
 use std::{fmt, fs, io, path::Path, sync::Arc, time::Duration};
 
-use agent_vault_protocol::{ALPN, Request};
+use agent_vault_protocol::{ALPN, Request, wipe};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
     endpoint::{Connection, presets},
@@ -17,7 +17,7 @@ use super::{
     passkeys::ApprovalError,
     updates,
 };
-use crate::{app::App, files, log};
+use crate::{app::App, files, log, vault::UnlockError};
 
 const MAX_LONG_POLL: Duration = Duration::from_secs(55);
 const MAX_HISTORY: usize = 500;
@@ -92,7 +92,13 @@ async fn handle(app: &App, device: EndpointId, request: Request) -> Outcome {
             // The device can be removed during the wait. It must not get the list after that.
             paired_device(devices, device)?;
             let version = *devices.version.borrow();
-            done(json!({ "version": version, "items": devices.open.list(), "update": updates::commit(data_dir) }))
+            let vault = app.vault.state().await.as_str();
+            done(json!({
+                "version": version,
+                "items": devices.open.list(),
+                "update": updates::commit(data_dir),
+                "vault": vault,
+            }))
         }
         Request::Approve { id } => {
             let paired = paired_device(devices, device)?;
@@ -143,6 +149,28 @@ async fn handle(app: &App, device: EndpointId, request: Request) -> Outcome {
             paired_device(devices, device)?;
             updates::build(data_dir).map(Body::Build).ok_or_else(|| "The broker has no desktop build.".to_owned())
         }
+        Request::VaultUnlock { password } => {
+            let paired = paired_device(devices, device)?;
+            let unlocked = app.vault.unlock(password.expose()).await;
+            drop(password);
+            let result = match &unlocked {
+                Ok(()) => "unlocked",
+                Err(UnlockError::WrongPassword) => "wrong_password",
+                Err(UnlockError::TooManyAttempts { .. }) => "too_many_attempts",
+                Err(UnlockError::NotLoggedIn | UnlockError::Failed(_)) => "failed",
+            };
+            log::event(json!({ "event": "vault_unlock", "device": paired.name, "result": result }));
+            unlocked.map_err(|error| error.message())?;
+            devices.announce();
+            done(json!({}))
+        }
+        Request::VaultLock => {
+            let paired = paired_device(devices, device)?;
+            app.vault.lock().await;
+            log::event(json!({ "event": "vault_lock", "device": paired.name }));
+            devices.announce();
+            done(json!({}))
+        }
     }
 }
 
@@ -163,7 +191,10 @@ impl ProtocolHandler for ApprovalProtocol {
             tokio::spawn(async move {
                 let read = tokio::time::timeout(REQUEST_READ_TIMEOUT, recv.read_to_end(MAX_REQUEST)).await;
                 let Ok(Ok(bytes)) = read else { return };
-                let outcome = match serde_json::from_slice::<Request>(&bytes) {
+                let request = serde_json::from_slice::<Request>(&bytes);
+                // The request can hold a master password.
+                wipe(bytes);
+                let outcome = match request {
                     Ok(request) => handle(&app, device, request).await,
                     Err(_) => Err("The request is not valid.".into()),
                 };
