@@ -29,7 +29,10 @@ pub enum Request {
         passkey: bool,
     },
     PairFinish { token: String, ceremony: String, credential: Value },
-    /// Waits up to `wait` seconds for the list to change from version `since`.
+    /// Waits up to `wait` seconds for the list to change from version `since`. The answer has
+    /// `version`, `items` ([Item]), `update` (a commit or `null`), and `vault`: `logged_out`,
+    /// `locked` or `unlocked`. A broker older than `vault` does not send it: the state is then
+    /// not known.
     Pending { since: u64, wait: u64 },
     Deny { id: String },
     /// Approves for a device paired without a passkey: the paired device key is the proof.
@@ -43,6 +46,51 @@ pub enum Request {
     UpdateInfo,
     /// Answers with the raw bytes of that build, not JSON.
     UpdateDownload,
+    /// Unlocks the vault with the master password: `{}`, or the vault's error text, for example
+    /// a wrong password or too many attempts. Only a paired device may send it. The password
+    /// travels only inside the iroh connection, which is encrypted and authenticated end to end
+    /// with the keys of the two devices. A broker older than this request answers "The request
+    /// is not valid.".
+    VaultUnlock { password: Password },
+    /// Removes the vault's keys from memory: `{}`. Only a paired device may send it.
+    VaultLock,
+}
+
+/// A master password. `Debug` does not show it, so a log line that prints a [Request] cannot
+/// hold it. Its bytes are set to zero when it is dropped.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(transparent)]
+pub struct Password(String);
+
+impl Password {
+    pub fn new(password: String) -> Self {
+        Password(password)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[redacted]\"")
+    }
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        wipe(std::mem::take(&mut self.0).into_bytes());
+    }
+}
+
+/// Sets all the bytes of the allocation to zero, its spare capacity too, before it is freed.
+/// For buffers that can hold a [Password].
+pub fn wipe(mut bytes: Vec<u8>) {
+    let capacity = bytes.capacity();
+    bytes.clear();
+    bytes.resize(capacity, 0);
+    std::hint::black_box(&bytes);
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -98,7 +146,9 @@ impl FromStr for Ticket {
 pub async fn call(connection: &Connection, request: &Request) -> Result<Value, String> {
     let (mut send, mut recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
     let body = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-    send.write_all(&body).await.map_err(|e| e.to_string())?;
+    let written = send.write_all(&body).await;
+    wipe(body);
+    written.map_err(|e| e.to_string())?;
     send.finish().map_err(|e| e.to_string())?;
     let answer = recv.read_to_end(MAX_MESSAGE).await.map_err(|e| e.to_string())?;
     let answer: Value = serde_json::from_slice(&answer).map_err(|e| e.to_string())?;
@@ -116,4 +166,32 @@ pub async fn fetch(connection: &Connection, request: &Request) -> Result<Vec<u8>
     send.write_all(&body).await.map_err(|e| e.to_string())?;
     send.finish().map_err(|e| e.to_string())?;
     recv.read_to_end(MAX_DOWNLOAD).await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_printed_request_does_not_show_the_password() {
+        let request = Request::VaultUnlock { password: Password::new("correct horse battery".into()) };
+
+        let printed = format!("{request:?} {request:#?}");
+
+        assert!(!printed.contains("correct horse"), "{printed}");
+        assert!(printed.contains("[redacted]"), "{printed}");
+    }
+
+    #[test]
+    fn the_password_goes_on_the_wire_as_a_plain_string() {
+        let request = Request::VaultUnlock { password: Password::new("pw".into()) };
+
+        let wire = serde_json::to_value(&request).unwrap();
+
+        assert_eq!(wire, serde_json::json!({ "op": "vault_unlock", "password": "pw" }));
+        let read: Request = serde_json::from_value(wire).unwrap();
+        assert!(matches!(read, Request::VaultUnlock { password } if password.expose() == "pw"));
+        let lock = serde_json::to_value(Request::VaultLock).unwrap();
+        assert_eq!(lock, serde_json::json!({ "op": "vault_lock" }));
+    }
 }
