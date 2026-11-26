@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Broker, Phone};
+use common::{Broker, Kdf, Options, Phone, Server};
 use serde_json::{Value, json};
 
 fn github() -> Value {
@@ -209,7 +209,8 @@ async fn a_password_change_is_saved_only_after_confirm() {
     let pending = broker.pending();
     assert_eq!(pending.len(), 1);
     assert_eq!((&pending[0]["status"], &pending[0]["op"]), (&json!("pending"), &json!("change")));
-    assert_eq!(pending[0]["new_password"], new_password.as_str());
+    let shown = broker.pending_show(pending[0]["id"].as_str().unwrap()).await;
+    assert!(shown.success && shown.stdout.contains(&new_password), "{}", shown.stderr);
 
     let (status, _) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Again" })).await;
     assert_eq!(status, 409, "one open change for an item at a time");
@@ -346,12 +347,14 @@ async fn an_unconfirmed_change_is_reported_after_a_restart() {
     assert_eq!(notifications.len(), 1, "the person is told about the interrupted change");
     assert!(notifications[0].contains("github.com") && notifications[0].contains("agent-vault pending"));
     assert_eq!(broker.pending()[0]["status"], "interrupted");
-    assert_eq!(broker.pending()[0]["new_password"], started["new_password"], "the new password is not lost");
     let (status, _) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
     assert_eq!(status, 404, "a change does not survive a restart as confirmable");
     assert_eq!(broker.item("GitHub").await["data"]["password"], "github-password");
 
     broker.unlock().await;
+    let shown = broker.pending_show(started["write_id"].as_str().unwrap()).await;
+    let new_password = started["new_password"].as_str().unwrap();
+    assert!(shown.success && shown.stdout.contains(new_password), "the new password is not lost: {}", shown.stderr);
     let (status, started) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
     assert_eq!(status, 200, "{started}");
     let (status, body) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
@@ -418,7 +421,10 @@ async fn the_mcp_tools_use_the_same_rules_and_keep_sessions_apart() {
             "status"
         ]
     );
-    assert_eq!(mcp.call("status", json!({}), None).await, json!({ "ok": true, "unlocked": true, "state": "unlocked" }));
+    assert_eq!(
+        mcp.call("status", json!({}), None).await,
+        json!({ "ok": true, "unlocked": true, "state": "unlocked", "hark": true })
+    );
 
     let login = mcp.call("get_login", github(), Some("ses_aaaa1111")).await;
     assert_eq!(login, json!({ "name": "GitHub", "username": "hedi", "password": "github-password", "ok": true }));
@@ -450,4 +456,84 @@ async fn the_mcp_tools_use_the_same_rules_and_keep_sessions_apart() {
         mcp.call("get_card", json!({ "url": "https://shop.example", "reason": "Pay" }), Some("ses_aaaa1111")).await;
     assert_eq!((&denied["ok"], &denied["status"]), (&json!(false), &json!(403)));
     assert!(denied.get("number").is_none());
+}
+
+#[tokio::test]
+async fn the_broker_starts_without_a_hark_token_and_says_what_to_do() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let options = Options { hark_token: false, default_paths: true, ..Options::default() };
+    let mut broker = Broker::start_with_options(options).await;
+    assert_eq!(broker.health().await["hark"], false);
+    assert_eq!(broker.events("no_hark_token").len(), 1);
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!(status, 503, "nobody can approve, so the agent is told at once: {body}");
+    assert!(body["error"].as_str().unwrap().contains("agent-vault hark-token"), "{body}");
+    let status = broker.run(&["status"], "").await;
+    assert!(status.stdout.contains("agent-vault hark-token"), "{}", status.stdout);
+
+    let refused = broker.run(&["hark-token", "--stdin"], "not-a-token\n").await;
+    assert!(!refused.success && refused.stderr.contains("hark_"), "{}", refused.stderr);
+    assert!(!broker.hark_token_file.exists());
+    let saved = broker.run(&["hark-token", "--stdin"], "  hark_new_token \n").await;
+    assert!(saved.success && saved.stdout.contains("Restart the broker"), "{}", saved.stderr);
+    assert_eq!(std::fs::read_to_string(&broker.hark_token_file).unwrap(), "hark_new_token\n");
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&broker.hark_token_file), 0o600);
+    assert_eq!(mode(broker.hark_token_file.parent().unwrap()), 0o700);
+
+    broker.restart().await;
+    broker.unlock().await;
+    assert_eq!(broker.health().await["hark"], true);
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!((status, &body["password"]), (200, &json!("github-password")), "{body}");
+}
+
+#[tokio::test]
+async fn an_account_with_argon2id_logs_in_locks_and_unlocks_also_offline() {
+    let mut server = Server::start();
+    let broker = Broker::launch(&server.url, Options { kdf: Kdf::Argon2id, ..Options::default() }).await;
+    broker.login().await;
+    let session: Value = serde_json::from_str(&broker.read("session.json")).unwrap();
+    assert_eq!((&session["kdf"], &session["memory"]), (&json!("1"), &json!(15)), "the server uses Argon2id: {session}");
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!((status, &body["password"]), (200, &json!("github-password")), "{body}");
+
+    broker.lock().await;
+    let wrong = broker.unlock_with("not the master password").await;
+    assert!(!wrong.success && wrong.stderr.contains("master password is wrong"), "{}", wrong.stderr);
+    broker.unlock().await;
+    assert_eq!(broker.health().await["state"], "unlocked");
+
+    broker.lock().await;
+    server.stop();
+    broker.unlock().await;
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!((status, &body["password"]), (200, &json!("github-password")), "{body}");
+}
+
+#[tokio::test]
+async fn a_saved_login_that_the_server_refuses_says_to_log_in_again_and_reads_still_work() {
+    let mut broker = Broker::start().await;
+    let file = broker.dir.join("session.json");
+    let mut session: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    session["refresh_token"] = "a-token-that-the-server-never-issued".into();
+    std::fs::write(&file, session.to_string()).unwrap();
+
+    broker.restart().await;
+    broker.unlock().await;
+    let sync = broker.run(&["sync"], "").await;
+    assert!(!sync.success, "{}", sync.stdout);
+    assert_eq!(sync.stderr.trim(), "The server no longer accepts the saved login. Run 'agent-vault login' again.");
+    let status = broker.run(&["status"], "").await;
+    assert!(status.stdout.contains("no longer accepts the saved login"), "{}", status.stdout);
+    assert_eq!(broker.events("login_refused").len(), 1);
+
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!((status, &body["password"]), (200, &json!("github-password")), "the items on disk still work: {body}");
+
+    broker.login().await;
+    broker.sync().await;
+    let status = broker.run(&["status"], "").await;
+    assert!(!status.stdout.contains("no longer accepts"), "{}", status.stdout);
 }

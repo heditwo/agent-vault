@@ -8,7 +8,7 @@
 //! | `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
 //! | `approvals`, `prompt` | Who may get what, and the text the person decides from. |
 //! | `vault`, `hark`, `devices` | The outside: the Bitwarden vault, the phone, the paired desktops. |
-//! | `control`, `cli` | The person's way in: the control socket, and the subcommands that use it. |
+//! | `control`, `cli`, `pairing` | The person's way in: the control socket, the subcommands that use it, and the pairing of devices. |
 //! | `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
 mod app;
@@ -24,6 +24,7 @@ mod history;
 mod http;
 mod log;
 mod mcp;
+mod pairing;
 mod prompt;
 mod reply;
 mod secrets;
@@ -70,13 +71,25 @@ fn main() {
 // One thread: the work is waiting for a person. See README.md, "Performance".
 #[tokio::main(flavor = "current_thread")]
 async fn broker() {
-    let config = Config::from_env();
-    let hark_token = match std::fs::read_to_string(&config.hark_token_file) {
-        Ok(token) if !token.trim().is_empty() => token.trim().to_owned(),
-        _ => fail(format!("Missing Hark token: {}", config.hark_token_file.display())),
-    };
+    let config = Config::from_env().unwrap_or_else(|e| fail(e));
+    files::create_private_dir(&config.data_dir)
+        .and_then(|()| files::make_private_dir(&config.data_dir))
+        .unwrap_or_else(|e| fail(format!("Cannot use {}: {e}", config.data_dir.display())));
+    let hark_token = std::fs::read_to_string(&config.hark_token_file)
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty());
+    if hark_token.is_none() {
+        log::event(json!({
+            "event": "no_hark_token",
+            "file": config.hark_token_file.display().to_string(),
+            "hint": "Only paired devices can approve. Run 'agent-vault hark-token', then restart the broker.",
+        }));
+    }
     let app =
         Arc::new(App::new(config, hark_token).unwrap_or_else(|e| fail(format!("Cannot start device approvals: {e}"))));
+    let paired = pairing::names(&app.config.data_dir);
+    log::event(json!({ "event": "paired_devices", "count": paired.len(), "names": paired }));
 
     match app.writes.prepare() {
         Ok(0) => {}
@@ -86,7 +99,7 @@ async fn broker() {
     let control = control::bind(&app.config.control_socket)
         .unwrap_or_else(|e| fail(format!("Cannot listen on {}: {e}", app.config.control_socket.display())));
     let devices = devices::serve(app.clone()).await;
-    tokio::spawn(writes::report_interrupted(app.clone()));
+    tokio::spawn(writes::after_start(app.clone()));
     tokio::spawn(writes::expire_loop(app.clone()));
     tokio::spawn(deploy::serve(app.clone()));
     tokio::spawn(control::serve(app.clone(), control));

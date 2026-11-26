@@ -15,7 +15,7 @@ use crate::{
     app::App,
     files,
     hark::{PhoneAnswer, Prompt},
-    log,
+    log, pairing,
     reply::Reply,
 };
 
@@ -82,6 +82,8 @@ pub enum Approval {
     AlreadyUsed,
     /// Denied, expired, or not delivered: the status that the history shows.
     Refused(String),
+    /// The broker has no Hark token and no paired device, so no person can see the prompt.
+    NobodyToAsk,
 }
 
 impl Approval {
@@ -100,6 +102,10 @@ impl Approval {
             Approval::Refused(status) => Err(Reply::new(
                 StatusCode::FORBIDDEN,
                 json!({ "status": status, "error": "The user did not approve this request." }),
+            )),
+            Approval::NobodyToAsk => Err(Reply::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Nobody can approve this request: the broker has no Hark token and no paired device. Ask the user to run 'agent-vault hark-token' and restart the broker.",
             )),
         }
     }
@@ -155,11 +161,17 @@ impl Approvals {
 /// Returns at once when a grant covers the subject. If not, joins the open prompt for it or
 /// opens one, and waits for the answer for at most the configured request time.
 pub async fn request(app: &Arc<App>, subject: Subject, ask: Ask) -> Approval {
+    // Without this, the prompt waits for its full time and then expires.
+    let nobody_to_ask = !app.hark.has_token() && pairing::names(&app.config.data_dir).is_empty();
     let mut answered = {
         let mut state = app.approvals.state.lock().unwrap();
         if state.take(&subject) {
             app.history.record(&ask.title, &ask.prompt, APPROVED, "earlier approval");
             return Approval::Granted;
+        }
+        if nobody_to_ask {
+            log::event(json!({ "event": "nobody_to_ask", "hint": "Run 'agent-vault hark-token'." }));
+            return Approval::NobodyToAsk;
         }
         match state.open.get(&subject).cloned() {
             Some(waiter) => waiter,

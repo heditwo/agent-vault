@@ -166,6 +166,7 @@ pub struct Entry {
     name: String,
     notes: Option<String>,
     fields: Vec<(&'static str, Option<String>)>,
+    needs_master_password: bool,
 }
 
 impl Entry {
@@ -180,6 +181,7 @@ impl Entry {
             name: decrypt(&key, &entry.name)?,
             notes: decrypt_optional(&key, entry.notes.as_deref())?,
             fields,
+            needs_master_password: entry.master_password_reprompt(),
         })
     }
 
@@ -189,6 +191,11 @@ impl Entry {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The item has "master password re-prompt" on. See `NEEDS_MASTER_PASSWORD`.
+    pub fn needs_master_password(&self) -> bool {
+        self.needs_master_password
     }
 
     fn value(&self, key: &str) -> Option<&str> {

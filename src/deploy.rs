@@ -1,6 +1,8 @@
 //! Approvals for `agent-vault-deploy`, which runs as root. It asks on a Unix socket that only
-//! root and the vault user can reach, so the INSTALL prompt goes to the phone and the paired
-//! desktops on the same path as an agent's request, but no agent can make one.
+//! root and the broker's user can reach, so the INSTALL prompt goes to the phone and the paired
+//! desktops on the same path as an agent's request. When the broker runs as the person, the
+//! person's agents can reach the socket too and show an INSTALL prompt. Its approval gives them
+//! nothing: only the deploy script, as root, installs.
 
 use std::{fs, io, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc, time::Duration};
 
@@ -16,6 +18,7 @@ use tokio::net::UnixListener;
 use crate::{
     app::App,
     approvals::{self, Ask},
+    files,
     http::MAX_BODY_BYTES,
     log, prompt,
 };
@@ -45,9 +48,12 @@ async fn approve(State(app): State<Arc<App>>, Json(request): Json<DeployApproval
     Json(json!({ "status": status }))
 }
 
-/// The directory of the socket is for the vault user only, which keeps other users out. The
+/// The directory of the socket is for the broker's user only, which keeps other users out. The
 /// mode of the socket itself is a second barrier.
 fn bind(path: &Path) -> io::Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        files::create_private_dir(dir)?;
+    }
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;

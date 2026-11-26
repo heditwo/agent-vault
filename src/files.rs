@@ -1,5 +1,6 @@
-//! Files that only the vault user can read. Every file the broker writes goes through here, so
-//! none of them depends on the umask.
+//! Files that only their owner can read: the user that runs the broker. Every file the broker
+//! writes goes through here, so none of them depends on the umask. See `config` for what the
+//! files give to other programs of the same user.
 
 use std::{
     fs,
@@ -19,6 +20,11 @@ fn open_private(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::Fi
 
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// Also sets the mode of a directory that exists, for example one that an older install made.
+pub fn make_private_dir(path: &Path) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
 pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {

@@ -1,30 +1,42 @@
-//! The subcommands of `agent-vaultd`: `login`, `unlock`, `lock`, `status` and `sync`. Each one
-//! asks the running broker on the control socket (see `control`).
+//! The subcommands of `agent-vaultd`. The `agent-vault` script forwards to them, so the text
+//! for the person names `agent-vault`. `paths` and `hark-token` work without a broker. The
+//! others ask the running broker on the control socket (see `control`).
 //!
-//! The master password comes from the terminal without echo, or from stdin with
-//! `--password-stdin`. It never comes from an argument or an environment variable: other
-//! processes can read both (in `/proc/PID/cmdline` and `/proc/PID/environ`, and in `ps`).
+//! The master password and the Hark token come from the terminal without echo, or from stdin
+//! with `--password-stdin` (`--stdin` for the token). They never come from an argument or an
+//! environment variable: other processes can read both (in `/proc/PID/cmdline` and
+//! `/proc/PID/environ`, and in `ps`).
 
 use std::{
     io::{self, BufRead as _, Read as _, Write as _},
     os::{fd::AsRawFd as _, unix::net::UnixStream},
     path::Path,
+    process::{Command, Stdio},
     time::Duration,
 };
 
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::{config::Config, files, prompt};
 
 const USAGE: &str = "Usage: agent-vaultd                  Run the broker.
-       agent-vaultd login [SERVER-URL] [--email EMAIL] [--password-stdin]
-       agent-vaultd unlock [--password-stdin]
-       agent-vaultd lock
-       agent-vaultd status
-       agent-vaultd sync
+       agent-vault login [SERVER-URL] [--email EMAIL] [--password-stdin]
+       agent-vault unlock [--password-stdin]
+       agent-vault lock
+       agent-vault status
+       agent-vault sync
+       agent-vault paths
+       agent-vault hark-token [--stdin]
+       agent-vault pending
+       agent-vault pending show ID [--password-stdin]
+       agent-vault pending clear ID|--all
+       agent-vault device add [NAME] [--password-stdin]
+       agent-vault device list
+       agent-vault device remove NAME
 
 SERVER-URL is https://vault.bitwarden.com when there is no account yet.
-With --password-stdin, each value that the command asks for is one line on stdin.";
+With --password-stdin, each value that the command asks for is one line on stdin.
+'pending show' and 'device add' ask for the master password again.";
 
 /// Login can wait for the server and for a slow key derivation.
 const ANSWER_TIME: Duration = Duration::from_secs(180);
@@ -38,6 +50,10 @@ pub fn run(args: &[String]) -> Option<i32> {
         "lock" => no_options(rest).and_then(|()| lock()),
         "status" => no_options(rest).and_then(|()| status()),
         "sync" => no_options(rest).and_then(|()| sync()),
+        "paths" => no_options(rest).and_then(|()| paths()),
+        "hark-token" => hark_token(rest),
+        "pending" => pending(rest),
+        "device" => device(rest),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(())
@@ -127,13 +143,22 @@ fn terminal_line(prompt: &str, echo: bool) -> Result<String, String> {
 
 /// One HTTP request on the control socket. Returns the status code and the JSON body.
 fn call(method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
-    let socket = Config::from_env().control_socket;
+    let socket = Config::from_env()?.control_socket;
     call_at(&socket, method, path, body).map_err(|e| {
         format!(
             "Cannot reach the broker on {} ({e}). Start agent-vaultd, or set AGENT_VAULT_CONTROL_SOCKET.",
             socket.display()
         )
     })
+}
+
+/// A request that must answer 200. Returns the body.
+fn call_ok(method: &str, path: &str, body: Option<&Value>) -> Result<Value, Failure> {
+    let (status, answer) = call(method, path, body)?;
+    if status != 200 {
+        return Err(error_of(&answer));
+    }
+    Ok(answer)
 }
 
 fn call_at(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> io::Result<(u16, Value)> {
@@ -168,8 +193,8 @@ fn describe(answer: &Value) -> String {
     };
     match answer["state"].as_str() {
         Some("unlocked") => format!("The vault is unlocked{account}."),
-        Some("locked") => format!("The vault is locked{account}. Run 'agent-vaultd unlock'."),
-        _ => "No Bitwarden account is set up. Run 'agent-vaultd login'.".into(),
+        Some("locked") => format!("The vault is locked{account}. Run 'agent-vault unlock'."),
+        _ => "No Bitwarden account is set up. Run 'agent-vault login'.".into(),
     }
 }
 
@@ -226,7 +251,7 @@ fn login(rest: &[String]) -> Outcome {
             return Err(error_of(&answer));
         }
     }
-    Err(Failure::Message("The login did not finish. Run 'agent-vaultd login' again.".into()))
+    Err(Failure::Message("The login did not finish. Run 'agent-vault login' again.".into()))
 }
 
 fn unlock(rest: &[String]) -> Outcome {
@@ -253,11 +278,20 @@ fn lock() -> Outcome {
 }
 
 fn status() -> Outcome {
-    let (status, answer) = call("GET", "/state", None)?;
-    if status != 200 {
-        return Err(error_of(&answer));
-    }
+    let answer = call_ok("GET", "/state", None)?;
     println!("{}", describe(&answer));
+    if answer["login_refused"] == true {
+        println!("The server no longer accepts the saved login. Run 'agent-vault login' again.");
+    }
+    if answer["hark"] == false {
+        println!("There is no Hark token, so the phone gets no prompts. Run 'agent-vault hark-token'.");
+    }
+    let devices: Vec<String> =
+        answer["devices"].as_array().into_iter().flatten().map(|name| shown(name.as_str().unwrap_or("?"))).collect();
+    match devices.as_slice() {
+        [] => println!("No device is paired."),
+        names => println!("Paired devices ({}): {}.", names.len(), names.join(", ")),
+    }
     Ok(())
 }
 
@@ -267,5 +301,176 @@ fn sync() -> Outcome {
         return Err(error_of(&answer));
     }
     println!("The items are up to date. {}", describe(&answer));
+    Ok(())
+}
+
+/// A value for the terminal: control characters become `?`, so a value cannot move the cursor or
+/// add a line.
+fn shown(value: &str) -> String {
+    value.chars().map(|c| if prompt::is_hidden(c) { '?' } else { c }).collect()
+}
+
+fn text(value: &Value) -> String {
+    shown(value.as_str().unwrap_or("-"))
+}
+
+/// Prints rows in columns. The first row is the heading.
+fn table(rows: &[Vec<String>]) {
+    let widths: Vec<usize> = (0..rows[0].len())
+        .map(|column| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0))
+        .collect();
+    for row in rows {
+        let cells: Vec<String> = row.iter().zip(&widths).map(|(cell, width)| format!("{cell:<width$}")).collect();
+        println!("{}", cells.join("  ").trim_end());
+    }
+}
+
+fn paths() -> Outcome {
+    let config = Config::from_env()?;
+    println!("data_dir: {}", config.data_dir.display());
+    println!("hark_token_file: {}", config.hark_token_file.display());
+    println!("control_socket: {}", config.control_socket.display());
+    println!("deploy_socket: {}", config.deploy_socket.display());
+    println!("port: {}", config.port);
+    Ok(())
+}
+
+fn hark_token(rest: &[String]) -> Outcome {
+    let input = match rest {
+        [] => Input { from_stdin: false },
+        [option] if option == "--stdin" => Input { from_stdin: true },
+        _ => return Err(Failure::Usage),
+    };
+    let file = Config::from_env()?.hark_token_file;
+    let token = input.secret("Hark token (hark_...): ")?;
+    let token = token.trim();
+    if !token.starts_with("hark_") || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Failure::Message("A Hark token starts with 'hark_' and is one word.".into()));
+    }
+    if let Some(dir) = file.parent() {
+        files::create_private_dir(dir).map_err(|e| format!("Cannot make {}: {e}", dir.display()))?;
+    }
+    files::replace_private(&file, format!("{token}\n").as_bytes())
+        .map_err(|e| format!("Cannot save {}: {e}", file.display()))?;
+    println!("Saved the Hark token in {}. Restart the broker to use it.", file.display());
+    Ok(())
+}
+
+fn pending(rest: &[String]) -> Outcome {
+    match rest {
+        [] => pending_list(),
+        [show, id] if show == "show" => pending_show(id, Input { from_stdin: false }),
+        [show, id, option] if show == "show" && option == "--password-stdin" => {
+            pending_show(id, Input { from_stdin: true })
+        }
+        [clear, all] if clear == "clear" && all == "--all" => pending_clear(json!({ "all": true })),
+        [clear, id] if clear == "clear" && !id.starts_with('-') => pending_clear(json!({ "id": id })),
+        _ => Err(Failure::Usage),
+    }
+}
+
+fn pending_list() -> Outcome {
+    let answer = call_ok("GET", "/pending", None)?;
+    let changes = answer.as_array().cloned().unwrap_or_default();
+    if changes.is_empty() {
+        println!("Nothing is pending.");
+        return Ok(());
+    }
+    let mut rows = vec![["ID", "STATUS", "OP", "SITE", "ITEM", "USER", "CREATED"].map(str::to_owned).to_vec()];
+    for change in &changes {
+        rows.push(
+            ["id", "status", "op", "host", "name", "username", "created"].map(|field| text(&change[field])).to_vec(),
+        );
+    }
+    table(&rows);
+    println!();
+    println!("To see the passwords: agent-vault pending show <id>");
+    Ok(())
+}
+
+fn pending_show(id: &str, input: Input) -> Outcome {
+    let password = input.secret("Master password: ")?;
+    let change = call_ok("POST", "/pending/show", Some(&json!({ "id": id, "password": password })))?;
+    for (label, field) in [
+        ("Status", "status"),
+        ("Operation", "op"),
+        ("Site", "url"),
+        ("Item", "name"),
+        ("User", "username"),
+        ("Old password", "old_password"),
+        ("New password", "new_password"),
+        ("Created", "created"),
+    ] {
+        println!("{:<14} {}", format!("{label}:"), text(&change[field]));
+    }
+    Ok(())
+}
+
+fn pending_clear(request: Value) -> Outcome {
+    let answer = call_ok("POST", "/pending/clear", Some(&request))?;
+    println!("Deleted {}.", answer["deleted"]);
+    Ok(())
+}
+
+fn device(rest: &[String]) -> Outcome {
+    let (command, rest) = rest.split_first().ok_or(Failure::Usage)?;
+    match (command.as_str(), rest) {
+        ("add", rest) => device_add(rest),
+        ("list", []) => device_list(),
+        ("remove", [name]) => {
+            call_ok("POST", "/devices/remove", Some(&json!({ "name": name })))?;
+            println!("Removed. The device can no longer see or answer requests.");
+            Ok(())
+        }
+        _ => Err(Failure::Usage),
+    }
+}
+
+fn device_add(rest: &[String]) -> Outcome {
+    let (mut name, mut from_stdin) = (None, false);
+    for option in rest {
+        match option.as_str() {
+            "--password-stdin" => from_stdin = true,
+            value if !value.starts_with('-') && name.is_none() => name = Some(value.to_owned()),
+            _ => return Err(Failure::Usage),
+        }
+    }
+    let password = Input { from_stdin }.secret("Master password: ")?;
+    let request = json!({ "name": name.unwrap_or_default(), "password": password });
+    let answer = call_ok("POST", "/devices/add", Some(&request))?;
+    let ticket = answer["ticket"].as_str().unwrap_or_default();
+    println!("Paste this ticket into the agent-vault app on the new device (one device, valid for 10 minutes):");
+    println!();
+    println!("  {ticket}");
+    println!();
+    show_qr_code(ticket);
+    Ok(())
+}
+
+/// Shows the ticket as a QR code when `qrencode` is installed. The ticket goes on stdin: an
+/// argument would be visible to other processes.
+fn show_qr_code(ticket: &str) {
+    let Ok(mut qrencode) = Command::new("qrencode").args(["-t", "ANSIUTF8"]).stdin(Stdio::piped()).spawn() else {
+        return;
+    };
+    if let Some(mut stdin) = qrencode.stdin.take() {
+        let _ = stdin.write_all(ticket.as_bytes());
+    }
+    let _ = qrencode.wait();
+}
+
+fn device_list() -> Outcome {
+    let answer = call_ok("GET", "/devices", None)?;
+    let devices = answer.as_array().cloned().unwrap_or_default();
+    if devices.is_empty() {
+        println!("No devices.");
+        return Ok(());
+    }
+    let mut rows = vec![["NAME", "ENDPOINT", "ADDED", "APPROVES WITH"].map(str::to_owned).to_vec()];
+    for device in &devices {
+        let method = if device["passkey"] == true { "passkey" } else { "click" };
+        rows.push(vec![text(&device["name"]), text(&device["endpoint"]), text(&device["added"]), method.to_owned()]);
+    }
+    table(&rows);
     Ok(())
 }

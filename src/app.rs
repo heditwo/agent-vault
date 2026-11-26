@@ -1,5 +1,7 @@
 //! The broker's shared state. Each part owns its own locks.
 
+use std::sync::Arc;
+
 use crate::{
     approvals::Approvals, config::Config, devices::Devices, hark::Hark, history::History, vault::Vault, writes::Writes,
 };
@@ -9,18 +11,22 @@ pub struct App {
     pub vault: Vault,
     pub hark: Hark,
     pub history: History,
-    pub approvals: Approvals,
+    pub approvals: Arc<Approvals>,
     pub writes: Writes,
     pub devices: Devices,
 }
 
 impl App {
-    pub fn new(config: Config, hark_token: String) -> Result<Self, String> {
+    /// Without `hark_token`, only paired devices can approve.
+    pub fn new(config: Config, hark_token: Option<String>) -> Result<Self, String> {
+        let approvals = Arc::new(Approvals::default());
+        let revoke = approvals.clone();
         Ok(App {
-            vault: Vault::new(config.data_dir.clone()),
+            // An approval from before a lock must not release a secret after the next unlock.
+            vault: Vault::new(config.data_dir.clone(), move || revoke.revoke_all()),
             hark: Hark::new(config.hark_api.clone(), hark_token),
             history: History::new(config.data_dir.join("history.jsonl")),
-            approvals: Approvals::default(),
+            approvals,
             writes: Writes::new(config.pending_dir.clone()),
             devices: Devices::new(config.data_dir.clone())?,
             config,
