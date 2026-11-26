@@ -14,7 +14,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     install,
-    net::{Command, Link, Snapshot},
+    net::{Command, Link, Snapshot, Vault},
     settings::{self, Settings},
     state::{Card, State},
 };
@@ -115,6 +115,21 @@ impl Shell {
         let Some(tray) = guard.as_ref() else { return };
         let enabled = snap.busy.is_none() && snap.link == Link::Connected;
         let mut menu = Vec::new();
+        let vault = if snap.link == Link::Connected { snap.vault } else { Vault::Unknown };
+        let (line, action) = match vault {
+            Vault::Unknown => (None, None),
+            Vault::LoggedOut => (Some("No vault account"), None),
+            Vault::Locked => (Some("Vault locked"), Some(TrayItem::action("unlock-vault", "Unlock vault…"))),
+            Vault::Unlocked => (
+                Some("Vault unlocked"),
+                Some(TrayItem::Action { id: "lock-vault".into(), label: "Lock vault".into(), enabled }),
+            ),
+        };
+        if let Some(line) = line {
+            menu.push(TrayItem::Action { id: "vault".into(), label: line.into(), enabled: false });
+            menu.extend(action);
+            menu.push(TrayItem::Separator);
+        }
         for item in snap.items.iter().take(5) {
             let what = short(&item.prompt, 52);
             menu.push(TrayItem::Action {
@@ -139,10 +154,14 @@ impl Shell {
         menu.push(TrayItem::action("quit", "Quit"));
         tray.set_menu(menu);
         let _ = tray.set_icon(tray_icon(!snap.items.is_empty()));
-        tray.set_tooltip(&match snap.items.len() {
+        let requests = match snap.items.len() {
             0 => "Agent Vault: no open requests".to_owned(),
             1 => "Agent Vault: 1 open request".to_owned(),
             n => format!("Agent Vault: {n} open requests"),
+        };
+        tray.set_tooltip(&match line {
+            Some(line) => format!("{requests} · {line}"),
+            None => requests,
         });
     }
 
@@ -171,6 +190,9 @@ impl Shell {
         self.app.update(move |s, tx| {
             if new_items {
                 tx.animated();
+            }
+            if snap.vault != Vault::Locked {
+                s.password.clear();
             }
             s.snap = snap;
         });

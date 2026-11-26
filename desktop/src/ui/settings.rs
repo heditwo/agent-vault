@@ -8,7 +8,7 @@ use rune::{
 use super::widgets::{accent, button};
 use crate::{
     install,
-    net::{Command, Link},
+    net::{Command, Link, Vault},
     settings::{self, Settings},
     state::{Sends, State},
 };
@@ -135,9 +135,39 @@ pub(crate) fn settings_page(s: &State, t: Theme, dark: bool) -> El {
             |s| s.start_with_windows = !s.start_with_windows,
         ));
     }
+    let vault = (s.snap.link == Link::Connected && s.snap.vault == Vault::Unlocked).then(|| {
+        row()
+            .key("vault")
+            .w_full()
+            .gap(space::S3)
+            .center_y()
+            .px(space::S3)
+            .py(space::S2)
+            .radius(radius::LG)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                col().grow(1.0).gap(2.0).child(text("Vault unlocked").font(type_::BODY).color(t.text)).child(
+                    text("Agents get passwords after you approve. Lock it to stop all access.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+            )
+            .child(button::<State>(
+                "lock-vault".into(),
+                if s.snap.busy.as_deref() == Some("lock") { "Locking…" } else { "Lock vault" },
+                false,
+                s.snap.busy.is_none(),
+                t,
+                dark,
+                |s| s.send(Command::LockVault),
+            ))
+    });
     col()
         .w_full()
         .gap(space::S3)
+        .children(vault)
         .child(rows)
         .child(
             row()

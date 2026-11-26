@@ -23,13 +23,13 @@ use std::{
 };
 
 use agent_vault_protocol::HistoryEntry;
-use net::{Command, Link, Snapshot};
+use net::{Command, Link, Snapshot, Vault};
 #[cfg(windows)]
 use rune::WindowHandle;
 use rune::{App, AppSpec, OverlayHandle, OverlaySpec, Titlebar, Tray, TrayEvent, TrayItem, TraySpec};
 use settings::Settings;
 use shell::{Shell, tray_icon};
-use state::{Card, Page, State, sample};
+use state::{Card, Page, State, locked, sample};
 use ui::{TITLEBAR, card, on_key, view};
 
 const APP_ID: &str = "agent-vault.desktop";
@@ -103,6 +103,28 @@ fn main() {
             ("update", |s| {
                 sample(s);
                 s.snap.update = Some("2408c73".into());
+            }),
+            ("locked", locked),
+            ("locked-typed", |s| {
+                locked(s);
+                s.password.replace_text("hunter2-secret");
+            }),
+            ("locked-error", |s| {
+                locked(s);
+                s.snap.unlock_error = Some("The master password is wrong.".into());
+            }),
+            ("logged-out", |s| {
+                s.snap.link = Link::Connected;
+                s.snap.vault = Vault::LoggedOut;
+            }),
+            ("locked-pending", |s| {
+                sample(s);
+                s.snap.vault = Vault::Locked;
+            }),
+            ("settings-unlocked", |s| {
+                s.snap.link = Link::Connected;
+                s.snap.vault = Vault::Unlocked;
+                s.page = Page::Settings;
             }),
         ],
         on_key: Some(on_key),
@@ -196,6 +218,11 @@ fn main() {
                         menu.app.update(|s, _| s.page = Page::Settings);
                         menu.app.open();
                     }
+                    "unlock-vault" => {
+                        menu.app.update(|s, _| s.page = Page::Requests);
+                        menu.app.open();
+                    }
+                    "lock-vault" => menu.send(Command::LockVault),
                     "update" => menu.send(Command::CheckUpdate),
                     "install-update" => menu.send(Command::InstallUpdate),
                     "quit" => menu.app.quit(),
