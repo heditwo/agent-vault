@@ -256,9 +256,6 @@ if ! $broker_needed && ! $desktop_ready; then
   exit 0
 fi
 
-# The token goes to curl in a file, not in an argument: every user can read the arguments of
-# a running program.
-printf 'Authorization: Bearer %s\n' "$(cat "$HARK_TOKEN_FILE")" >"$work/hark-headers"
 hark() {
   local method="$1" path="$2" body="${3:-}"
   curl -fsS --max-time 40 -X "$method" "$HARK_API$path" \
@@ -289,6 +286,10 @@ if [[ -S "$DEPLOY_SOCKET" ]]; then
   status="$(jq -r '.status // empty' <<<"$answer" 2>/dev/null || true)"
 fi
 if [[ -z "$status" || "$status" == error ]]; then
+  [[ -s "$HARK_TOKEN_FILE" ]] || { echo "The broker does not answer, and there is no Hark token. Nothing was installed." >&2; exit 1; }
+  # The token goes to curl in a file, not in an argument: every user can read the arguments of
+  # a running program.
+  printf 'Authorization: Bearer %s\n' "$(cat "$HARK_TOKEN_FILE")" >"$work/hark-headers"
   request="$(jq -n --arg title "$title" --arg prompt "${prompt:0:240}" --argjson expires "$PROMPT_SECONDS" '{
     title: $title, prompt: $prompt, kind: "approval",
     presentation: "live_activity", style: "shell",
@@ -337,6 +338,7 @@ install -m755 -o root -g root "$work/agent-vaultd" "$INSTALLED_BIN.new"
 mv -f "$INSTALLED_BIN.new" "$INSTALLED_BIN"
 systemctl restart agent-vault
 
+# /health answers 200 also while the vault is locked, and a new broker always starts locked.
 healthy=false
 for _ in $(seq 20); do
   sleep 0.5
@@ -354,7 +356,7 @@ if ! $healthy; then
 fi
 
 record_installed
-echo "Installed $short. The broker restarted."
+echo "Installed $short. The broker restarted, so the vault is locked: run 'agent-vault unlock'."
 
 other="$(grep -vE '^(src/|crates/|desktop/|tests/|\.github/|Cargo\.(toml|lock)$|rustfmt\.toml$|README\.md$|\.gitignore$)' <<<"$changed_files" || true)"
 if [[ -n "$other" ]]; then
