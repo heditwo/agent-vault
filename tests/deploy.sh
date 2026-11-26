@@ -24,7 +24,7 @@ if [[ "${1:-}" != --inside ]]; then
     build_dir="$(mktemp -d "$PWD/target/deploy-test.XXXXXX")"
     trap 'rm -rf "$build_dir"' EXIT
     eval "$(sed -n '/^sandboxed() {/,/^}/p' "$script")"
-    # shellcheck disable=SC2317  # `sandboxed`, from the script under test, calls this.
+    # shellcheck disable=SC2317,SC2329  # `sandboxed`, from the script under test, calls this.
     systemd-run() {
       local kept=() arg
       for arg in "$@"; do
