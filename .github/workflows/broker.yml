@@ -24,12 +24,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- --deny warnings
-      # The tests run a real Vaultwarden server. The Alpine image has a static binary.
+      # The tests run a real Vaultwarden server. The Alpine image has a static binary at
+      # /vaultwarden. The digest is the one of the multi-platform index of 1.37.2-alpine.
       - name: Get Vaultwarden
         run: |
-          id="$(docker create vaultwarden/server:1.37.2-alpine)"
+          id="$(docker create vaultwarden/server:1.37.2-alpine@sha256:d16a304c2476fd787634ddde2c00be8fdfa1a72539438c626ece3686b5b88ab4)"
           docker cp "$id:/vaultwarden" "$RUNNER_TEMP/vaultwarden"
           docker rm "$id"
           echo "VAULTWARDEN_BIN=$RUNNER_TEMP/vaultwarden" >>"$GITHUB_ENV"
       - run: cargo test --locked
+      - name: Get shellcheck
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/shellcheck.tar.xz" https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-v0.11.0" >>"$GITHUB_PATH"
       - run: shellcheck --exclude=SC2016 agent-vault agent-vault-deploy install.sh tests/deploy.sh
