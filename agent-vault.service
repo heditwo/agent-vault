@@ -10,10 +10,35 @@ Environment=HOME=/var/lib/agent-vault
 Environment=XDG_RUNTIME_DIR=/run/agent-vault
 ExecStart=/usr/local/lib/agent-vault/agent-vaultd
 Restart=on-failure
+# rbw-agent holds the unlocked vault. If the broker starts it, it must stay alive when the
+# broker restarts, or each deploy would lock the vault.
 KillMode=process
+UMask=0077
+
+# The broker needs the network, its own two directories, and nothing else. These options also
+# apply to rbw and to an rbw-agent that the broker starts.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/agent-vault -/run/agent-vault
 ProtectHome=yes
 PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

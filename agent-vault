@@ -57,7 +57,7 @@ case "${1:-}" in
       HARK_CONFIG="$tmp/config.json" npx -y harkctl@0.8.2 auth login \
         --client-name "Agent Vault" --expires-in 90d \
         --scope notifications:send --scope interactions:create --scope interactions:read >/dev/null
-      token="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$tmp/config.json")"
+      token="$(jq -r '.token // empty' "$tmp/config.json")"
       rm -rf "$tmp"
     fi
     [[ "$token" == hark_* ]] || { echo "The token must start with hark_" >&2; exit 1; }
@@ -131,8 +131,16 @@ case "${1:-}" in
         ;;
       remove)
         [[ -n "${3:-}" ]] || { echo "Usage: agent-vault device remove <name>" >&2; exit 2; }
-        sudo -u "$VAULT_USER" cat "$devices" | jq --arg name "$3" 'map(select(.name != $name))' |
-          sudo -u "$VAULT_USER" sh -c 'umask 077; cat > /var/lib/agent-vault/devices.json.tmp && mv /var/lib/agent-vault/devices.json.tmp /var/lib/agent-vault/devices.json'
+        # Read and check the list before the file is written: a failure here must not leave an
+        # empty file, which would remove every device.
+        current="$(sudo -u "$VAULT_USER" cat "$devices" 2>/dev/null)" || { echo "No devices."; exit 0; }
+        kept="$(jq --arg name "$3" 'map(select(.name != $name))' <<<"$current")" ||
+          { echo "The device list is damaged. Nothing was changed." >&2; exit 1; }
+        if [[ "$(jq length <<<"$kept")" == "$(jq length <<<"$current")" ]]; then
+          echo "No device has the name '$3'. See 'agent-vault device list'." >&2
+          exit 1
+        fi
+        sudo -u "$VAULT_USER" sh -c 'umask 077; cat > /var/lib/agent-vault/devices.json.tmp && mv /var/lib/agent-vault/devices.json.tmp /var/lib/agent-vault/devices.json' <<<"$kept"
         echo "Removed."
         ;;
       *)
