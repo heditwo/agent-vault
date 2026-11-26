@@ -1,22 +1,26 @@
+# The hardened install (install.sh --system): the broker runs as the system user agent-vault, so
+# programs that run as you cannot read or change its files. install.sh copies this file to
+# /etc/systemd/system/agent-vault.service.
 [Unit]
-Description=Agent Vault: password broker with Hark approval
+Description=Agent Vault: password broker with phone approval
 After=network-online.target systemd-tmpfiles-setup.service
 Wants=network-online.target
 
 [Service]
 User=agent-vault
 Group=agent-vault
+# The agent-vault command sets the same paths when it runs a subcommand as this user.
 Environment=HOME=/var/lib/agent-vault
-Environment=XDG_RUNTIME_DIR=/run/agent-vault
+Environment=AGENT_VAULT_DATA_DIR=/var/lib/agent-vault
+Environment=AGENT_VAULT_STATE_DIR=/var/lib/agent-vault/pending
+Environment=AGENT_VAULT_HARK_TOKEN_FILE=/etc/agent-vault/hark-token
+Environment=AGENT_VAULT_CONTROL_SOCKET=/run/agent-vault/control.sock
+Environment=AGENT_VAULT_DEPLOY_SOCKET=/run/agent-vault/deploy.sock
 ExecStart=/usr/local/lib/agent-vault/agent-vaultd
 Restart=on-failure
-# rbw-agent holds the unlocked vault. If the broker starts it, it must stay alive when the
-# broker restarts, or each deploy would lock the vault.
-KillMode=process
 UMask=0077
 
-# The broker needs the network, its own two directories, and nothing else. These options also
-# apply to rbw and to an rbw-agent that the broker starts.
+# The broker needs the network, its own directories, and nothing else.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

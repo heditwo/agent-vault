@@ -1,0 +1,35 @@
+# The single-user install: the broker runs as you, in your systemd user manager. install.sh
+# copies this file to ~/.config/systemd/user/agent-vault.service.
+[Unit]
+Description=Agent Vault: password broker with phone approval
+
+[Service]
+ExecStart=%h/.local/bin/agent-vaultd
+Restart=on-failure
+UMask=0077
+
+# Only options that a user manager applies without user namespaces. Each one was tested with
+# `systemd-run --user` and with the broker.
+#
+# Not used:
+#   - ProtectSystem=, ProtectHome=, PrivateTmp=, PrivateDevices=, PrivateIPC=, ProtectClock=,
+#     ProtectHostname=, ProtectKernelTunables=, ProtectKernelModules=, ProtectKernelLogs=,
+#     ProtectControlGroups=: in a user manager they work only in a new user namespace. Some
+#     systems do not let a user make one, and the service must start everywhere. They also do
+#     not stop an agent that runs as you, which can change your files directly.
+#   - CapabilityBoundingSet=, AmbientCapabilities=: the user manager cannot change the bounding
+#     set (the service fails with status 218). The broker has no capabilities anyway.
+#   - ProtectProc=, ProcSubset=: they need a mount namespace, so a user manager ignores them.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=default.target
