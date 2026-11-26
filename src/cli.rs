@@ -27,6 +27,7 @@ use crate::{app, config::Config, files, github, prompt};
 const USAGE: &str = "Usage: agent-vault COMMAND
 
   login [SERVER-URL] [--email EMAIL]   Log in to Bitwarden and unlock the vault
+  register [SERVER-URL] [--email EMAIL]  Give the server your API key, if 'login' does not ask
   unlock                               Unlock the vault
   lock                                 Lock the vault and remove all approvals
   status                               Show the vault state and the paired devices
@@ -47,7 +48,7 @@ const USAGE: &str = "Usage: agent-vault COMMAND
 
 agent-vaultd without a command runs the broker.
 SERVER-URL is https://vault.bitwarden.com when there is no account yet.
-'unlock', 'login', 'pending show' and 'device add' take --password-stdin: each value
+'unlock', 'login', 'register', 'pending show' and 'device add' take --password-stdin: each value
 that the command asks for is then one line on stdin. 'pending show' and 'device add'
 ask for the master password again.";
 
@@ -77,6 +78,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     let (command, rest) = args.split_first()?;
     let result = match command.as_str() {
         "login" => login(rest),
+        "register" => register(rest),
         "setup" => {
             eprintln!("'agent-vault setup' is now 'agent-vault login'.");
             login(rest)
@@ -247,7 +249,8 @@ fn password_option(rest: &[String]) -> Result<Input, Failure> {
     }
 }
 
-fn login(rest: &[String]) -> Outcome {
+/// `[SERVER-URL] [--email EMAIL] [--password-stdin]`, as `login` and `register` take them.
+fn server_and_email(rest: &[String]) -> Result<(Option<String>, Option<String>, bool), Failure> {
     let (mut server, mut email, mut from_stdin) = (None, None, false);
     let mut options = rest.iter();
     while let Some(option) = options.next() {
@@ -258,6 +261,11 @@ fn login(rest: &[String]) -> Outcome {
             _ => return Err(Failure::Usage),
         }
     }
+    Ok((server, email, from_stdin))
+}
+
+fn login(rest: &[String]) -> Outcome {
+    let (server, email, from_stdin) = server_and_email(rest)?;
     let input = Input { from_stdin };
     let email = match email {
         Some(email) => email,
@@ -277,22 +285,43 @@ fn login(rest: &[String]) -> Outcome {
             request["two_factor_code"] = input.line("Two-step login code: ")?.into();
         } else if answer["register"] == true && !registered {
             eprintln!("{}", answer["error"].as_str().unwrap_or_default());
-            let register = json!({
-                "server": request["server"],
-                "email": request["email"],
-                "client_id": input.line("API key client_id: ")?,
-                "client_secret": input.secret("API key client_secret: ")?,
-            });
-            let (status, answer) = call("POST", "/register", Some(&register))?;
-            if status != 200 {
-                return Err(error_of(&answer));
-            }
+            register_device(&input, &request["server"], &request["email"])?;
             registered = true;
         } else {
             return Err(error_of(&answer));
         }
     }
     Err(Failure::Message("The login did not finish. Run 'agent-vault login' again.".into()))
+}
+
+/// Asks for the personal API key and registers this broker with the server. Bitwarden's cloud
+/// lets a new device log in only after this.
+fn register_device(input: &Input, server: &Value, email: &Value) -> Outcome {
+    let register = json!({
+        "server": server,
+        "email": email,
+        "client_id": input.line("API key client_id: ")?,
+        "client_secret": input.secret("API key client_secret: ")?,
+    });
+    let (status, answer) = call("POST", "/register", Some(&register))?;
+    if status != 200 {
+        return Err(error_of(&answer));
+    }
+    Ok(())
+}
+
+/// The API key step of a first login, as a command of its own: for when `login` fails and does
+/// not ask for the key.
+fn register(rest: &[String]) -> Outcome {
+    let (server, email, from_stdin) = server_and_email(rest)?;
+    let input = Input { from_stdin };
+    let email = match email {
+        Some(email) => email,
+        None => input.line("Email address: ")?,
+    };
+    register_device(&input, &json!(server), &json!(email))?;
+    println!("The server knows this broker now. Run 'agent-vault login'.");
+    Ok(())
 }
 
 fn unlock(rest: &[String]) -> Outcome {

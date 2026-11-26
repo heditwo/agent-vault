@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Broker, Kdf, Options, Phone, Server};
+use common::{Broker, Kdf, Options, Phone, Server, cloud};
 use serde_json::{Value, json};
 
 fn github() -> Value {
@@ -543,4 +543,88 @@ async fn the_person_reads_the_history_and_removes_the_approvals_from_the_termina
     broker.hark.set_phone(Phone::Denies);
     assert_eq!(broker.post("/secret", github()).await.0, 403, "the earlier approval is gone");
     assert_eq!(broker.health().await["state"], "unlocked");
+}
+
+/// The lines that a person types at a first login to the cloud: the email address comes from
+/// `--email`, then the master password, and the API key when the command asks for it.
+fn cloud_login(broker: &Broker, cloud: &cloud::Cloud) -> ([String; 5], String) {
+    let args = ["login", &cloud.url, "--email", &broker.account.email, "--password-stdin"].map(str::to_owned);
+    (args, format!("{}\n{}\n{}\n", broker.account.password, cloud::CLIENT_ID, cloud::CLIENT_SECRET))
+}
+
+#[tokio::test]
+async fn a_first_login_to_the_cloud_registers_the_device_with_the_api_key() {
+    let broker = Broker::start_logged_out().await;
+    let cloud = cloud::start(&broker.account.server, cloud::Refusal::RegisterFirst).await;
+    let (args, typed) = cloud_login(&broker, &cloud);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let run = broker.run(&args, &typed).await;
+
+    assert!(run.success, "the login asks for the API key and then works: {}", run.stderr);
+    assert!(run.stderr.contains("personal API key"), "the person is told what the server wants: {}", run.stderr);
+    assert_eq!(broker.health().await["state"], "unlocked");
+    let seen = cloud.devices_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "a login, the registration, and the login again: {seen:?}");
+    assert!(seen.iter().all(|device| device == &seen[0]), "each step must name the same device: {seen:?}");
+    for file in ["account.json", "session.json", "vault-cache.json", "device-id", "broker.log"] {
+        assert!(!broker.read(file).contains(cloud::CLIENT_SECRET), "{file} holds the API key");
+    }
+}
+
+#[tokio::test]
+async fn the_device_keeps_its_name_when_a_first_login_stops_half_way() {
+    let mut broker = Broker::start_logged_out().await;
+    let cloud = cloud::start(&broker.account.server, cloud::Refusal::RegisterFirst).await;
+    let email = broker.account.email.clone();
+
+    // The person has no API key at hand, and stops. Later the broker starts again.
+    let stopped = broker
+        .run(&["login", &cloud.url, "--email", &email, "--password-stdin"], &format!("{}\n", broker.account.password))
+        .await;
+    assert!(!stopped.success);
+    broker.restart().await;
+    let registered = broker
+        .run(
+            &["register", &cloud.url, "--email", &email, "--password-stdin"],
+            &format!("{}\n{}\n", cloud::CLIENT_ID, cloud::CLIENT_SECRET),
+        )
+        .await;
+    assert!(registered.success, "'agent-vault register' gives the API key by itself: {}", registered.stderr);
+    let run = broker
+        .run(&["login", &cloud.url, "--email", &email, "--password-stdin"], &format!("{}\n", broker.account.password))
+        .await;
+
+    assert!(run.success, "the login works without a second registration: {}", run.stderr);
+    let seen = cloud.devices_seen.lock().unwrap().clone();
+    assert!(seen.iter().all(|device| device == &seen[0]), "the same device before and after the restart: {seen:?}");
+    assert_eq!(cloud.registered.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_wrong_api_key_is_refused_and_nothing_is_saved() {
+    let broker = Broker::start_logged_out().await;
+    let cloud = cloud::start(&broker.account.server, cloud::Refusal::RegisterFirst).await;
+    let args = ["login", &cloud.url, "--email", &broker.account.email, "--password-stdin"];
+
+    let run = broker.run(&args, &format!("{}\n{}\nnot-the-secret\n", broker.account.password, cloud::CLIENT_ID)).await;
+
+    assert!(!run.success && run.stderr.contains("refused the API key"), "{}", run.stderr);
+    assert_eq!(broker.health().await["state"], "logged_out");
+    assert!(broker.read("session.json").is_empty(), "no login is saved");
+}
+
+#[tokio::test]
+async fn a_refusal_that_the_broker_does_not_know_is_shown_in_the_servers_words() {
+    let broker = Broker::start_logged_out().await;
+    let cloud = cloud::start(&broker.account.server, cloud::Refusal::Unknown).await;
+    let args = ["login", &cloud.url, "--email", &broker.account.email, "--password-stdin"];
+
+    let run = broker.run(&args, &format!("{}\n", broker.account.password)).await;
+
+    assert!(!run.success);
+    assert!(run.stderr.contains("New device verification required"), "the person sees why: {}", run.stderr);
+    assert!(run.stderr.contains("Check your email for a verification code."), "{}", run.stderr);
+    assert!(!run.stderr.contains(&broker.account.password));
+    assert_eq!(broker.health().await["state"], "logged_out");
 }

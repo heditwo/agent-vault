@@ -2,8 +2,10 @@
 //! without a new login, and finds items without the network. Each file is JSON, has mode 0600,
 //! and is replaced in one step:
 //!
-//! - `account.json`: `{ "server", "email", "device_id" }`. The device ID is a UUID v4 that
-//!   identifies this broker to the server. The broker makes it one time and keeps it.
+//! - `device-id`: a UUID v4 that identifies this broker to the server. The broker makes it at
+//!   its first start and keeps it. Bitwarden's cloud lets a device log in only after the
+//!   person registered that device, so each step of a first login must send the same ID.
+//! - `account.json`: `{ "server", "email", "device_id" }`, with a copy of that ID.
 //! - `session.json`: `{ "refresh_token", "kdf", "iterations", "memory", "parallelism",
 //!   "protected_key" }`. `protected_key` is the vault key, encrypted with a key that only the
 //!   master password gives.
@@ -24,6 +26,7 @@ use serde_json::json;
 use crate::{files, log};
 
 pub const ACCOUNT: &str = "account.json";
+pub const DEVICE: &str = "device-id";
 pub const SESSION: &str = "session.json";
 pub const CACHE: &str = "vault-cache.json";
 
@@ -75,6 +78,19 @@ impl Store {
         serde_json::from_slice(&text)
             .inspect_err(|e| log::event(json!({ "event": "state_error", "file": name, "error": e.to_string() })))
             .ok()
+    }
+
+    /// The ID of this broker for the server. `known` is the ID of an account from before this
+    /// file existed: the server knows that one, so it stays.
+    pub fn device_id(&self, known: Option<&str>) -> String {
+        if let Some(id) = self.load::<String>(DEVICE) {
+            return id;
+        }
+        let id = known.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+        if let Err(e) = self.save(DEVICE, &id) {
+            log::event(json!({ "event": "state_error", "file": DEVICE, "error": e.to_string() }));
+        }
+        id
     }
 
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> io::Result<()> {

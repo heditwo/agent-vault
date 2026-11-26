@@ -91,6 +91,30 @@ impl Server {
             .ok_or_else(|| RequestError::Failed("The server sent no access token.".into()))
     }
 
+    /// Asks the server why this device cannot log in, and returns its words. The request has no
+    /// password: a login with an empty password fails for the same device reasons, and the
+    /// answer to it holds no secret.
+    pub async fn why_no_device_login(&self, http: &reqwest::Client, email: &str, device_id: &str) -> Option<String> {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "password")
+            .append_pair("scope", "api offline_access")
+            .append_pair("client_id", CLIENT_NAME)
+            .append_pair("deviceType", DEVICE_TYPE)
+            .append_pair("deviceIdentifier", device_id)
+            .append_pair("deviceName", "rbw")
+            .append_pair("username", email)
+            .append_pair("password", "")
+            .finish();
+        let response = headers(http.post(format!("{}/connect/token", self.identity)))
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .ok()?;
+        let answer: Value = response.json().await.ok()?;
+        refusal_text(&answer)
+    }
+
     pub fn client(&self) -> rbw::api::Client {
         rbw::api::Client::new(&self.api, &self.identity, &self.ui, None)
     }
@@ -126,6 +150,22 @@ pub enum RequestError {
 }
 
 /// The HTTP client for the broker's own requests, with the user agent of rbw's client.
+/// The parts of a refused login that say why, in the server's words. Only these parts: the
+/// answer can also hold tokens for a two-step login.
+fn refusal_text(answer: &Value) -> Option<String> {
+    let parts: Vec<&str> = [
+        answer["error"].as_str(),
+        answer["error_description"].as_str(),
+        answer["ErrorModel"]["Message"].as_str().or(answer["errorModel"]["message"].as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .collect();
+    let text: String = parts.join(" / ").chars().filter(|c| !c.is_control()).take(300).collect();
+    (!text.is_empty()).then_some(text)
+}
+
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder().user_agent(format!("rbw/{RBW_VERSION}")).build().expect("HTTP client")
 }

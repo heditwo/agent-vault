@@ -273,6 +273,8 @@ struct State {
 
 pub struct Vault {
     store: Store,
+    /// The same for each request to the server, from the first start of the broker.
+    device_id: String,
     http: reqwest::Client,
     state: Mutex<State>,
     /// Goes up each time the vault's state changes: a login, an unlock, a lock, and a sync that
@@ -289,14 +291,17 @@ impl Vault {
     /// Reads the files of an earlier run. The vault starts locked.
     pub fn new(dir: PathBuf, on_lock: impl Fn() + Send + Sync + 'static) -> Self {
         let store = Store::new(dir);
+        let account: Option<Account> = store.load(store::ACCOUNT);
+        let device_id = store.device_id(account.as_ref().map(|account| account.device_id.as_str()));
         let state = State {
-            account: store.load(store::ACCOUNT),
+            account,
             session: store.load(store::SESSION),
             cache: store.load(store::CACHE).map(Arc::new),
             ..State::default()
         };
         Vault {
             store,
+            device_id,
             http: server::http_client(),
             state: Mutex::new(state),
             changed: tokio::sync::watch::Sender::new(0),
@@ -440,13 +445,6 @@ impl Vault {
         items::decrypt(&keys.vault, sealed)
     }
 
-    fn device_id(&self) -> String {
-        self.state_now()
-            .account
-            .as_ref()
-            .map_or_else(|| uuid::Uuid::new_v4().to_string(), |account| account.device_id.clone())
-    }
-
     /// Logs in to the server, gets the items, and unlocks the vault. A login replaces the
     /// account and the items of an earlier login.
     pub async fn login(
@@ -466,7 +464,7 @@ impl Vault {
         };
         let _one_at_a_time = self.unlocking.lock().await;
         let _no_sync = self.syncing.lock().await;
-        let device_id = self.device_id();
+        let device_id = self.device_id.clone();
         let client = Server::new(&server).client();
         let unreachable = |e: RbwError| LoginError::Failed(format!("The server did not answer as expected: {e}"));
 
@@ -499,6 +497,15 @@ impl Vault {
             }
             Err(RbwError::RegistrationRequired) => return Err(LoginError::RegistrationRequired),
             Err(RbwError::IncorrectPassword { message }) => return Err(LoginError::WrongPassword(message)),
+            // The library knows only some of the server's refusals, and gives no text for the
+            // others. The server's own words tell the person what the server wants.
+            Err(RbwError::RequestFailed { status }) => {
+                let said = Server::new(&server).why_no_device_login(&self.http, &email, &device_id).await;
+                return Err(LoginError::Failed(match said {
+                    Some(said) => format!("The server refused the login (HTTP {status}). It said: {said}"),
+                    None => format!("The server refused the login (HTTP {status}), and gave no reason."),
+                }));
+            }
             Err(e) => return Err(unreachable(e)),
         };
 
@@ -556,23 +563,12 @@ impl Vault {
             return Err(LoginError::BadRequest("Send 'client_id' and 'client_secret' of the API key.".into()));
         };
         let _one_at_a_time = self.unlocking.lock().await;
-        let device_id = self.device_id();
-        Server::new(&server).client().register(&email, &device_id, &locked::ApiKey::new(id, secret)).await.map_err(
+        Server::new(&server).client().register(&email, &self.device_id, &locked::ApiKey::new(id, secret)).await.map_err(
             |e| match e {
                 RbwError::IncorrectApiKey => LoginError::WrongApiKey,
                 e => LoginError::Failed(format!("The server did not register the device: {e}")),
             },
-        )?;
-        // The server now knows this device ID, so it must stay.
-        let mut state = self.state_now();
-        if state.session.is_none() {
-            let account = Account { server, email, device_id };
-            self.store
-                .save(store::ACCOUNT, &account)
-                .map_err(|e| LoginError::Failed(format!("Cannot save the account: {e}")))?;
-            state.account = Some(account);
-        }
-        Ok(())
+        )
     }
 
     async fn access_token(&self, server: &Server, session: &Session, renew: bool) -> Result<String, String> {

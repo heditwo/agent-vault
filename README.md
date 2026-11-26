@@ -146,6 +146,8 @@ Such an agent can also read your SSH keys, your cloud credentials and your brows
 
    On bitwarden.com, the server must know the device before the first login. Then `agent-vault login` asks one time for your personal API key (web vault: Settings > Security > Keys > View API key), and registers the device. The broker does not save the key. After the login, you can rotate the key in the web vault. The registered device continues to work.
 
+   This step is tested against a stand-in for bitwarden.com, not against bitwarden.com itself. If `agent-vault login` fails and does not ask for the API key, it shows what the server said. Then run `agent-vault register` to give the API key by itself, and `agent-vault login` again.
+
 3. Create the Hark token for the broker:
 
    ```sh
@@ -306,6 +308,7 @@ GitHub gives a private repository 2 CPUs, which is why the build without the cac
 | Command | Action |
 | --- | --- |
 | `agent-vault login [server-url]` | Log in to Bitwarden and unlock the vault. Without a URL: bitwarden.com, or the server of the earlier login. |
+| `agent-vault register [server-url]` | Give the server your personal API key. Only necessary if `agent-vault login` does not ask for it. |
 | `agent-vault unlock` | Unlock the vault. It asks for the master password. |
 | `agent-vault lock` | Lock the vault and remove all approvals. |
 | `agent-vault status` | Show the service and vault state. |
