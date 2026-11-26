@@ -22,11 +22,11 @@ sequenceDiagram
 
 | Path | Contents |
 | --- | --- |
-| `src/` | The broker (`agent-vaultd`): Rust, axum, one thread. It also has the subcommands `login`, `unlock`, `lock`, `status` and `sync`. |
+| `src/` | The broker (`agent-vaultd`): Rust, axum, one thread. It also has the subcommands of `agent-vault`. |
 | `crates/protocol` | The protocol between the broker and the desktop app. |
 | `desktop/` | The desktop app (Rune). |
 | `tests/` | Tests that run the real broker against a real Vaultwarden server. See "Tests". |
-| `agent-vault` | The command that you use. It runs the `agent-vaultd` that is next to it. |
+| `agent-vault` | The command that you use: a short script that runs the `agent-vaultd` that is next to it. |
 | `install.sh` | Builds the broker and installs it. See "Install". |
 | `agent-vault.service` | The systemd user service. |
 | `.github/workflows` | `desktop.yml` builds `agent-vault.exe` on Windows. `broker.yml` runs the checks. |
@@ -106,8 +106,7 @@ Such an agent can also read your SSH keys, your cloud credentials and your brows
 
 - Linux with systemd.
 - `cargo` (Rust), to build the broker. Get it from your package manager or from <https://rustup.rs>.
-- `curl`, for the install and for `agent-vault revoke` and `lock`.
-- `jq` and `column` (util-linux), for `agent-vault history` and for the Hark sign-in.
+- `curl`, for the install.
 - `npx` (Node.js), for the Hark sign-in in the browser. Not necessary with `agent-vault hark-token --paste`.
 - A Bitwarden account, on bitwarden.com or on a server of your own (Vaultwarden).
 - The Hark app on an iPhone, or the desktop app on a Windows PC, to approve.

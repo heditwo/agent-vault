@@ -27,7 +27,7 @@ use tokio::net::UnixListener;
 use crate::{
     app::App,
     files,
-    http::MAX_BODY_BYTES,
+    http::{self, MAX_BODY_BYTES},
     log,
     reply::Reply,
     vault::{DEFAULT_SERVER, LoginError, TwoFactor, UnlockError, VaultState},
@@ -290,6 +290,7 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
         )
         .route("/lock", post(|State(app): State<Arc<App>>| async move { lock(&app).await }))
         .route("/sync", post(|State(app): State<Arc<App>>| async move { sync(&app).await }))
+        .route("/revoke", post(|State(app): State<Arc<App>>| async move { http::revoke_all(&app) }))
         .route("/hark", post(|State(app): State<Arc<App>>| async move { reload_hark(&app).await }))
         .route("/pending", get(|State(app): State<Arc<App>>| async move { Reply::ok(app.writes.list().into()) }))
         .route(

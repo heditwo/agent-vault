@@ -521,3 +521,26 @@ async fn a_saved_login_that_the_server_refuses_says_to_log_in_again_and_reads_st
     let status = broker.run(&["status"], "").await;
     assert!(!status.stdout.contains("no longer accepts"), "{}", status.stdout);
 }
+
+#[tokio::test]
+async fn the_person_reads_the_history_and_removes_the_approvals_from_the_terminal() {
+    let broker = Broker::start().await;
+    assert!(broker.run(&["history"], "").await.stdout.contains("No history yet."));
+    assert_eq!(broker.post("/secret", github()).await.0, 200);
+
+    let history = broker.run(&["history", "5"], "").await;
+
+    assert!(history.success, "{}", history.stderr);
+    let lines: Vec<&str> = history.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", history.stdout);
+    assert!(lines[0].starts_with("TIME") && lines[0].ends_with("PROMPT"), "{}", lines[0]);
+    for shown in ["approved", "phone", "Agent wants a password", "github.com: GitHub (hedi). Reason: Sign in"] {
+        assert!(lines[1].contains(shown), "{shown} is not in: {}", lines[1]);
+    }
+
+    let revoked = broker.run(&["revoke"], "").await;
+    assert!(revoked.success, "{}", revoked.stderr);
+    broker.hark.set_phone(Phone::Denies);
+    assert_eq!(broker.post("/secret", github()).await.0, 403, "the earlier approval is gone");
+    assert_eq!(broker.health().await["state"], "unlocked");
+}

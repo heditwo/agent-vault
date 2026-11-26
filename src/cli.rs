@@ -1,6 +1,6 @@
 //! The subcommands of `agent-vaultd`. The `agent-vault` script forwards to them, so the text
-//! for the person names `agent-vault`. `paths` and `hark-token` work without a broker. The
-//! others ask the running broker on the control socket (see `control`).
+//! for the person names `agent-vault`. `paths`, `hark-token`, `history` and `logs` work without
+//! a broker. The others ask the running broker on the control socket (see `control`).
 //!
 //! The master password and the Hark token come from the terminal without echo, or from stdin
 //! with `--password-stdin` (`--stdin` for the token). They never come from an argument or an
@@ -8,35 +8,64 @@
 //! `/proc/PID/environ`, and in `ps`).
 
 use std::{
-    io::{self, BufRead as _, Read as _, Write as _},
-    os::{fd::AsRawFd as _, unix::net::UnixStream},
+    fs,
+    io::{self, BufRead as _, IsTerminal as _, Read as _, Write as _},
+    os::{
+        fd::AsRawFd as _,
+        unix::{net::UnixStream, process::CommandExt as _},
+    },
     path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
 
+use agent_vault_protocol::HistoryEntry;
 use serde_json::{Value, json};
 
 use crate::{config::Config, files, prompt};
 
-const USAGE: &str = "Usage: agent-vaultd                  Run the broker.
-       agent-vault login [SERVER-URL] [--email EMAIL] [--password-stdin]
-       agent-vault unlock [--password-stdin]
-       agent-vault lock
-       agent-vault status
-       agent-vault sync
-       agent-vault paths
-       agent-vault hark-token [--stdin]
-       agent-vault pending
-       agent-vault pending show ID [--password-stdin]
-       agent-vault pending clear ID|--all
-       agent-vault device add [NAME] [--password-stdin]
-       agent-vault device list
-       agent-vault device remove NAME
+const USAGE: &str = "Usage: agent-vault COMMAND
 
+  login [SERVER-URL] [--email EMAIL]   Log in to Bitwarden and unlock the vault
+  unlock                               Unlock the vault
+  lock                                 Lock the vault and remove all approvals
+  status                               Show the vault state and the paired devices
+  sync                                 Get the newest items from Bitwarden
+  revoke                               Remove all approvals; the vault stays unlocked
+  hark-token [--paste | --stdin]       Make the broker's Hark token in the browser, or paste one
+  logs                                 Follow the request log
+  history [N]                          Show the last N finished requests (default 20)
+  pending                              Show the changes that were not saved to Bitwarden
+  pending show ID                      Show one of them, with its passwords
+  pending clear ID|--all               Delete one of them, or all
+  device add [NAME]                    Show a one-time ticket to pair the desktop app
+  device list                          List the paired devices
+  device remove NAME                   Remove a paired device
+  paths                                Show the files and sockets that the broker uses
+
+agent-vaultd without a command runs the broker.
 SERVER-URL is https://vault.bitwarden.com when there is no account yet.
-With --password-stdin, each value that the command asks for is one line on stdin.
-'pending show' and 'device add' ask for the master password again.";
+'unlock', 'login', 'pending show' and 'device add' take --password-stdin: each value
+that the command asks for is then one line on stdin. 'pending show' and 'device add'
+ask for the master password again.";
+
+const HARK_LOGIN: &[&str] = &[
+    "-y",
+    "harkctl@0.8.2",
+    "auth",
+    "login",
+    "--client-name",
+    "Agent Vault",
+    "--expires-in",
+    "90d",
+    "--scope",
+    "notifications:send",
+    "--scope",
+    "interactions:create",
+    "--scope",
+    "interactions:read",
+];
+const DEFAULT_HISTORY: usize = 20;
 
 /// Login can wait for the server and for a slow key derivation.
 const ANSWER_TIME: Duration = Duration::from_secs(180);
@@ -46,12 +75,19 @@ pub fn run(args: &[String]) -> Option<i32> {
     let (command, rest) = args.split_first()?;
     let result = match command.as_str() {
         "login" => login(rest),
+        "setup" => {
+            eprintln!("'agent-vault setup' is now 'agent-vault login'.");
+            login(rest)
+        }
         "unlock" => unlock(rest),
         "lock" => no_options(rest).and_then(|()| lock()),
         "status" => no_options(rest).and_then(|()| status()),
         "sync" => no_options(rest).and_then(|()| sync()),
+        "revoke" => no_options(rest).and_then(|()| revoke()),
         "paths" => no_options(rest).and_then(|()| paths()),
         "hark-token" => hark_token(rest),
+        "logs" => no_options(rest).and_then(|()| logs()),
+        "history" => history(rest),
         "pending" => pending(rest),
         "device" => device(rest),
         "help" | "--help" | "-h" => {
@@ -147,7 +183,7 @@ fn call(method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), 
     let socket = Config::from_env()?.control_socket;
     call_at(&socket, method, path, body).map_err(|e| {
         format!(
-            "Cannot reach the broker on {} ({e}). Start agent-vaultd, or set AGENT_VAULT_CONTROL_SOCKET.",
+            "Cannot reach the broker on {} ({e}). Start it with 'systemctl --user start agent-vault', or set AGENT_VAULT_CONTROL_SOCKET.",
             socket.display()
         )
     })
@@ -335,14 +371,94 @@ fn paths() -> Outcome {
     Ok(())
 }
 
-fn hark_token(rest: &[String]) -> Outcome {
-    let input = match rest {
-        [] => Input { from_stdin: false },
-        [option] if option == "--stdin" => Input { from_stdin: true },
+fn revoke() -> Outcome {
+    call_ok("POST", "/revoke", None)?;
+    println!("Removed all approvals. The vault stays unlocked.");
+    Ok(())
+}
+
+/// Follows the broker's log in the journal of the systemd user service.
+fn logs() -> Outcome {
+    let error = Command::new("journalctl").args(["--user", "-u", "agent-vault", "-f", "-o", "cat"]).exec();
+    Err(Failure::Message(format!("Cannot run journalctl: {error}")))
+}
+
+fn history(rest: &[String]) -> Outcome {
+    let count = match rest {
+        [] => DEFAULT_HISTORY,
+        [count] => count.parse().map_err(|_| Failure::Usage)?,
         _ => return Err(Failure::Usage),
     };
-    let file = Config::from_env()?.hark_token_file;
-    let token = input.secret("Hark token (hark_...): ")?;
+    let file = Config::from_env()?.data_dir.join("history.jsonl");
+    let text = fs::read_to_string(file).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let entries: Vec<HistoryEntry> =
+        lines[lines.len().saturating_sub(count)..].iter().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    if entries.is_empty() {
+        println!("No history yet.");
+        return Ok(());
+    }
+    let mut rows = vec![["TIME", "RESULT", "BY", "TITLE", "PROMPT"].map(str::to_owned).to_vec()];
+    for entry in &entries {
+        let by = if entry.by.is_empty() { "-" } else { &entry.by };
+        rows.push(vec![
+            local_time(entry.time),
+            shown(&entry.status),
+            shown(by),
+            shown(&entry.title),
+            shown(&entry.prompt),
+        ]);
+    }
+    table(&rows);
+    Ok(())
+}
+
+/// `YYYY-MM-DD HH:MM` in the local time zone.
+fn local_time(unix_seconds: u64) -> String {
+    let time = unix_seconds as libc::time_t;
+    // SAFETY: `tm` is plain data, and `localtime_r` fills it from a valid time.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        return unix_seconds.to_string();
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+/// Signs in to Hark in the browser with `harkctl`, which asks for only the permissions that
+/// the broker needs. harkctl writes the new token to a file in a private directory, and the
+/// token never goes to an argument or an environment variable.
+fn hark_login(config: &Config) -> Result<String, String> {
+    let parent = config.control_socket.parent().unwrap_or(&config.data_dir);
+    let dir = parent.join(format!("hark-login-{}", files::random_id()));
+    files::create_private_dir(&dir).map_err(|e| format!("Cannot make {}: {e}", dir.display()))?;
+    let file = dir.join("config.json");
+    let status = Command::new("npx").args(HARK_LOGIN).env("HARK_CONFIG", &file).stdout(Stdio::null()).status();
+    let saved = fs::read_to_string(&file);
+    let _ = fs::remove_dir_all(&dir);
+    match status {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err("The Hark sign-in needs npx (Node.js). Or use 'agent-vault hark-token --paste'.".into());
+        }
+        Err(e) => return Err(format!("Cannot run npx: {e}")),
+        Ok(status) if !status.success() => return Err("The Hark sign-in did not finish.".into()),
+        Ok(_) => {}
+    }
+    let saved: Value = saved.ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    saved["token"].as_str().map(str::to_owned).ok_or_else(|| "The Hark sign-in gave no token.".into())
+}
+
+fn hark_token(rest: &[String]) -> Outcome {
+    let config = Config::from_env()?;
+    let token = match rest {
+        [] => hark_login(&config)?,
+        // At a terminal the token is read without echo. From a pipe, it is read from the pipe.
+        [option] if option == "--paste" => {
+            Input { from_stdin: !io::stdin().is_terminal() }.secret("Hark token (hark_...): ")?
+        }
+        [option] if option == "--stdin" => Input { from_stdin: true }.secret("")?,
+        _ => return Err(Failure::Usage),
+    };
+    let file = config.hark_token_file;
     let token = token.trim();
     if !token.starts_with("hark_") || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(Failure::Message("A Hark token starts with 'hark_' and is one word.".into()));
