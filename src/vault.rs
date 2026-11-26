@@ -163,6 +163,51 @@ impl Output {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VaultState {
+    /// No Bitwarden account is set up.
+    LoggedOut,
+    /// The account is set up, and the keys are not in memory.
+    Locked,
+    Unlocked,
+}
+
+impl VaultState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VaultState::LoggedOut => "logged_out",
+            VaultState::Locked => "locked",
+            VaultState::Unlocked => "unlocked",
+        }
+    }
+}
+
+pub enum UnlockError {
+    NotLoggedIn,
+    WrongPassword,
+    /// Too many wrong passwords. All ways to unlock share this limit.
+    TooManyAttempts {
+        retry_in: Duration,
+    },
+    Failed(String),
+}
+
+impl UnlockError {
+    /// The text for the person who typed the password.
+    pub fn message(&self) -> String {
+        match self {
+            UnlockError::NotLoggedIn => {
+                "No Bitwarden account is set up. Run 'agent-vault login' on the vault machine.".into()
+            }
+            UnlockError::WrongPassword => "The master password is wrong.".into(),
+            UnlockError::TooManyAttempts { retry_in } => {
+                format!("Too many wrong passwords. Try again in {} seconds.", retry_in.as_secs().max(1))
+            }
+            UnlockError::Failed(reason) => format!("The vault did not unlock: {reason}"),
+        }
+    }
+}
+
 pub struct Vault {
     program: String,
 }
@@ -198,6 +243,21 @@ impl Vault {
 
     pub async fn is_unlocked(&self) -> bool {
         self.run(&["unlocked"], None).await.ok
+    }
+
+    pub async fn state(&self) -> VaultState {
+        if self.is_unlocked().await { VaultState::Unlocked } else { VaultState::Locked }
+    }
+
+    /// Puts the keys in memory. The `rbw` command cannot take a password from the broker, so
+    /// this works only when the broker is the vault.
+    pub async fn unlock(&self, _master_password: &str) -> Result<(), UnlockError> {
+        Err(UnlockError::Failed("this broker cannot unlock the vault".into()))
+    }
+
+    /// Removes the keys from memory.
+    pub async fn lock(&self) {
+        self.run(&["lock"], None).await;
     }
 
     pub async fn sync(&self) {

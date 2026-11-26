@@ -46,7 +46,9 @@ impl Devices {
         }
     }
 
-    fn announce(&self) {
+    /// Tells the desktop apps to read the broker's state again: the open requests, the served
+    /// build, and the state of the vault.
+    pub fn announce(&self) {
         self.version.send_modify(|version| *version += 1);
     }
 }
