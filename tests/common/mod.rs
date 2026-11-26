@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-mod vaultwarden;
+pub mod vaultwarden;
 
 use std::{
     collections::HashMap,

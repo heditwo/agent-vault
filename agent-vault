@@ -73,7 +73,8 @@ EOF
 
 hark_token() {
   if [[ "${1:-}" == --paste ]]; then
-    vaultd hark-token
+    # At a terminal the binary asks for the token without echo. From a pipe, it reads the pipe.
+    if [[ -t 0 ]]; then vaultd hark-token; else vaultd hark-token --stdin; fi
     return
   fi
   need npx jq

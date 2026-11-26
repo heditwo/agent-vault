@@ -117,7 +117,8 @@ fn stdin_line() -> Result<String, String> {
 /// Reads one line from the terminal. Without `echo`, the terminal does not show what the person
 /// types.
 fn terminal_line(prompt: &str, echo: bool) -> Result<String, String> {
-    let no_terminal = |_| "There is no terminal to type in. Use --password-stdin.".to_owned();
+    let no_terminal =
+        |_| "There is no terminal to type in. Use --password-stdin, or --stdin for 'hark-token'.".to_owned();
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").map_err(no_terminal)?;
     (&tty).write_all(prompt.as_bytes()).map_err(no_terminal)?;
     let fd = tty.as_raw_fd();
