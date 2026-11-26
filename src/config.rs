@@ -9,6 +9,51 @@
 //! | Hark token | `AGENT_VAULT_HARK_TOKEN_FILE` | `$XDG_CONFIG_HOME/agent-vault/hark-token`, else `~/.config/agent-vault/hark-token` |
 //! | Control socket | `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock`, else `<data>/control.sock` |
 //! | Deploy socket | `AGENT_VAULT_DEPLOY_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/deploy.sock`, else `<data>/deploy.sock` |
+//!
+//! # What the files give to a program that runs as you
+//!
+//! When the broker runs as you, every program that runs as you can read and change its files,
+//! connect to its sockets, and stop and start it (`systemctl --user restart`). AI agents are
+//! such programs. The broker cannot keep its own user out. Two things still hold:
+//!
+//! - The vault keys and the decrypted items exist only in the broker's memory. The broker turns
+//!   off `PR_SET_DUMPABLE`, so other processes of the same user cannot read that memory through
+//!   `/proc/PID/mem`, `ptrace` or a core dump. A secret leaves the broker only through a request
+//!   that a person approved.
+//! - No file, and no set of files, is enough to read the vault without the master password.
+//!   But `session.json` lets a program guess the master password offline, as fast as its
+//!   hardware allows. Only the key derivation slows it. A strong master password is what keeps
+//!   the vault closed.
+//!
+//! | File | Read gives | Change gives |
+//! | --- | --- | --- |
+//! | `devices.json` | The names and keys of the paired devices. | The broker reads the file again on each request. A program that adds its own iroh key can approve its own requests, see the open requests and the history, lock the vault, and send unlock attempts. |
+//! | `device-enroll` | The token of an open pairing ticket. With `endpoint-id`, a program can pair a device of its own in the 10 minutes, and then has all that `devices.json` gives. | The same: a program that writes a ticket pairs its own device. |
+//! | `endpoint-id` | The broker's public iroh key. Not secret. | `agent-vault device add` prints a ticket that does not work, until the broker writes the file again at its next start. |
+//! | `iroh.key` | The broker's iroh secret key. A program can run an endpoint with the broker's identity. A paired app that connects to it shows false requests, sends its answers there, sends the master password that the person types into its unlock card, and installs the build that it gets. | The same at the next start, with a key that the program chose. Each paired app must pair again with the real broker. |
+//! | `desktop/agent-vault.exe`, `desktop/version.json` | Nothing secret. | The build that the paired apps download and run. The apps check only the SHA-256 that `version.json` gives, so a program that writes both files runs its code on each paired PC. |
+//! | `session.json` | The refresh token: a program can get the encrypted vault from the server, and change or delete items, but not decrypt them. The vault key, encrypted with a key from the master password, and the KDF settings: enough to guess the master password offline. | A wrong refresh token stops the sync: the broker says "Run 'agent-vault login' again" and continues with its copy of the items. |
+//! | `account.json` | The server, the email address, the device ID. | The next sync sends the refresh token to the server in this file. An `agent-vault login` without a URL sends the master password hash there (not the master password). A wrong email address makes the unlock fail. |
+//! | `vault-cache.json` | The encrypted items. Names, usernames, URLs, passwords and notes are encrypted. Item IDs, types, organization IDs, URI match types and the re-prompt flag are not. | The broker reads this file at start, and a sync replaces it. Each value is encrypted alone, so a program can move encrypted values from one item to another: a prompt can then show "GitHub" and release the password of another item that has no key of its own. A program can also remove items, or clear the re-prompt flag (see below). It cannot make new values: that needs the vault key. |
+//! | `pending/*.json` | The site, item name, username, status and time of each password change that was not saved. The passwords and notes are encrypted with the vault key. | A program can delete a change, and with it the only copy of a new password. |
+//! | `history.jsonl` | The prompts of the finished requests: sites, item names, reasons, who answered. Never a secret. | A false history, for the person and for the paired apps. |
+//! | `hark-token` (in the config directory) | A program can send prompts and notifications as the broker. It cannot answer a prompt: only a person on the phone can. | The broker reads the token at start. A token of another Hark account sends the prompts after the next start to the phones of that account. Who has that phone approves the requests. |
+//! | `control.sock` | — | A program can see the state and the paired device names, lock, sync, list and delete pending changes, remove devices, and try master passwords. After five wrong passwords it must wait, but a restart of the broker clears that count. `pending show` and `device add` need the master password in the request. |
+//! | `deploy.sock` | — | A program can show an INSTALL prompt. The approval gives the program nothing: only `agent-vault-deploy`, which runs as root, installs. |
+//! | The HTTP port | — | Any local program can ask for a secret. A person approves each one. |
+//!
+//! An item with "master password re-prompt" is never released, changed, or used for a one-time
+//! code. The flag is not encrypted: a program that can write `vault-cache.json`, or change the
+//! item on the server with the refresh token, can clear it. So this protects such an item only
+//! from programs that cannot write the broker's files.
+//!
+//! Outside the broker's files: the `agent-vaultd` binary, the `agent-vault` script and the
+//! systemd user unit. A program that can change one of them runs its own code as the broker at
+//! the next start, and gets the master password at the next unlock. A binary and a script where
+//! only root can write help, but a program that runs as you can always add a unit of its own
+//! in `~/.config/systemd/user`, which replaces the installed one. The broker cannot prevent
+//! that. When the vault is locked and you did not expect it, look at
+//! `systemctl --user cat agent-vault` before you unlock.
 
 use std::{env, path::PathBuf, str::FromStr, time::Duration};
 
