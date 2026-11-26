@@ -75,19 +75,14 @@ async fn broker() {
     files::create_private_dir(&config.data_dir)
         .and_then(|()| files::make_private_dir(&config.data_dir))
         .unwrap_or_else(|e| fail(format!("Cannot use {}: {e}", config.data_dir.display())));
-    let hark_token = std::fs::read_to_string(&config.hark_token_file)
-        .ok()
-        .map(|token| token.trim().to_owned())
-        .filter(|token| !token.is_empty());
-    if hark_token.is_none() {
+    let app = Arc::new(App::new(config).unwrap_or_else(|e| fail(format!("Cannot start device approvals: {e}"))));
+    if !app.hark.has_token() {
         log::event(json!({
             "event": "no_hark_token",
-            "file": config.hark_token_file.display().to_string(),
-            "hint": "Only paired devices can approve. Run 'agent-vault hark-token', then restart the broker.",
+            "file": app.config.hark_token_file.display().to_string(),
+            "hint": "Only paired devices can approve. Run 'agent-vault hark-token'.",
         }));
     }
-    let app =
-        Arc::new(App::new(config, hark_token).unwrap_or_else(|e| fail(format!("Cannot start device approvals: {e}"))));
     let paired = pairing::names(&app.config.data_dir);
     log::event(json!({ "event": "paired_devices", "count": paired.len(), "names": paired }));
 

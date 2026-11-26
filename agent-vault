@@ -26,7 +26,6 @@ vaultd() {
     sudo -u "$VAULT_USER" /usr/bin/env -i PATH=/usr/bin:/bin LANG="${LANG:-C.UTF-8}" \
       HOME=/var/lib/agent-vault \
       AGENT_VAULT_DATA_DIR=/var/lib/agent-vault \
-      AGENT_VAULT_STATE_DIR=/var/lib/agent-vault/pending \
       AGENT_VAULT_HARK_TOKEN_FILE=/etc/agent-vault/hark-token \
       AGENT_VAULT_CONTROL_SOCKET=/run/agent-vault/control.sock \
       AGENT_VAULT_DEPLOY_SOCKET=/run/agent-vault/deploy.sock \
@@ -108,7 +107,7 @@ history() {
   local n="${1:-20}" dir lines
   [[ "$n" =~ ^[0-9]+$ ]] || { echo "Usage: agent-vault history [n]" >&2; exit 2; }
   need jq column
-  dir="$(vaultd paths | sed -nE 's/^data[ _-]*(dir|directory)?:[[:space:]]*//p' | head -1)"
+  dir="$(vaultd paths | sed -n 's/^data_dir: //p')"
   [[ -n "$dir" ]] || { echo "'agent-vaultd paths' did not show the data directory." >&2; exit 1; }
   if $system; then
     lines="$(sudo -u "$VAULT_USER" tail -n "$n" -- "$dir/history.jsonl" 2>/dev/null || true)"
@@ -135,7 +134,6 @@ case "$command" in
     vaultd login "$@"
     ;;
   lock)
-    curl -fsS -X POST "http://127.0.0.1:$PORT/revoke" >/dev/null || true
     vaultd lock
     ;;
   revoke)

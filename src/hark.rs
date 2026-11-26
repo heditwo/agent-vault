@@ -1,6 +1,7 @@
 //! Hark: the service that shows a prompt on the phone and returns the person's answer.
 
 use std::{
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
@@ -32,11 +33,17 @@ pub enum PhoneAnswer {
 pub struct Hark {
     http: reqwest::Client,
     api: String,
-    token: Option<String>,
+    token_file: PathBuf,
+    /// Read from `token_file` at start, and again by `reload`.
+    token: Mutex<Option<String>>,
+}
+
+fn read_token(file: &Path) -> Option<String> {
+    std::fs::read_to_string(file).ok().map(|token| token.trim().to_owned()).filter(|token| !token.is_empty())
 }
 
 impl Hark {
-    pub fn new(api: String, token: Option<String>) -> Self {
+    pub fn new(api: String, token_file: PathBuf) -> Self {
         let http = reqwest::Client::builder()
             .user_agent(concat!("agent-vault/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(POLL_SECONDS + 10))
@@ -44,16 +51,26 @@ impl Hark {
             .tcp_keepalive(Duration::from_secs(60))
             .build()
             .expect("HTTP client");
-        Hark { http, api, token }
+        let token = Mutex::new(read_token(&token_file));
+        Hark { http, api, token_file, token }
     }
 
     pub fn has_token(&self) -> bool {
-        self.token.is_some()
+        self.token.lock().unwrap().is_some()
+    }
+
+    /// Reads the token file again, after `agent-vault hark-token` saved a new token. A restart
+    /// would do the same, but a restart also locks the vault.
+    pub fn reload(&self) -> bool {
+        let token = read_token(&self.token_file);
+        let loaded = token.is_some();
+        *self.token.lock().unwrap() = token;
+        loaded
     }
 
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, String> {
         let fail = |detail: String| format!("Hark {method} {path}: {detail}");
-        let token = self.token.as_deref().ok_or_else(|| fail("the broker has no Hark token".into()))?;
+        let token = self.token.lock().unwrap().clone().ok_or_else(|| fail("the broker has no Hark token".into()))?;
         let mut request = self.http.request(method.clone(), format!("{}{path}", self.api)).bearer_auth(token);
         if let Some(body) = body {
             request = request.json(&body);

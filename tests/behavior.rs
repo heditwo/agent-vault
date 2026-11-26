@@ -463,7 +463,7 @@ async fn the_broker_starts_without_a_hark_token_and_says_what_to_do() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let options = Options { hark_token: false, default_paths: true, ..Options::default() };
-    let mut broker = Broker::start_with_options(options).await;
+    let broker = Broker::start_with_options(options).await;
     assert_eq!(broker.health().await["hark"], false);
     assert_eq!(broker.events("no_hark_token").len(), 1);
     let (status, body) = broker.post("/secret", github()).await;
@@ -476,15 +476,15 @@ async fn the_broker_starts_without_a_hark_token_and_says_what_to_do() {
     assert!(!refused.success && refused.stderr.contains("hark_"), "{}", refused.stderr);
     assert!(!broker.hark_token_file.exists());
     let saved = broker.run(&["hark-token", "--stdin"], "  hark_new_token \n").await;
-    assert!(saved.success && saved.stdout.contains("Restart the broker"), "{}", saved.stderr);
+    assert!(saved.success && saved.stdout.contains("The broker uses it now"), "{} {}", saved.stdout, saved.stderr);
     assert_eq!(std::fs::read_to_string(&broker.hark_token_file).unwrap(), "hark_new_token\n");
     let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&broker.hark_token_file), 0o600);
     assert_eq!(mode(broker.hark_token_file.parent().unwrap()), 0o700);
 
-    broker.restart().await;
-    broker.unlock().await;
-    assert_eq!(broker.health().await["hark"], true);
+    // The broker takes the token without a restart: a restart would lock the vault.
+    let health = broker.health().await;
+    assert_eq!((&health["hark"], &health["state"]), (&json!(true), &json!("unlocked")), "{health}");
     let (status, body) = broker.post("/secret", github()).await;
     assert_eq!((status, &body["password"]), (200, &json!("github-password")), "{body}");
 }

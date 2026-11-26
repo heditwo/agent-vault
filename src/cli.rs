@@ -352,7 +352,11 @@ fn hark_token(rest: &[String]) -> Outcome {
     }
     files::replace_private(&file, format!("{token}\n").as_bytes())
         .map_err(|e| format!("Cannot save {}: {e}", file.display()))?;
-    println!("Saved the Hark token in {}. Restart the broker to use it.", file.display());
+    // A broker that runs takes the token at once. A restart would lock the vault.
+    match call("POST", "/hark", None) {
+        Ok((200, _)) => println!("Saved the Hark token. The broker uses it now."),
+        _ => println!("Saved the Hark token in {}. The broker uses it at its next start.", file.display()),
+    }
     Ok(())
 }
 

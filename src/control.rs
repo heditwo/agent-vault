@@ -184,6 +184,13 @@ async fn sync(app: &App) -> Reply {
     }
 }
 
+/// Makes the broker use the Hark token that `agent-vault hark-token` saved, without a restart.
+async fn reload_hark(app: &App) -> Reply {
+    let loaded = app.hark.reload();
+    log::event(json!({ "event": "hark_token_loaded", "token": loaded }));
+    state(app).await
+}
+
 async fn show_pending(app: &App, body: &Bytes) -> Result<Reply, Reply> {
     let request: ShowRequest = parse(body, "Send 'id' and 'password'.")?;
     if app.vault.state().await != VaultState::Unlocked {
@@ -261,6 +268,7 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
         )
         .route("/lock", post(|State(app): State<Arc<App>>| async move { lock(&app).await }))
         .route("/sync", post(|State(app): State<Arc<App>>| async move { sync(&app).await }))
+        .route("/hark", post(|State(app): State<Arc<App>>| async move { reload_hark(&app).await }))
         .route("/pending", get(|State(app): State<Arc<App>>| async move { Reply::ok(app.writes.list().into()) }))
         .route(
             "/pending/show",
