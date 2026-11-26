@@ -24,5 +24,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- --deny warnings
+      # The tests run a real Vaultwarden server. The Alpine image has a static binary.
+      - name: Get Vaultwarden
+        run: |
+          id="$(docker create vaultwarden/server:1.37.2-alpine)"
+          docker cp "$id:/vaultwarden" "$RUNNER_TEMP/vaultwarden"
+          docker rm "$id"
+          echo "VAULTWARDEN_BIN=$RUNNER_TEMP/vaultwarden" >>"$GITHUB_ENV"
       - run: cargo test --locked
-      - run: shellcheck --exclude=SC2016 agent-vault agent-vault-deploy install.sh tests/fake-rbw tests/deploy.sh
+      - run: shellcheck --exclude=SC2016 agent-vault agent-vault-deploy install.sh tests/deploy.sh
