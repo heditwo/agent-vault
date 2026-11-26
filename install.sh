@@ -143,7 +143,7 @@ uninstall() {
   run systemctl --user daemon-reload
   echo "Removed the service, agent-vaultd and agent-vault."
   echo "Your data stays: the vault account, history, devices and pending changes in $state_home/agent-vault,"
-  echo "and the Hark token in $config_home/agent-vault. To delete them:"
+  echo "and the Hark and GitHub tokens in $config_home/agent-vault. To delete them:"
   echo "  rm -rf $(printf '%q' "$state_home/agent-vault") $(printf '%q' "$config_home/agent-vault")"
 }
 

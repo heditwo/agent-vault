@@ -532,6 +532,7 @@ async fn the_broker_keeps_its_files_in_the_persons_own_directories() {
     assert_eq!(broker.dir, home.join(".local/state/agent-vault"));
     assert_eq!(broker.control_socket, broker.root.join("run/agent-vault/control.sock"));
     assert_eq!(broker.hark_token_file, home.join(".config/agent-vault/hark-token"));
+    assert_eq!(broker.github_token_file, home.join(".config/agent-vault/github-token"));
     assert_eq!(broker.health().await["hark"], true, "the broker reads the token from the default file");
     let (status, _) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
     assert_eq!(status, 200);
@@ -546,9 +547,10 @@ async fn the_broker_keeps_its_files_in_the_persons_own_directories() {
     assert_eq!(
         paths.stdout,
         format!(
-            "data_dir: {}\nhark_token_file: {}\ncontrol_socket: {}\nport: {}\n",
+            "data_dir: {}\nhark_token_file: {}\ngithub_token_file: {}\ncontrol_socket: {}\nport: {}\n",
             broker.dir.display(),
             broker.hark_token_file.display(),
+            broker.github_token_file.display(),
             broker.control_socket.display(),
             broker.port
         )

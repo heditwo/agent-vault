@@ -248,7 +248,6 @@ pub async fn serve(app: Arc<App>) -> Option<Router> {
     let _ = app.devices.endpoint.set(id);
     let ports: Vec<u16> = endpoint.bound_sockets().iter().map(|socket| socket.port()).collect();
     let router = Router::builder(endpoint).accept(ALPN, ApprovalProtocol(app.clone())).spawn();
-    tokio::spawn(updates::watch(app.clone()));
     log::event(json!({ "event": "devices_listening", "endpoint": id.to_string(), "ports": ports }));
     Some(router)
 }

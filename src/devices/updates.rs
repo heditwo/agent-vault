@@ -1,15 +1,16 @@
 //! The desktop build that the broker serves to paired apps: `desktop/agent-vault.exe` and
-//! `desktop/version.json` in the data directory.
+//! `desktop/version.json` in the data directory. `github` writes them.
 
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::app::App;
+use crate::files;
 
-const CHECK_EVERY: Duration = Duration::from_secs(2);
-
-fn dir(data_dir: &Path) -> std::path::PathBuf {
+fn dir(data_dir: &Path) -> PathBuf {
     data_dir.join("desktop")
 }
 
@@ -29,19 +30,12 @@ pub fn build(data_dir: &Path) -> Option<Vec<u8>> {
     fs::read(dir(data_dir).join("agent-vault.exe")).ok()
 }
 
-/// When `version.json` changes, this tells the apps' long polls at once, so they do not wait
-/// for their next timeout.
-pub async fn watch(app: Arc<App>) {
-    let path = dir(&app.config.data_dir).join("version.json");
-    let stamp = || fs::metadata(&path).and_then(|file| file.modified()).ok();
-    let mut last = stamp();
-    let mut tick = tokio::time::interval(CHECK_EVERY);
-    loop {
-        tick.tick().await;
-        let now = stamp();
-        if now != last {
-            last = now;
-            app.devices.announce();
-        }
-    }
+/// Replaces the served build. Each file changes in one step, and `version.json` last: an app
+/// that reads the new `version.json` then also gets the new build, and its hash check passes.
+pub fn store(data_dir: &Path, commit: &str, sha256: &str, build: &[u8]) -> io::Result<()> {
+    let dir = dir(data_dir);
+    files::create_private_dir(&dir)?;
+    files::replace_private(&dir.join("agent-vault.exe"), build)?;
+    let version = json!({ "commit": commit, "sha256": sha256, "size": build.len() });
+    files::replace_private(&dir.join("version.json"), version.to_string().as_bytes())
 }

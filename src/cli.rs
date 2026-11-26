@@ -2,8 +2,8 @@
 //! for the person names `agent-vault`. `paths`, `hark-token`, `history` and `logs` work without
 //! a broker. The others ask the running broker on the control socket (see `control`).
 //!
-//! The master password and the Hark token come from the terminal without echo, or from stdin
-//! with `--password-stdin` (`--stdin` for the token). They never come from an argument or an
+//! The master password and the Hark and GitHub tokens come from the terminal without echo, or
+//! from stdin with `--password-stdin` (`--stdin` for a token). They never come from an argument or an
 //! environment variable: other processes can read both (in `/proc/PID/cmdline` and
 //! `/proc/PID/environ`, and in `ps`).
 
@@ -22,7 +22,7 @@ use std::{
 use agent_vault_protocol::HistoryEntry;
 use serde_json::{Value, json};
 
-use crate::{config::Config, files, prompt};
+use crate::{app, config::Config, files, github, prompt};
 
 const USAGE: &str = "Usage: agent-vault COMMAND
 
@@ -33,6 +33,8 @@ const USAGE: &str = "Usage: agent-vault COMMAND
   sync                                 Get the newest items from Bitwarden
   revoke                               Remove all approvals; the vault stays unlocked
   hark-token [--paste | --stdin]       Make the broker's Hark token in the browser, or paste one
+  github-token [--stdin]               Save the GitHub token that gets the desktop builds
+  desktop-update                       Get the newest desktop build from GitHub now
   logs                                 Follow the request log
   history [N]                          Show the last N finished requests (default 20)
   pending                              Show the changes that were not saved to Bitwarden
@@ -86,6 +88,8 @@ pub fn run(args: &[String]) -> Option<i32> {
         "revoke" => no_options(rest).and_then(|()| revoke()),
         "paths" => no_options(rest).and_then(|()| paths()),
         "hark-token" => hark_token(rest),
+        "github-token" => github_token(rest),
+        "desktop-update" => no_options(rest).and_then(|()| desktop_update()),
         "logs" => no_options(rest).and_then(|()| logs()),
         "history" => history(rest),
         "pending" => pending(rest),
@@ -323,6 +327,9 @@ fn status() -> Outcome {
     if answer["hark"] == false {
         println!("There is no Hark token, so the phone gets no prompts. Run 'agent-vault hark-token'.");
     }
+    if answer["github"] == false {
+        println!("There is no GitHub token, so the broker gets no new desktop builds. Run 'agent-vault github-token'.");
+    }
     let devices: Vec<String> =
         answer["devices"].as_array().into_iter().flatten().map(|name| shown(name.as_str().unwrap_or("?"))).collect();
     match devices.as_slice() {
@@ -366,9 +373,19 @@ fn paths() -> Outcome {
     let config = Config::from_env()?;
     println!("data_dir: {}", config.data_dir.display());
     println!("hark_token_file: {}", config.hark_token_file.display());
+    println!("github_token_file: {}", config.github_token_file.display());
     println!("control_socket: {}", config.control_socket.display());
     println!("port: {}", config.port);
     Ok(())
+}
+
+/// A token file has mode 0600. A directory that the broker makes for it has mode 0700.
+fn save_token(file: &Path, token: &str) -> Result<(), String> {
+    if let Some(dir) = file.parent() {
+        files::create_private_dir(dir).map_err(|e| format!("Cannot make {}: {e}", dir.display()))?;
+    }
+    files::replace_private(file, format!("{token}\n").as_bytes())
+        .map_err(|e| format!("Cannot save {}: {e}", file.display()))
 }
 
 fn revoke() -> Outcome {
@@ -463,15 +480,48 @@ fn hark_token(rest: &[String]) -> Outcome {
     if !token.starts_with("hark_") || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(Failure::Message("A Hark token starts with 'hark_' and is one word.".into()));
     }
-    if let Some(dir) = file.parent() {
-        files::create_private_dir(dir).map_err(|e| format!("Cannot make {}: {e}", dir.display()))?;
-    }
-    files::replace_private(&file, format!("{token}\n").as_bytes())
-        .map_err(|e| format!("Cannot save {}: {e}", file.display()))?;
+    save_token(&file, token)?;
     // A broker that runs takes the token at once. A restart would lock the vault.
     match call("POST", "/hark", None) {
         Ok((200, _)) => println!("Saved the Hark token. The broker uses it now."),
         _ => println!("Saved the Hark token in {}. The broker uses it at its next start.", file.display()),
+    }
+    Ok(())
+}
+
+/// Saves the GitHub token after GitHub accepted it for the releases. Only this file holds it.
+fn github_token(rest: &[String]) -> Outcome {
+    let input = match rest {
+        [] => Input { from_stdin: false },
+        [option] if option == "--stdin" => Input { from_stdin: true },
+        _ => return Err(Failure::Usage),
+    };
+    let config = Config::from_env()?;
+    if !input.from_stdin {
+        eprintln!("{}", github::token_hint(&config.github_repo));
+    }
+    let token = input.secret("GitHub token: ")?;
+    let token = token.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Failure::Message("A GitHub token is one word.".into()));
+    }
+    let runtime =
+        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("Cannot start: {e}"))?;
+    runtime.block_on(github::check_token(&app::http_client(), &config.github_api, &config.github_repo, token))?;
+    let file = config.github_token_file;
+    save_token(&file, token)?;
+    println!("Saved the GitHub token. Run 'agent-vault desktop-update' to get the newest desktop build now.");
+    Ok(())
+}
+
+fn desktop_update() -> Outcome {
+    let answer = call_ok("POST", "/desktop-update", None)?;
+    let commit: String = text(&answer["commit"]).chars().take(7).collect();
+    let release = text(&answer["release"]);
+    if answer["result"] == "fetched" {
+        println!("Fetched the desktop build {commit} ({release}). The paired apps install it when no request is open.");
+    } else {
+        println!("The desktop build is up to date: {commit} ({release}).");
     }
     Ok(())
 }

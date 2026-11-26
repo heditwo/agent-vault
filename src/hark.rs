@@ -36,14 +36,7 @@ fn read_token(file: &Path) -> Option<String> {
 }
 
 impl Hark {
-    pub fn new(api: String, token_file: PathBuf) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("agent-vault/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(POLL_SECONDS + 10))
-            .pool_idle_timeout(Duration::from_secs(300))
-            .tcp_keepalive(Duration::from_secs(60))
-            .build()
-            .expect("HTTP client");
+    pub fn new(http: reqwest::Client, api: String, token_file: PathBuf) -> Self {
         let token = Mutex::new(read_token(&token_file));
         Hark { http, api, token_file, token }
     }

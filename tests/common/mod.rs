@@ -1,8 +1,10 @@
-//! Starts the real broker binary against a fake Hark server and a real Vaultwarden server, so
-//! tests see what a person would see on the phone and what an agent gets back.
+//! Starts the real broker binary against a fake Hark server, a fake GitHub API and a real
+//! Vaultwarden server, so tests see what a person would see on the phone and what an agent gets
+//! back.
 
 #![allow(dead_code)]
 
+pub mod github;
 pub mod vaultwarden;
 
 use std::{
@@ -185,7 +187,9 @@ pub struct Broker {
     pub root: PathBuf,
     pub control_socket: PathBuf,
     pub hark_token_file: PathBuf,
+    pub github_token_file: PathBuf,
     pub hark: Arc<FakeHark>,
+    pub github: Arc<github::FakeGitHub>,
     /// The person's Bitwarden account, with the sample items.
     pub account: Account,
     hark_port: u16,
@@ -228,6 +232,7 @@ fn environment(root: &Path, default_paths: bool) -> Vec<(String, String)> {
             ("AGENT_VAULT_DATA_DIR", root.to_owned()),
             ("AGENT_VAULT_STATE_DIR", root.join("pending")),
             ("AGENT_VAULT_HARK_TOKEN_FILE", root.join("hark-token")),
+            ("AGENT_VAULT_GITHUB_TOKEN_FILE", root.join("github-token")),
             ("AGENT_VAULT_CONTROL_SOCKET", root.join("control.sock")),
         ]);
     }
@@ -323,9 +328,9 @@ impl Broker {
         env.extend(options.env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
         let paths = run_paths(&env).await;
         let path = |name: &str| PathBuf::from(&paths[name]);
-        let (dir, control_socket, hark_token_file) =
-            (path("data_dir"), path("control_socket"), path("hark_token_file"));
-        for path in [&dir, &control_socket, &hark_token_file] {
+        let (dir, control_socket, hark_token_file, github_token_file) =
+            (path("data_dir"), path("control_socket"), path("hark_token_file"), path("github_token_file"));
+        for path in [&dir, &control_socket, &hark_token_file, &github_token_file] {
             assert!(path.starts_with(&root), "{} is outside the test directory", path.display());
         }
         std::fs::create_dir_all(&dir).unwrap();
@@ -337,6 +342,8 @@ impl Broker {
         account.seed().await;
 
         let (hark, hark_port) = start_hark().await;
+        let github = github::start().await;
+        env.push(("AGENT_VAULT_GITHUB_API".into(), github.api.clone()));
         // Another test can take the free port before this broker listens on it. A broker that
         // cannot listen exits, and this tries the next port.
         for _ in 0..10 {
@@ -351,7 +358,9 @@ impl Broker {
                     root,
                     control_socket,
                     hark_token_file,
+                    github_token_file,
                     hark,
+                    github,
                     account,
                     hark_port,
                     env,
@@ -466,6 +475,18 @@ impl Broker {
         panic!("the broker did not log {event}: {}", self.read("broker.log"));
     }
 
+    /// Waits until the broker's log has `count` lines with this event, also over restarts.
+    pub async fn wait_for_events(&self, event: &str, count: usize) -> Vec<Value> {
+        for _ in 0..200 {
+            let lines = self.events(event);
+            if lines.len() >= count {
+                return lines;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the broker did not log {event} {count} times: {}", self.read("broker.log"));
+    }
+
     /// A request on the control socket, as the subcommands send it.
     pub async fn control(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -542,6 +563,11 @@ impl Broker {
         std::fs::write(self.dir.join("desktop/agent-vault.exe"), bytes).unwrap();
         let info = json!({ "commit": commit, "sha256": "unused", "size": bytes.len() });
         std::fs::write(self.dir.join("desktop/version.json"), info.to_string()).unwrap();
+    }
+
+    /// Saves the GitHub token with `agent-vault github-token --stdin`.
+    pub async fn save_github_token(&self, token: &str) -> Run {
+        self.run(&["github-token", "--stdin"], &format!("{token}\n")).await
     }
 
     /// Writes a pairing ticket, as `agent-vault device add` does, and returns its token.

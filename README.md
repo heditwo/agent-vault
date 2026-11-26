@@ -29,7 +29,7 @@ sequenceDiagram
 | `agent-vault` | The command that you use: a short script that runs the `agent-vaultd` that is next to it. |
 | `install.sh` | Builds the broker and installs it. See "Install". |
 | `agent-vault.service` | The systemd user service. |
-| `.github/workflows` | `desktop.yml` builds `agent-vault.exe` on Windows. `broker.yml` runs the checks. |
+| `.github/workflows` | `desktop.yml` builds `agent-vault.exe` on Windows and publishes it as a GitHub release. `broker.yml` runs the checks. |
 
 The broker's modules:
 
@@ -40,7 +40,7 @@ The broker's modules:
 | `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
 | `approvals`, `prompt` | Who may get what, and the text that you decide from. |
 | `vault/` | The Bitwarden vault, on rbw's library: `store` (the files), `server` (the Bitwarden server), `items` (keys and decryption), `limit` (the limit on wrong master passwords). |
-| `hark`, `devices` | The phone and the paired desktops. |
+| `hark`, `devices`, `github` | The phone, the paired desktops, and the desktop builds on GitHub releases. |
 | `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
 The desktop app's modules:
@@ -89,6 +89,15 @@ The broker's files and program belong to you. So every program that runs as you,
 - Replace the desktop build in the data directory. Paired apps download it, and with automatic updates on, they install it and run it.
 - Read the Bitwarden refresh token in `session.json`, and with it change or delete vault items. It cannot read them: the items stay encrypted.
 - Read the Hark token. With it, it can send prompts to your phone. It cannot answer them.
+- Read the GitHub token. With it, it can read the private repository: the code, its history, and the releases.
+
+New desktop builds also come without your approval:
+
+- A paired app installs what the broker serves, if it matches the SHA-256 that the same broker gives.
+- The broker serves what the newest GitHub release holds, if it matches the release's own `agent-vault.exe.sha256`.
+- The release holds what GitHub Actions built from `main`.
+
+So each commit on `main` that changes the app reaches each paired PC, and no person approves it. The hash checks find a damaged download, not a bad build. This is the cost of one install: before, a deploy needed an approval on the phone. Turn off "Install updates automatically" in the app's Settings if you want to start each update yourself.
 
 Such an agent can also read your SSH keys, your cloud credentials and your browser profiles, with or without agent-vault. So agent-vault protects you from an agent that is tricked or careless, not from one that attacks.
 
@@ -148,6 +157,14 @@ Such an agent can also read your SSH keys, your cloud credentials and your brows
 
 4. Add the MCP server to OpenCode. See "MCP server".
 
+5. If you use the desktop app, save a GitHub token, so that the broker gets the new builds of the app:
+
+   ```sh
+   agent-vault github-token
+   ```
+
+   The repository is private, so its releases need a token. Make a fine-grained personal access token at <https://github.com/settings/personal-access-tokens/new>: repository access only `heditwo/agent-vault`, and the permission Contents: Read-only (GitHub adds Metadata: Read-only). Releases and their files need no other permission. The command reads the token without echo (or from stdin with `--stdin`), checks it with GitHub, and saves it to `~/.config/agent-vault/github-token` (mode 0600). A token that GitHub refuses is not saved. Agents that run as you can read this token too, so give it no other repository and no other permission.
+
 The broker starts also without a Hark token and without a Bitwarden account. Then it answers `/health`, and `agent-vault login` works.
 
 ### Upgrade
@@ -156,7 +173,7 @@ The broker starts also without a Hark token and without a Bitwarden account. The
 git pull && ./install.sh
 ```
 
-An upgrade keeps the login, the paired devices, the history and the Hark token. The broker restarts, and the vault keys are only in its memory, so the vault is locked after each upgrade. Run `agent-vault unlock`. The script tells you this. If the broker does not answer after the restart, the script stops with an error and shows the command for the log.
+An upgrade keeps the login, the paired devices, the history and the tokens. The broker restarts, and the vault keys are only in its memory, so the vault is locked after each upgrade. Run `agent-vault unlock`. The script tells you this. If the broker does not answer after the restart, the script stops with an error and shows the command for the log.
 
 If you upgrade from the old design with `rbw`: the broker does not read rbw's files. Log in again with `agent-vault login`.
 
@@ -188,7 +205,16 @@ Install and pair a PC:
 2. On the vault machine, run `agent-vault device add "Windows PC"`. It shows a ticket (`av1.…`), valid for 10 minutes and one device.
 3. Paste the ticket into the app, and press Pair.
 
-Updates: the broker serves the build in `desktop/` of its data directory to the paired apps. Nothing puts a build there yet, so download a newer release by hand.
+Updates come from the broker, not from the internet. The apps have no GitHub token:
+
+- GitHub Actions builds `agent-vault.exe` for each commit on `main` that changes the app, and publishes it as a release with its `agent-vault.exe.sha256`. A build takes approximately 2 minutes. It takes approximately 25 minutes when `desktop/Cargo.lock` or the Rust version changed, because the build then compiles all the dependencies again.
+- Each build has its own release, tagged `desktop-v<version>-<commit>`, and the newest is marked "Latest". The tag holds the full commit, so the broker sees which build a release is without a download. Old releases stay, so that you can install an older build by hand. Delete them on GitHub when you do not need them.
+- The broker reads the newest release with the GitHub token: at start, every 6 hours, and when you run `agent-vault desktop-update`. When the release has another commit than the build that the broker serves, the broker downloads `agent-vault.exe` (a maximum of 200 MB) and `agent-vault.exe.sha256`, checks the SHA-256, and only then serves the new build. If something fails, the broker writes one line to its log and keeps the earlier build.
+- Without a GitHub token, the broker gets no builds. It says so in its log at start and in `agent-vault status`.
+- The broker tells the paired apps about a new build at once. The apps also check 20 seconds after start, every hour, and when you click Check for updates in the tray menu or in Settings. With Install updates automatically on (the default), they download the build over iroh when no request is open, check its SHA-256, replace themselves, and restart. Otherwise the window shows Update available with an Install button, and the tray menu shows Install update.
+- Releases from before this design (`desktop-v0.1.0` to `desktop-v0.3.0`) have no commit in their tag. The broker does not serve them.
+
+Read "What it does not protect" for what this trusts.
 
 `agent-vault device list` and `agent-vault device remove <name>` manage the paired devices. A device that you remove can no longer see or answer requests from that moment.
 
@@ -214,7 +240,7 @@ The app has no code signature, so Windows SmartScreen warns the first time you s
 cargo test
 ```
 
-- `tests/behavior.rs`, `tests/security.rs` and `tests/devices.rs` do not call the code's own functions. They start the real `agent-vaultd` with a stand-in for Hark and a real Vaultwarden server, register an account on it, send the requests that an agent sends, and check what the phone showed and what the agent got. `tests/devices.rs` connects as a desktop app over iroh.
+- `tests/behavior.rs`, `tests/security.rs` and `tests/devices.rs` do not call the code's own functions. They start the real `agent-vaultd` with a stand-in for Hark and a real Vaultwarden server, register an account on it, send the requests that an agent sends, and check what the phone showed and what the agent got. `tests/devices.rs` connects as a desktop app over iroh. `tests/updates.rs` runs the broker against a stand-in for GitHub's releases API, which needs the token and sends each download through a redirect, as GitHub does.
 - The tests need a Vaultwarden binary. They use `VAULTWARDEN_BIN`, or `vaultwarden` from `PATH`. On Arch Linux: `pacman -S vaultwarden`. On other systems, copy `/vaultwarden` out of the Docker image `vaultwarden/server:1.37.2-alpine`: it is a static binary that runs on any x86-64 Linux. `broker.yml` does this, with the image pinned by its digest.
 - `src/` has small tests for rules that are pure functions: which sites match, the length limits of a prompt, the check of a pairing ticket, the limit on wrong passwords.
 - `install.sh --prefix DIR` installs the files under `DIR`, starts nothing, and shows the `systemctl` commands. Use it with `HOME` set to a test directory to test the install without your real home.
@@ -275,6 +301,8 @@ What did cost time was the build:
 | `agent-vault device add [name]` | Show a ticket to pair the desktop app: one device, 10 minutes. |
 | `agent-vault device list` | List the paired devices. |
 | `agent-vault device remove <name>` | Remove a paired device. |
+| `agent-vault github-token [--stdin]` | Save the GitHub token that gets the desktop builds. |
+| `agent-vault desktop-update` | Get the newest desktop build from GitHub now. It shows "up to date" or the build that it got. |
 
 `agent-vault setup` from the old design still works, and runs `agent-vault login`.
 
@@ -293,6 +321,9 @@ The broker reads these environment variables. The service sets none of them.
 | `AGENT_VAULT_WRITE_SECONDS` | `1800` | How long a password change waits for confirm or cancel. |
 | `AGENT_VAULT_HARK_API` | `https://hark.fyi/api/agent` | The Hark API. |
 | `AGENT_VAULT_HARK_TOKEN_FILE` | `$XDG_CONFIG_HOME/agent-vault/hark-token` (else `~/.config/…`) | The file with the Hark token. |
+| `AGENT_VAULT_GITHUB_TOKEN_FILE` | `$XDG_CONFIG_HOME/agent-vault/github-token` (else `~/.config/…`) | The file with the GitHub token. |
+| `AGENT_VAULT_GITHUB_REPO` | `heditwo/agent-vault` | The repository with the desktop releases. |
+| `AGENT_VAULT_GITHUB_API` | `https://api.github.com` | The GitHub API. |
 | `AGENT_VAULT_DATA_DIR` | `$XDG_STATE_HOME/agent-vault` (else `~/.local/state/…`) | The vault files, history, devices, the broker's key, the desktop build. |
 | `AGENT_VAULT_STATE_DIR` | `<data dir>/pending` | Password changes that are not saved. |
 | `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock` | The socket for login, unlock, lock and the other subcommands. |

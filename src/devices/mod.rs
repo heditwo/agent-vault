@@ -1,11 +1,11 @@
 //! Approvals from paired desktops, over iroh: the open requests they show, the devices that may
-//! answer, and the server they connect to.
+//! answer, the server they connect to, and the desktop build that it serves them.
 
 mod open_requests;
 mod paired;
 mod passkeys;
 mod server;
-mod updates;
+pub mod updates;
 
 use std::{path::PathBuf, sync::OnceLock, time::Duration};
 

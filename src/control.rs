@@ -27,6 +27,7 @@ use tokio::net::UnixListener;
 use crate::{
     app::App,
     files,
+    github::{self, Checked},
     http::{self, MAX_BODY_BYTES},
     log,
     reply::Reply,
@@ -96,6 +97,7 @@ async fn state(app: &App) -> Reply {
         "email": email,
         "login_refused": app.vault.login_refused(),
         "hark": app.hark.has_token(),
+        "github": app.github.has_token(),
         "devices": app.devices.paired().into_iter().map(|device| device.name).collect::<Vec<_>>(),
     }))
 }
@@ -180,6 +182,23 @@ async fn lock(app: &App) -> Reply {
 async fn sync(app: &App) -> Reply {
     match app.vault.try_sync().await {
         Ok(()) => state(app).await,
+        Err(message) => Reply::error(StatusCode::BAD_GATEWAY, &message),
+    }
+}
+
+/// `agent-vault desktop-update`: gets the newest desktop build now.
+async fn desktop_update(app: &App) -> Reply {
+    match github::check_and_log(app).await {
+        Ok(Checked::NoToken) => Reply::error(
+            StatusCode::CONFLICT,
+            "There is no GitHub token, so the broker gets no desktop builds. Run 'agent-vault github-token'.",
+        ),
+        Ok(Checked::UpToDate { commit, release }) => {
+            Reply::ok(json!({ "result": "up_to_date", "commit": commit, "release": release }))
+        }
+        Ok(Checked::Fetched { commit, release }) => {
+            Reply::ok(json!({ "result": "fetched", "commit": commit, "release": release }))
+        }
         Err(message) => Reply::error(StatusCode::BAD_GATEWAY, &message),
     }
 }
@@ -291,6 +310,7 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
         .route("/lock", post(|State(app): State<Arc<App>>| async move { lock(&app).await }))
         .route("/sync", post(|State(app): State<Arc<App>>| async move { sync(&app).await }))
         .route("/revoke", post(|State(app): State<Arc<App>>| async move { http::revoke_all(&app) }))
+        .route("/desktop-update", post(|State(app): State<Arc<App>>| async move { desktop_update(&app).await }))
         .route("/hark", post(|State(app): State<Arc<App>>| async move { reload_hark(&app).await }))
         .route("/pending", get(|State(app): State<Arc<App>>| async move { Reply::ok(app.writes.list().into()) }))
         .route(
