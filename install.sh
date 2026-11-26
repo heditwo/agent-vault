@@ -31,6 +31,10 @@ while (($#)); do
   shift
 done
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || commit=""
+if $system && [[ -n "$prefix" ]]; then
+  echo "--prefix is only for the single-user install." >&2
+  exit 2
+fi
 
 fail() {
   echo "$*" >&2
@@ -184,7 +188,6 @@ next_steps() { # state before, state now, command
 # --- Hardened install ---------------------------------------------------------------------
 
 system_install_as_user() {
-  [[ -z "$prefix" ]] || fail "--prefix is only for the single-user install."
   [[ $EUID -ne 0 ]] || fail "Run install.sh as your own user, not as root. It uses sudo for the steps that need root."
   need_cargo
   need sudo git
