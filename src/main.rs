@@ -8,7 +8,7 @@
 //! | `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
 //! | `approvals`, `prompt` | Who may get what, and the text the person decides from. |
 //! | `vault`, `hark`, `devices` | The outside: the Bitwarden vault, the phone, the paired desktops. |
-//! | `control`, `cli`, `pairing` | The person's way in: the control socket, the subcommands that use it, and the pairing of devices. |
+//! | `control`, `cli` | The person's way in: the control socket and the subcommands that use it. |
 //! | `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
 mod app;
@@ -23,7 +23,6 @@ mod history;
 mod http;
 mod log;
 mod mcp;
-mod pairing;
 mod prompt;
 mod reply;
 mod secrets;
@@ -82,7 +81,7 @@ async fn broker() {
             "hint": "Only paired devices can approve. Run 'agent-vault hark-token'.",
         }));
     }
-    let paired = pairing::names(&app.config.data_dir);
+    let paired: Vec<String> = app.devices.paired().into_iter().map(|device| device.name).collect();
     log::event(json!({ "event": "paired_devices", "count": paired.len(), "names": paired }));
 
     match app.writes.prepare() {

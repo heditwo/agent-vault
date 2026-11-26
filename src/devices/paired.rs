@@ -1,6 +1,8 @@
-//! The devices that may answer requests, and the one-time ticket that adds a device.
+//! The devices that may answer requests, and the one-time ticket that adds a device. Each change
+//! to `devices.json` or to the ticket goes through one lock, so a pairing, a removal and a
+//! passkey update at the same time cannot lose one another.
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, io, path::PathBuf, time::Duration};
 
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,14 @@ pub struct Device {
     created: String,
     #[serde(default)]
     pub passkey: Option<Passkey>,
+}
+
+/// What the person sees of a paired device.
+pub struct PairedInfo {
+    pub name: String,
+    pub endpoint: EndpointId,
+    pub created: String,
+    pub passkey: bool,
 }
 
 pub struct PairedDevices {
@@ -102,6 +112,51 @@ impl PairedDevices {
         Ok(())
     }
 
+    pub fn info(&self) -> Vec<PairedInfo> {
+        self.all()
+            .into_iter()
+            .map(|device| PairedInfo {
+                name: device.name,
+                endpoint: device.endpoint,
+                created: device.created,
+                passkey: device.passkey.is_some(),
+            })
+            .collect()
+    }
+
+    /// Writes a new ticket token in place of an older one, and returns it. Under the lock, so
+    /// that a pairing that uses up the older ticket does not remove this one.
+    pub async fn issue_ticket(&self, name: &str) -> Result<String, String> {
+        let token = format!("{}{}", files::random_id(), files::random_id());
+        let name = ticket_name(name);
+        let _guard = self.change.lock().await;
+        files::replace_private(&self.ticket_file(), format!("{token}\n{name}\n").as_bytes())
+            .map_err(|e| format!("Cannot save the ticket: {e}"))?;
+        log::event(json!({ "event": "ticket_issued", "name": name }));
+        Ok(token)
+    }
+
+    /// Removes each device with this name. Returns how many it removed.
+    pub async fn remove(&self, name: &str) -> Result<usize, String> {
+        let _guard = self.change.lock().await;
+        let text = match fs::read_to_string(&self.file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("Cannot read the device list: {e}")),
+        };
+        // A damaged list must stay as it is: an empty file would remove every device.
+        let mut devices: Vec<Device> =
+            serde_json::from_str(&text).map_err(|_| "The device list is damaged. Nothing was changed.".to_owned())?;
+        let before = devices.len();
+        devices.retain(|device| device.name != name);
+        let removed = before - devices.len();
+        if removed > 0 {
+            self.save(&devices).map_err(|e| format!("Cannot save the device list: {e}"))?;
+            log::event(json!({ "event": "device_removed", "name": name, "count": removed }));
+        }
+        Ok(removed)
+    }
+
     /// Saves a passkey after use: its signature counter changed.
     pub async fn update_passkey(&self, endpoint: EndpointId, update: impl Fn(&mut Passkey)) {
         let _guard = self.change.lock().await;
@@ -124,6 +179,11 @@ pub fn device_name(from_ticket: Option<String>, from_device: &str) -> String {
         .unwrap_or_else(|| DEFAULT_NAME.to_owned())
 }
 
+/// The name that a ticket gives the device: letters, digits, spaces, `.`, `_` and `-`.
+fn ticket_name(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-')).take(MAX_NAME).collect()
+}
+
 /// Compares in a time that does not depend on where the first difference is.
 fn same_bytes(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |difference, (a, b)| difference | (a ^ b)) == 0
@@ -134,7 +194,8 @@ mod tests {
     use super::*;
 
     fn devices(name: &str) -> PairedDevices {
-        let dir = std::env::temp_dir().join(format!("agent-vault-paired-{}-{name}", std::process::id()));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/unit/paired-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         PairedDevices::load(dir.join("devices.json"))
@@ -169,6 +230,13 @@ mod tests {
         assert_eq!(device_name(None, "  DESKTOP-1\n"), "DESKTOP-1");
         assert_eq!(device_name(Some("device".into()), ""), "device");
         assert_eq!(device_name(None, &"x".repeat(100)).len(), 60);
+    }
+
+    #[test]
+    fn a_ticket_name_is_one_short_plain_line() {
+        assert_eq!(ticket_name("Windows PC"), "Windows PC");
+        assert_eq!(ticket_name("PC\n\u{1b}[2Jx;rm"), "PC2Jxrm");
+        assert_eq!(ticket_name(&"x".repeat(100)).len(), 60);
     }
 
     #[test]

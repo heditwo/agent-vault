@@ -28,7 +28,7 @@ use crate::{
     app::App,
     files,
     http::MAX_BODY_BYTES,
-    log, pairing,
+    log,
     reply::Reply,
     vault::{DEFAULT_SERVER, LoginError, TwoFactor, UnlockError, VaultState},
 };
@@ -96,7 +96,7 @@ async fn state(app: &App) -> Reply {
         "email": email,
         "login_refused": app.vault.login_refused(),
         "hark": app.hark.has_token(),
-        "devices": pairing::names(&app.config.data_dir),
+        "devices": app.devices.paired().into_iter().map(|device| device.name).collect::<Vec<_>>(),
     }))
 }
 
@@ -219,14 +219,20 @@ fn clear_pending(app: &App, body: &Bytes) -> Result<Reply, Reply> {
 async fn add_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
     let request: AddDeviceRequest = parse(body, "Send 'password', and 'name' for the device.")?;
     app.vault.check_password(&request.password).await.map_err(unlock_refused)?;
-    let ticket = pairing::new_ticket(&app.config.data_dir, &request.name)
+    let ticket = app
+        .devices
+        .issue_ticket(&request.name)
+        .await
         .map_err(|message| Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
     Ok(Reply::ok(json!({ "ticket": ticket, "valid_minutes": 10 })))
 }
 
-fn remove_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
+async fn remove_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
     let request: RemoveDeviceRequest = parse(body, "Send 'name'.")?;
-    let removed = pairing::remove(&app.config.data_dir, &request.name)
+    let removed = app
+        .devices
+        .remove(&request.name)
+        .await
         .map_err(|message| Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
     if removed == 0 {
         return Err(Reply::error(
@@ -234,9 +240,25 @@ fn remove_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
             &format!("No device has the name '{}'. See 'agent-vault device list'.", request.name),
         ));
     }
-    // A long poll of the removed device ends now, and gets no list.
-    app.devices.announce();
     Ok(Reply::ok(json!({ "removed": removed })))
+}
+
+/// `endpoint` is the start of the device's key.
+fn list_devices(app: &App) -> Reply {
+    let devices: Vec<_> = app
+        .devices
+        .paired()
+        .into_iter()
+        .map(|device| {
+            json!({
+                "name": device.name,
+                "endpoint": device.endpoint.fmt_short().to_string(),
+                "added": device.created,
+                "passkey": device.passkey,
+            })
+        })
+        .collect();
+    Reply::ok(devices.into())
 }
 
 /// Makes the directory for the socket if it is missing, and replaces a socket that an earlier
@@ -278,17 +300,14 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
             "/pending/clear",
             post(|State(app): State<Arc<App>>, body: Bytes| async move { either(clear_pending(&app, &body)) }),
         )
-        .route(
-            "/devices",
-            get(|State(app): State<Arc<App>>| async move { Reply::ok(pairing::list(&app.config.data_dir).into()) }),
-        )
+        .route("/devices", get(|State(app): State<Arc<App>>| async move { list_devices(&app) }))
         .route(
             "/devices/add",
             post(|State(app): State<Arc<App>>, body: Bytes| async move { either(add_device(&app, &body).await) }),
         )
         .route(
             "/devices/remove",
-            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(remove_device(&app, &body)) }),
+            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(remove_device(&app, &body).await) }),
         )
         .fallback(|| async { Reply::error(StatusCode::NOT_FOUND, "Not found.") })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
-use crate::{app::App, files, hark::PhoneAnswer, log, pairing, reply::Reply};
+use crate::{app::App, files, hark::PhoneAnswer, log, reply::Reply};
 
 /// A single-use approval must wait a little: the agent may be in its 202 retry loop when the
 /// person approves.
@@ -153,7 +153,7 @@ impl Approvals {
 /// opens one, and waits for the answer for at most the configured request time.
 pub async fn request(app: &Arc<App>, subject: Subject, ask: Ask) -> Approval {
     // Without this, the prompt waits for its full time and then expires.
-    let nobody_to_ask = !app.hark.has_token() && pairing::names(&app.config.data_dir).is_empty();
+    let nobody_to_ask = !app.hark.has_token() && app.devices.paired().is_empty();
     let mut answered = {
         let mut state = app.approvals.state.lock().unwrap();
         if state.take(&subject) {

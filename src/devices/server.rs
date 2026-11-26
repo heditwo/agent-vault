@@ -244,12 +244,11 @@ pub async fn serve(app: Arc<App>) -> Option<Router> {
             return None;
         }
     };
-    let id = endpoint.id().to_string();
+    let id = endpoint.id();
+    let _ = app.devices.endpoint.set(id);
     let ports: Vec<u16> = endpoint.bound_sockets().iter().map(|socket| socket.port()).collect();
-    // `agent-vault device add` reads this file to make a ticket.
-    let _ = files::write_private(&data_dir.join("endpoint-id"), format!("{id}\n").as_bytes());
     let router = Router::builder(endpoint).accept(ALPN, ApprovalProtocol(app.clone())).spawn();
     tokio::spawn(updates::watch(app.clone()));
-    log::event(json!({ "event": "devices_listening", "endpoint": id, "ports": ports }));
+    log::event(json!({ "event": "devices_listening", "endpoint": id.to_string(), "ports": ports }));
     Some(router)
 }

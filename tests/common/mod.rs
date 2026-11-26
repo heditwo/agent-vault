@@ -551,20 +551,21 @@ impl Broker {
         token
     }
 
+    /// The `devices_listening` line of the current run: the broker's iroh key and ports.
+    pub fn endpoint(&self) -> Value {
+        self.events("devices_listening").pop().expect("the broker logs its iroh endpoint")
+    }
+
     /// A desktop app with a new key of its own, connected to the broker over iroh on this
     /// machine (no relay and no address lookup).
     pub async fn desktop(&self) -> Desktop {
         use agent_vault_protocol::ALPN;
         use iroh::{Endpoint, EndpointAddr, endpoint::presets};
 
-        let broker_id: iroh::EndpointId = self.read("endpoint-id").trim().parse().expect("the broker's endpoint ID");
-        let port = self
-            .read("broker.log")
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|line| line["event"] == "devices_listening")
-            .and_then(|line| line["ports"][0].as_u64())
-            .expect("the broker logs its iroh port");
+        let listening = self.endpoint();
+        let broker_id: iroh::EndpointId =
+            listening["endpoint"].as_str().and_then(|id| id.parse().ok()).expect("the broker's endpoint ID");
+        let port = listening["ports"][0].as_u64().expect("the broker logs its iroh port");
         let endpoint = Endpoint::builder(presets::Minimal).bind().await.expect("an iroh endpoint");
         let address = EndpointAddr::new(broker_id).with_ip_addr(([127, 0, 0, 1], port as u16).into());
         let connection = tokio::time::timeout(Duration::from_secs(10), endpoint.connect(address, ALPN))

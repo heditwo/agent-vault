@@ -331,8 +331,8 @@ async fn a_ticket_from_device_add_pairs_a_desktop_and_the_person_sees_each_paire
         broker.run(&["device", "add", "Laptop", "--password-stdin"], &format!("{}\n", broker.account.password)).await;
     assert!(added.success, "{}", added.stderr);
     let ticket = added.stdout.split_whitespace().find(|word| word.starts_with("av1.")).expect("a ticket");
-    let endpoint = broker.read("endpoint-id");
-    let token = ticket.strip_prefix(&format!("av1.{}.", endpoint.trim())).expect("the ticket names this broker");
+    let endpoint = broker.endpoint()["endpoint"].as_str().unwrap().to_owned();
+    let token = ticket.strip_prefix(&format!("av1.{endpoint}.")).expect("the ticket names this broker");
 
     let desktop = broker.desktop().await;
     assert_eq!(desktop.pair(token).await.expect("the ticket pairs")["name"], "Laptop");
