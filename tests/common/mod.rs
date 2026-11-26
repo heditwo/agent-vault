@@ -1,8 +1,10 @@
-//! Starts the real broker binary against a fake Hark server and a real Vaultwarden server, so
-//! tests see what a person would see on the phone and what an agent gets back.
+//! Starts the real broker binary against a fake Hark server, a fake GitHub API and a real
+//! Vaultwarden server, so tests see what a person would see on the phone and what an agent gets
+//! back.
 
 #![allow(dead_code)]
 
+pub mod github;
 pub mod vaultwarden;
 
 use std::{
@@ -184,9 +186,10 @@ pub struct Broker {
     /// The test directory: the home and XDG directories are in it.
     pub root: PathBuf,
     pub control_socket: PathBuf,
-    pub deploy_socket: PathBuf,
     pub hark_token_file: PathBuf,
+    pub github_token_file: PathBuf,
     pub hark: Arc<FakeHark>,
+    pub github: Arc<github::FakeGitHub>,
     /// The person's Bitwarden account, with the sample items.
     pub account: Account,
     hark_port: u16,
@@ -229,7 +232,7 @@ fn environment(root: &Path, default_paths: bool) -> Vec<(String, String)> {
             ("AGENT_VAULT_DATA_DIR", root.to_owned()),
             ("AGENT_VAULT_STATE_DIR", root.join("pending")),
             ("AGENT_VAULT_HARK_TOKEN_FILE", root.join("hark-token")),
-            ("AGENT_VAULT_DEPLOY_SOCKET", root.join("deploy.sock")),
+            ("AGENT_VAULT_GITHUB_TOKEN_FILE", root.join("github-token")),
             ("AGENT_VAULT_CONTROL_SOCKET", root.join("control.sock")),
         ]);
     }
@@ -312,8 +315,10 @@ impl Broker {
 
     pub async fn launch(server: &str, options: Options<'_>) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // A short name: a socket path in it must stay under 108 bytes (SUN_LEN), also when the
+        // checkout is deep.
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "broker-{}-{}",
+            "b{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -323,9 +328,9 @@ impl Broker {
         env.extend(options.env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
         let paths = run_paths(&env).await;
         let path = |name: &str| PathBuf::from(&paths[name]);
-        let (dir, control_socket, deploy_socket, hark_token_file) =
-            (path("data_dir"), path("control_socket"), path("deploy_socket"), path("hark_token_file"));
-        for path in [&dir, &control_socket, &deploy_socket, &hark_token_file] {
+        let (dir, control_socket, hark_token_file, github_token_file) =
+            (path("data_dir"), path("control_socket"), path("hark_token_file"), path("github_token_file"));
+        for path in [&dir, &control_socket, &hark_token_file, &github_token_file] {
             assert!(path.starts_with(&root), "{} is outside the test directory", path.display());
         }
         std::fs::create_dir_all(&dir).unwrap();
@@ -337,6 +342,8 @@ impl Broker {
         account.seed().await;
 
         let (hark, hark_port) = start_hark().await;
+        let github = github::start().await;
+        env.push(("AGENT_VAULT_GITHUB_API".into(), github.api.clone()));
         // Another test can take the free port before this broker listens on it. A broker that
         // cannot listen exits, and this tries the next port.
         for _ in 0..10 {
@@ -350,9 +357,10 @@ impl Broker {
                     dir,
                     root,
                     control_socket,
-                    deploy_socket,
                     hark_token_file,
+                    github_token_file,
                     hark,
+                    github,
                     account,
                     hark_port,
                     env,
@@ -467,6 +475,18 @@ impl Broker {
         panic!("the broker did not log {event}: {}", self.read("broker.log"));
     }
 
+    /// Waits until the broker's log has `count` lines with this event, also over restarts.
+    pub async fn wait_for_events(&self, event: &str, count: usize) -> Vec<Value> {
+        for _ in 0..200 {
+            let lines = self.events(event);
+            if lines.len() >= count {
+                return lines;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the broker did not log {event} {count} times: {}", self.read("broker.log"));
+    }
+
     /// A request on the control socket, as the subcommands send it.
     pub async fn control(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -533,32 +553,21 @@ impl Broker {
         request.send().await.expect("the broker answers").status().as_u16()
     }
 
-    /// Asks for a deploy approval on the root-only socket, as `agent-vault-deploy` does.
-    pub async fn approve_deploy(&self, body: Value) -> Value {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut socket = tokio::net::UnixStream::connect(&self.deploy_socket).await.expect("the deploy socket");
-        let body = body.to_string();
-        let request = format!(
-            "POST /approve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        socket.write_all(request.as_bytes()).await.unwrap();
-        let mut answer = String::new();
-        socket.read_to_string(&mut answer).await.unwrap();
-        let json = answer.split("\r\n\r\n").nth(1).unwrap_or_default();
-        serde_json::from_str(json.trim()).unwrap_or(Value::Null)
-    }
-
     pub async fn mcp(&self) -> Mcp<'_> {
         Mcp::connect(self).await
     }
 
-    /// Puts a desktop build where `agent-vault-deploy` puts it after an approval.
+    /// Puts a desktop build where the broker serves it from.
     pub fn serve_build(&self, commit: &str, bytes: &[u8]) {
         std::fs::create_dir_all(self.dir.join("desktop")).unwrap();
         std::fs::write(self.dir.join("desktop/agent-vault.exe"), bytes).unwrap();
         let info = json!({ "commit": commit, "sha256": "unused", "size": bytes.len() });
         std::fs::write(self.dir.join("desktop/version.json"), info.to_string()).unwrap();
+    }
+
+    /// Saves the GitHub token with `agent-vault github-token --stdin`.
+    pub async fn save_github_token(&self, token: &str) -> Run {
+        self.run(&["github-token", "--stdin"], &format!("{token}\n")).await
     }
 
     /// Writes a pairing ticket, as `agent-vault device add` does, and returns its token.
@@ -568,20 +577,21 @@ impl Broker {
         token
     }
 
+    /// The `devices_listening` line of the current run: the broker's iroh key and ports.
+    pub fn endpoint(&self) -> Value {
+        self.events("devices_listening").pop().expect("the broker logs its iroh endpoint")
+    }
+
     /// A desktop app with a new key of its own, connected to the broker over iroh on this
     /// machine (no relay and no address lookup).
     pub async fn desktop(&self) -> Desktop {
         use agent_vault_protocol::ALPN;
         use iroh::{Endpoint, EndpointAddr, endpoint::presets};
 
-        let broker_id: iroh::EndpointId = self.read("endpoint-id").trim().parse().expect("the broker's endpoint ID");
-        let port = self
-            .read("broker.log")
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|line| line["event"] == "devices_listening")
-            .and_then(|line| line["ports"][0].as_u64())
-            .expect("the broker logs its iroh port");
+        let listening = self.endpoint();
+        let broker_id: iroh::EndpointId =
+            listening["endpoint"].as_str().and_then(|id| id.parse().ok()).expect("the broker's endpoint ID");
+        let port = listening["ports"][0].as_u64().expect("the broker logs its iroh port");
         let endpoint = Endpoint::builder(presets::Minimal).bind().await.expect("an iroh endpoint");
         let address = EndpointAddr::new(broker_id).with_ip_addr(([127, 0, 0, 1], port as u16).into());
         let connection = tokio::time::timeout(Duration::from_secs(10), endpoint.connect(address, ALPN))

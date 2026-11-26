@@ -387,22 +387,6 @@ async fn a_login_asks_for_the_code_of_an_authenticator_app() {
 }
 
 #[tokio::test]
-async fn a_deploy_approval_reaches_the_phone_from_the_root_socket() {
-    let broker = Broker::start().await;
-
-    let answer =
-        broker.approve_deploy(json!({ "title": "INSTALL new agent-vault code?", "prompt": "Commit abc1234." })).await;
-
-    assert_eq!(answer, json!({ "status": "approved" }));
-    let prompt = broker.hark.last_prompt();
-    assert_eq!((prompt.title.as_str(), prompt.prompt.as_str()), ("INSTALL new agent-vault code?", "Commit abc1234."));
-    assert_eq!(broker.history().last().unwrap()["title"], "INSTALL new agent-vault code?");
-
-    let (status, _) = broker.post("/approve", json!({ "title": "t", "prompt": "p" })).await;
-    assert_eq!(status, 404, "agents cannot reach the deploy approval over TCP");
-}
-
-#[tokio::test]
 async fn the_mcp_tools_use_the_same_rules_and_keep_sessions_apart() {
     let broker = Broker::start().await;
     let mut mcp = broker.mcp().await;
@@ -536,4 +520,27 @@ async fn a_saved_login_that_the_server_refuses_says_to_log_in_again_and_reads_st
     broker.sync().await;
     let status = broker.run(&["status"], "").await;
     assert!(!status.stdout.contains("no longer accepts"), "{}", status.stdout);
+}
+
+#[tokio::test]
+async fn the_person_reads_the_history_and_removes_the_approvals_from_the_terminal() {
+    let broker = Broker::start().await;
+    assert!(broker.run(&["history"], "").await.stdout.contains("No history yet."));
+    assert_eq!(broker.post("/secret", github()).await.0, 200);
+
+    let history = broker.run(&["history", "5"], "").await;
+
+    assert!(history.success, "{}", history.stderr);
+    let lines: Vec<&str> = history.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", history.stdout);
+    assert!(lines[0].starts_with("TIME") && lines[0].ends_with("PROMPT"), "{}", lines[0]);
+    for shown in ["approved", "phone", "Agent wants a password", "github.com: GitHub (hedi). Reason: Sign in"] {
+        assert!(lines[1].contains(shown), "{shown} is not in: {}", lines[1]);
+    }
+
+    let revoked = broker.run(&["revoke"], "").await;
+    assert!(revoked.success, "{}", revoked.stderr);
+    broker.hark.set_phone(Phone::Denies);
+    assert_eq!(broker.post("/secret", github()).await.0, 403, "the earlier approval is gone");
+    assert_eq!(broker.health().await["state"], "unlocked");
 }

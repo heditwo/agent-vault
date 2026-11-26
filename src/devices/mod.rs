@@ -1,18 +1,20 @@
 //! Approvals from paired desktops, over iroh: the open requests they show, the devices that may
-//! answer, and the server they connect to.
+//! answer, the server they connect to, and the desktop build that it serves them.
 
 mod open_requests;
 mod paired;
 mod passkeys;
 mod server;
-mod updates;
+pub mod updates;
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
+use iroh::EndpointId;
 use tokio::sync::{oneshot, watch};
 
 use crate::approvals::Answer;
 
+pub use paired::PairedInfo;
 pub use server::serve;
 
 pub struct Devices {
@@ -21,6 +23,8 @@ pub struct Devices {
     passkeys: passkeys::Passkeys,
     /// Goes up when the desktop apps must read the list again: a long poll waits on it.
     version: watch::Sender<u64>,
+    /// The broker's own iroh key, which each ticket names. Set when the server is bound.
+    endpoint: OnceLock<EndpointId>,
 }
 
 impl Devices {
@@ -30,6 +34,7 @@ impl Devices {
             paired: paired::PairedDevices::load(data_dir.join("devices.json")),
             passkeys: passkeys::Passkeys::new()?,
             version: watch::Sender::new(1),
+            endpoint: OnceLock::new(),
         })
     }
 
@@ -44,6 +49,31 @@ impl Devices {
         if self.open.remove(id) {
             self.announce();
         }
+    }
+
+    pub fn paired(&self) -> Vec<PairedInfo> {
+        self.paired.info()
+    }
+
+    /// A ticket for `agent-vault device add`: `av1.<broker key>.<token>`, for one device and
+    /// 10 minutes.
+    pub async fn issue_ticket(&self, name: &str) -> Result<String, String> {
+        let endpoint = self
+            .endpoint
+            .get()
+            .ok_or("The broker has no device endpoint. Look for 'devices_failed' in the broker's log.")?;
+        let token = self.paired.issue_ticket(name).await?;
+        Ok(format!("av1.{endpoint}.{token}"))
+    }
+
+    /// Removes each device with this name, and ends the long polls, so that a removed device
+    /// gets no list. Returns how many it removed.
+    pub async fn remove(&self, name: &str) -> Result<usize, String> {
+        let removed = self.paired.remove(name).await?;
+        if removed > 0 {
+            self.announce();
+        }
+        Ok(removed)
     }
 
     /// Tells the desktop apps to read the broker's state again: the open requests, the served

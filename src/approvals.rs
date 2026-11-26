@@ -11,13 +11,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
-use crate::{
-    app::App,
-    files,
-    hark::{PhoneAnswer, Prompt},
-    log, pairing,
-    reply::Reply,
-};
+use crate::{app::App, files, hark::PhoneAnswer, log, reply::Reply};
 
 /// A single-use approval must wait a little: the agent may be in its 202 retry loop when the
 /// person approves.
@@ -67,9 +61,6 @@ impl Subject {
 pub struct Ask {
     pub title: String,
     pub prompt: String,
-    pub style: &'static str,
-    /// How long the prompt waits. `None` is the configured prompt time.
-    pub wait: Option<Duration>,
     pub single_use: bool,
     pub log: Value,
 }
@@ -162,7 +153,7 @@ impl Approvals {
 /// opens one, and waits for the answer for at most the configured request time.
 pub async fn request(app: &Arc<App>, subject: Subject, ask: Ask) -> Approval {
     // Without this, the prompt waits for its full time and then expires.
-    let nobody_to_ask = !app.hark.has_token() && pairing::names(&app.config.data_dir).is_empty();
+    let nobody_to_ask = !app.hark.has_token() && app.devices.paired().is_empty();
     let mut answered = {
         let mut state = app.approvals.state.lock().unwrap();
         if state.take(&subject) {
@@ -194,7 +185,8 @@ pub async fn request(app: &Arc<App>, subject: Subject, ask: Ask) -> Approval {
 }
 
 async fn run_prompt(app: Arc<App>, subject: Subject, answered: watch::Sender<Option<String>>, ask: Ask) {
-    let status = decide(&app, &ask).await;
+    let (status, by) = ask_person(&app, &ask).await;
+    app.history.record(&ask.title, &ask.prompt, &status, &by);
     {
         let mut state = app.approvals.state.lock().unwrap();
         if status == APPROVED {
@@ -216,13 +208,6 @@ async fn run_prompt(app: Arc<App>, subject: Subject, answered: watch::Sender<Opt
     answered.send_replace(Some(status));
 }
 
-/// Shows the prompt, waits for the answer, and records it in the history. Returns the status.
-pub async fn decide(app: &App, ask: &Ask) -> String {
-    let (status, by) = ask_person(app, ask).await;
-    app.history.record(&ask.title, &ask.prompt, &status, &by);
-    status
-}
-
 /// Waits for a paired desktop. Never completes without an answer, so it is safe to wait on it
 /// again after the request closed on the desktop side.
 async fn desktop_answer(waiting: &mut Option<oneshot::Receiver<Answer>>) -> Answer {
@@ -238,13 +223,12 @@ async fn desktop_answer(waiting: &mut Option<oneshot::Receiver<Answer>>) -> Answ
 /// Sends the prompt to the phone and to the paired desktops. The first answer wins, and the
 /// prompt closes on the other side.
 async fn ask_person(app: &App, ask: &Ask) -> Answer {
-    let wait = ask.wait.unwrap_or(app.config.prompt);
+    let wait = app.config.prompt;
     let deadline = tokio::time::Instant::now() + wait;
     let item = files::random_id();
     let mut on_desktop = Some(app.devices.open(&item, &ask.title, &ask.prompt, wait));
     let interaction = Mutex::new(None);
-    let prompt = Prompt { title: &ask.title, text: &ask.prompt, style: ask.style, wait };
-    let on_phone = app.hark.ask(&prompt, &interaction);
+    let on_phone = app.hark.ask(&ask.title, &ask.prompt, wait, &interaction);
     tokio::pin!(on_phone);
 
     let answer = tokio::select! {

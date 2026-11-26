@@ -4,11 +4,11 @@
 //!
 //! | Module | Contents |
 //! | --- | --- |
-//! | `http`, `mcp`, `deploy` | The ways in for programs: the HTTP API, the MCP tools, the root-only deploy socket. |
+//! | `http`, `mcp` | The ways in for programs: the HTTP API and the MCP tools. |
 //! | `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
 //! | `approvals`, `prompt` | Who may get what, and the text the person decides from. |
-//! | `vault`, `hark`, `devices` | The outside: the Bitwarden vault, the phone, the paired desktops. |
-//! | `control`, `cli`, `pairing` | The person's way in: the control socket, the subcommands that use it, and the pairing of devices. |
+//! | `vault`, `hark`, `devices`, `github` | The outside: the Bitwarden vault, the phone, the paired desktops, the desktop builds on GitHub. |
+//! | `control`, `cli` | The person's way in: the control socket and the subcommands that use it. |
 //! | `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
 mod app;
@@ -16,15 +16,14 @@ mod approvals;
 mod cli;
 mod config;
 mod control;
-mod deploy;
 mod devices;
 mod files;
+mod github;
 mod hark;
 mod history;
 mod http;
 mod log;
 mod mcp;
-mod pairing;
 mod prompt;
 mod reply;
 mod secrets;
@@ -83,7 +82,14 @@ async fn broker() {
             "hint": "Only paired devices can approve. Run 'agent-vault hark-token'.",
         }));
     }
-    let paired = pairing::names(&app.config.data_dir);
+    if !app.github.has_token() {
+        log::event(json!({
+            "event": "no_github_token",
+            "file": app.config.github_token_file.display().to_string(),
+            "hint": "The broker gets no new desktop builds. Run 'agent-vault github-token'.",
+        }));
+    }
+    let paired: Vec<String> = app.devices.paired().into_iter().map(|device| device.name).collect();
     log::event(json!({ "event": "paired_devices", "count": paired.len(), "names": paired }));
 
     match app.writes.prepare() {
@@ -96,10 +102,10 @@ async fn broker() {
     let devices = devices::serve(app.clone()).await;
     tokio::spawn(writes::after_start(app.clone()));
     tokio::spawn(writes::expire_loop(app.clone()));
-    tokio::spawn(deploy::serve(app.clone()));
     tokio::spawn(control::serve(app.clone(), control));
     tokio::spawn(vault::sync_loop(app.clone()));
     tokio::spawn(vault::announce_changes(app.clone()));
+    tokio::spawn(github::check_loop(app.clone()));
     let token_watch = app.clone();
     tokio::spawn(async move { token_watch.hark.watch_token().await });
 

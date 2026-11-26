@@ -39,4 +39,4 @@ jobs:
           echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c
           tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/shellcheck-v0.11.0" >>"$GITHUB_PATH"
-      - run: shellcheck --exclude=SC2016 agent-vault agent-vault-deploy install.sh tests/deploy.sh
+      - run: shellcheck --exclude=SC2016 agent-vault install.sh

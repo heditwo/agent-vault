@@ -6,9 +6,15 @@ on:
     paths: ["desktop/**", "crates/protocol/**", ".github/workflows/desktop.yml"]
   workflow_dispatch:
 
-# The build needs to read the repository and nothing else.
+# The build needs to read the repository and nothing else. Only the release job can write.
 permissions:
   contents: read
+
+# One release at a time, in the order of the pushes. An older build that ends after a newer one
+# would otherwise become the newest release, and the brokers would serve it.
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
 
 jobs:
   windows:
@@ -17,6 +23,8 @@ jobs:
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       AGENT_VAULT_COMMIT: ${{ github.sha }}
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     # The result installs itself on a PC that can approve requests, so each action is one
     # reviewed commit. A tag such as v4 can move to other code.
     steps:
@@ -34,8 +42,60 @@ jobs:
           prefix-key: v1-rust
           cache-bin: "false"
       - run: cargo build --release --locked --manifest-path desktop/Cargo.toml
+      # The tag holds the full commit, so the broker knows which build a release is from the
+      # release list alone, without a download. The app knows its own build by the same commit.
+      - id: tag
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' desktop/Cargo.toml | head -n 1)"
+          [[ -n "$version" ]] || { echo "No version in desktop/Cargo.toml" >&2; exit 1; }
+          echo "tag=desktop-v$version-$GITHUB_SHA" >>"$GITHUB_OUTPUT"
+          cd desktop/target/release
+          sha256sum agent-vault.exe >agent-vault.exe.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: agent-vault-windows
-          path: desktop/target/release/agent-vault.exe
-          retention-days: 30
+          path: |
+            desktop/target/release/agent-vault.exe
+            desktop/target/release/agent-vault.exe.sha256
+          retention-days: 1
+
+  # A job of its own, so that the token that can write releases is never in the job that runs
+  # the build scripts of the app and its dependencies.
+  #
+  # One release for each build, tagged desktop-v<app version>-<commit> and marked as the newest.
+  # Old releases stay: each is a build that a person can install again by hand. Delete them on
+  # GitHub when they are not needed.
+  release:
+    needs: windows
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.windows.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: agent-vault-windows
+      # A second run for the same commit must not fail and must not change a published release.
+      # gh makes a release as a draft, uploads the files, and then publishes it, so a run that
+      # stopped half-way leaves a draft. This run completes that draft.
+      - name: Publish the release
+        run: |
+          sha256sum -c agent-vault.exe.sha256
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$draft" == true ]]; then
+              gh release upload "$TAG" agent-vault.exe agent-vault.exe.sha256 --clobber
+              gh release edit "$TAG" --draft=false --latest
+            else
+              echo "The release $TAG is already published."
+            fi
+          else
+            gh release create "$TAG" agent-vault.exe agent-vault.exe.sha256 \
+              --target "$GITHUB_SHA" --title "$TAG" --latest \
+              --notes "The desktop app, built from $GITHUB_SHA. The broker gets it with 'agent-vault desktop-update'."
+          fi

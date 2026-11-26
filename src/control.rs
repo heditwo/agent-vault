@@ -27,8 +27,9 @@ use tokio::net::UnixListener;
 use crate::{
     app::App,
     files,
-    http::MAX_BODY_BYTES,
-    log, pairing,
+    github::{self, Checked},
+    http::{self, MAX_BODY_BYTES},
+    log,
     reply::Reply,
     vault::{DEFAULT_SERVER, LoginError, TwoFactor, UnlockError, VaultState},
 };
@@ -96,7 +97,8 @@ async fn state(app: &App) -> Reply {
         "email": email,
         "login_refused": app.vault.login_refused(),
         "hark": app.hark.has_token(),
-        "devices": pairing::names(&app.config.data_dir),
+        "github": app.github.has_token(),
+        "devices": app.devices.paired().into_iter().map(|device| device.name).collect::<Vec<_>>(),
     }))
 }
 
@@ -184,6 +186,23 @@ async fn sync(app: &App) -> Reply {
     }
 }
 
+/// `agent-vault desktop-update`: gets the newest desktop build now.
+async fn desktop_update(app: &App) -> Reply {
+    match github::check_and_log(app).await {
+        Ok(Checked::NoToken) => Reply::error(
+            StatusCode::CONFLICT,
+            "There is no GitHub token, so the broker gets no desktop builds. Run 'agent-vault github-token'.",
+        ),
+        Ok(Checked::UpToDate { commit, release }) => {
+            Reply::ok(json!({ "result": "up_to_date", "commit": commit, "release": release }))
+        }
+        Ok(Checked::Fetched { commit, release }) => {
+            Reply::ok(json!({ "result": "fetched", "commit": commit, "release": release }))
+        }
+        Err(message) => Reply::error(StatusCode::BAD_GATEWAY, &message),
+    }
+}
+
 /// Makes the broker use the Hark token that `agent-vault hark-token` saved, without a restart.
 async fn reload_hark(app: &App) -> Reply {
     let loaded = app.hark.reload();
@@ -219,14 +238,20 @@ fn clear_pending(app: &App, body: &Bytes) -> Result<Reply, Reply> {
 async fn add_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
     let request: AddDeviceRequest = parse(body, "Send 'password', and 'name' for the device.")?;
     app.vault.check_password(&request.password).await.map_err(unlock_refused)?;
-    let ticket = pairing::new_ticket(&app.config.data_dir, &request.name)
+    let ticket = app
+        .devices
+        .issue_ticket(&request.name)
+        .await
         .map_err(|message| Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
     Ok(Reply::ok(json!({ "ticket": ticket, "valid_minutes": 10 })))
 }
 
-fn remove_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
+async fn remove_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
     let request: RemoveDeviceRequest = parse(body, "Send 'name'.")?;
-    let removed = pairing::remove(&app.config.data_dir, &request.name)
+    let removed = app
+        .devices
+        .remove(&request.name)
+        .await
         .map_err(|message| Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
     if removed == 0 {
         return Err(Reply::error(
@@ -234,9 +259,25 @@ fn remove_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
             &format!("No device has the name '{}'. See 'agent-vault device list'.", request.name),
         ));
     }
-    // A long poll of the removed device ends now, and gets no list.
-    app.devices.announce();
     Ok(Reply::ok(json!({ "removed": removed })))
+}
+
+/// `endpoint` is the start of the device's key.
+fn list_devices(app: &App) -> Reply {
+    let devices: Vec<_> = app
+        .devices
+        .paired()
+        .into_iter()
+        .map(|device| {
+            json!({
+                "name": device.name,
+                "endpoint": device.endpoint.fmt_short().to_string(),
+                "added": device.created,
+                "passkey": device.passkey,
+            })
+        })
+        .collect();
+    Reply::ok(devices.into())
 }
 
 /// Makes the directory for the socket if it is missing, and replaces a socket that an earlier
@@ -268,6 +309,8 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
         )
         .route("/lock", post(|State(app): State<Arc<App>>| async move { lock(&app).await }))
         .route("/sync", post(|State(app): State<Arc<App>>| async move { sync(&app).await }))
+        .route("/revoke", post(|State(app): State<Arc<App>>| async move { http::revoke_all(&app) }))
+        .route("/desktop-update", post(|State(app): State<Arc<App>>| async move { desktop_update(&app).await }))
         .route("/hark", post(|State(app): State<Arc<App>>| async move { reload_hark(&app).await }))
         .route("/pending", get(|State(app): State<Arc<App>>| async move { Reply::ok(app.writes.list().into()) }))
         .route(
@@ -278,17 +321,14 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
             "/pending/clear",
             post(|State(app): State<Arc<App>>, body: Bytes| async move { either(clear_pending(&app, &body)) }),
         )
-        .route(
-            "/devices",
-            get(|State(app): State<Arc<App>>| async move { Reply::ok(pairing::list(&app.config.data_dir).into()) }),
-        )
+        .route("/devices", get(|State(app): State<Arc<App>>| async move { list_devices(&app) }))
         .route(
             "/devices/add",
             post(|State(app): State<Arc<App>>, body: Bytes| async move { either(add_device(&app, &body).await) }),
         )
         .route(
             "/devices/remove",
-            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(remove_device(&app, &body)) }),
+            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(remove_device(&app, &body).await) }),
         )
         .fallback(|| async { Reply::error(StatusCode::NOT_FOUND, "Not found.") })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

@@ -16,13 +16,6 @@ const RETRY_PAUSE: Duration = Duration::from_secs(2);
 const WARN_BEFORE_EXPIRY: Duration = Duration::from_secs(7 * 86_400);
 const DAY: Duration = Duration::from_secs(86_400);
 
-pub struct Prompt<'a> {
-    pub title: &'a str,
-    pub text: &'a str,
-    pub style: &'a str,
-    pub wait: Duration,
-}
-
 pub enum PhoneAnswer {
     /// The status that Hark reports: `approved`, `denied`, `expired`, or another final state.
     Status(String),
@@ -43,14 +36,7 @@ fn read_token(file: &Path) -> Option<String> {
 }
 
 impl Hark {
-    pub fn new(api: String, token_file: PathBuf) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("agent-vault/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(POLL_SECONDS + 10))
-            .pool_idle_timeout(Duration::from_secs(300))
-            .tcp_keepalive(Duration::from_secs(60))
-            .build()
-            .expect("HTTP client");
+    pub fn new(http: reqwest::Client, api: String, token_file: PathBuf) -> Self {
         let token = Mutex::new(read_token(&token_file));
         Hark { http, api, token_file, token }
     }
@@ -86,7 +72,13 @@ impl Hark {
 
     /// Shows the prompt and waits for the answer. `interaction` gets the prompt's ID as soon as
     /// Hark has it, so the caller can close the prompt when another device answers first.
-    pub async fn ask(&self, prompt: &Prompt<'_>, interaction: &Mutex<Option<String>>) -> Result<PhoneAnswer, String> {
+    pub async fn ask(
+        &self,
+        title: &str,
+        text: &str,
+        wait: Duration,
+        interaction: &Mutex<Option<String>>,
+    ) -> Result<PhoneAnswer, String> {
         if !self.has_token() {
             return Ok(PhoneAnswer::Undelivered);
         }
@@ -95,14 +87,14 @@ impl Hark {
                 Method::POST,
                 "/interactions",
                 Some(json!({
-                    "title": prompt.title,
-                    "prompt": prompt.text,
+                    "title": title,
+                    "prompt": text,
                     "kind": "approval",
                     "presentation": "live_activity",
-                    "style": prompt.style,
+                    "style": "signal",
                     "primaryLabel": "Approve",
                     "secondaryLabel": "Deny",
-                    "expiresInSeconds": prompt.wait.as_secs(),
+                    "expiresInSeconds": wait.as_secs(),
                 })),
             )
             .await?;
@@ -114,7 +106,7 @@ impl Hark {
             return Ok(PhoneAnswer::Undelivered);
         }
 
-        let deadline = Instant::now() + prompt.wait + Duration::from_secs(10);
+        let deadline = Instant::now() + wait + Duration::from_secs(10);
         let wait_path = format!("/interactions/{id}/wait?timeout={POLL_SECONDS}");
         let mut failure = None;
         while Instant::now() < deadline {
