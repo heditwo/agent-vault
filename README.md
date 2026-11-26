@@ -76,6 +76,7 @@ Limits:
 - Cards and identities have no saved website. The site in the request is what the agent says. The broker cannot make sure that the agent uses the card on that site. Approve only payments that you expect.
 - After the agent has the password, the agent controls where it goes. Approve only requests that you expect.
 - If an agent can use `sudo` without a password, this separation does not protect you.
+- The Windows build on GitHub keeps the compiled dependencies in a cache. A build on `main` writes the cache and a later build reads it, so code in one commit can change the app that a later commit builds, also after that commit is removed. Without the cache a build takes 21 minutes. The broker build on this machine has no such cache.
 
 ## Install
 
@@ -137,7 +138,7 @@ Install and pair a PC:
 
 Updates come from the broker, not from the internet:
 
-- GitHub Actions builds `agent-vault.exe` for each commit that changes the app. Each build starts from nothing, which takes approximately 21 minutes: a cache would let the build of one commit change the build of a later commit.
+- GitHub Actions builds `agent-vault.exe` for each commit that changes the app. A build takes approximately 2 minutes. It takes approximately 25 minutes when `desktop/Cargo.lock` or the Rust version changed, because the build then compiles all the dependencies again.
 - `sudo agent-vault-deploy` gets that build for the commit it deploys, and shows its hash in the INSTALL prompt with the broker change. It waits a maximum of 5 minutes for GitHub to start the build and 60 minutes for the build to complete. Only after you approve does the broker serve the build.
 - GitHub keeps each build for 30 days.
 - The deploy uses only the build of the last commit. If the last commit did not change the app, GitHub has no build for it, and that deploy does not update the app, also when an earlier commit changed the app. Deploy when the last commit is one that changed the app.
@@ -216,14 +217,15 @@ What did cost time was the build, and the build is on the path of each deploy:
 | Broker, after a change | 153 s | 12 s |
 | Broker, clean (each deploy) | 262 s | 87 s |
 | Desktop app, after a change | 114 s | 6 s |
-| Windows app on GitHub | 411 s to 530 s | 1240 s |
+| Windows app on GitHub | 411 s to 530 s | 101 s |
+| Broker checks on GitHub | (none) | 77 s |
 | Broker binary | 15.2 MB | 20.9 MB |
 | Broker memory | 20 MB | 25 MB |
 | Desktop binary (Linux build) | 46.0 MB | 51.2 MB |
 
 - The first three rows and the sizes: "Before" used link-time optimization and one codegen unit. They made the binaries smaller. They did not make a request faster: with `rbw` out of the way, the two builds answer `/health` in 0.48 ms and 0.49 ms.
 - A deploy now builds the broker from an empty directory each time, for security, and still takes less time than a cached build did before.
-- The Windows row is slower for a different reason: its build cache is gone, also for security. "Before" is five builds with the cache, and "Now" is one build without it.
+- The Windows row: GitHub gives a private repository 2 CPUs. Of the 411 s, 295 s was link-time optimization of the app's own code, and 55 s was the cache. "Before" is five builds, and "Now" is one build. Without the cache, a build takes 1240 s to 1587 s.
 
 ## Commands
 
