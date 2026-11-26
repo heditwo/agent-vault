@@ -4,7 +4,7 @@
 //!
 //! | Module | Contents |
 //! | --- | --- |
-//! | `http`, `mcp`, `deploy` | The ways in for programs: the HTTP API, the MCP tools, the root-only deploy socket. |
+//! | `http`, `mcp` | The ways in for programs: the HTTP API and the MCP tools. |
 //! | `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
 //! | `approvals`, `prompt` | Who may get what, and the text the person decides from. |
 //! | `vault`, `hark`, `devices` | The outside: the Bitwarden vault, the phone, the paired desktops. |
@@ -16,7 +16,6 @@ mod approvals;
 mod cli;
 mod config;
 mod control;
-mod deploy;
 mod devices;
 mod files;
 mod hark;
@@ -96,7 +95,6 @@ async fn broker() {
     let devices = devices::serve(app.clone()).await;
     tokio::spawn(writes::after_start(app.clone()));
     tokio::spawn(writes::expire_loop(app.clone()));
-    tokio::spawn(deploy::serve(app.clone()));
     tokio::spawn(control::serve(app.clone(), control));
     tokio::spawn(vault::sync_loop(app.clone()));
     tokio::spawn(vault::announce_changes(app.clone()));

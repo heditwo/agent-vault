@@ -1,5 +1,5 @@
-//! The desktop build that the broker serves to paired apps. `agent-vault-deploy` writes it,
-//! after the person approved it.
+//! The desktop build that the broker serves to paired apps: `desktop/agent-vault.exe` and
+//! `desktop/version.json` in the data directory.
 
 use std::{fs, path::Path, sync::Arc, time::Duration};
 
@@ -29,8 +29,8 @@ pub fn build(data_dir: &Path) -> Option<Vec<u8>> {
     fs::read(dir(data_dir).join("agent-vault.exe")).ok()
 }
 
-/// A deploy writes the served build after its approval. This tells the apps' long polls at
-/// once, so they do not wait for their next timeout.
+/// When `version.json` changes, this tells the apps' long polls at once, so they do not wait
+/// for their next timeout.
 pub async fn watch(app: Arc<App>) {
     let path = dir(&app.config.data_dir).join("version.json");
     let stamp = || fs::metadata(&path).and_then(|file| file.modified()).ok();

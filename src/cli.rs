@@ -331,7 +331,6 @@ fn paths() -> Outcome {
     println!("data_dir: {}", config.data_dir.display());
     println!("hark_token_file: {}", config.hark_token_file.display());
     println!("control_socket: {}", config.control_socket.display());
-    println!("deploy_socket: {}", config.deploy_socket.display());
     println!("port: {}", config.port);
     Ok(())
 }

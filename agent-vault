@@ -1,43 +1,14 @@
 #!/usr/bin/env bash
-# The person's command. It selects how to start agent-vaultd (as you, or as the vault user of
-# the hardened install) and adds the two things that need other programs: the Hark sign-in in
-# the browser, and the log.
+# The person's command. It runs the agent-vaultd that is next to it, and adds the things that
+# need other programs: the Hark sign-in in the browser, the history table, and the log.
 set -euo pipefail
 
-SYSTEM_UNIT=/etc/systemd/system/agent-vault.service
-SYSTEM_BIN=/usr/local/lib/agent-vault/agent-vaultd
-VAULT_USER=agent-vault
 PORT="${AGENT_VAULT_PORT:-8787}"
-
-# The single-user install puts agent-vaultd next to this script. The hardened install puts it
-# where only root can change it, and runs it as the vault user.
-user_bin="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/agent-vaultd"
-if [[ -x "$user_bin" ]]; then
-  system=false
-elif [[ -e "$SYSTEM_UNIT" ]]; then
-  system=true
-else
-  echo "agent-vault is not installed. Run install.sh." >&2
-  exit 1
-fi
+bin="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/agent-vaultd"
+[[ -x "$bin" ]] || { echo "agent-vault is not installed. Run install.sh." >&2; exit 1; }
 
 vaultd() {
-  if $system; then
-    sudo -u "$VAULT_USER" /usr/bin/env -i PATH=/usr/bin:/bin LANG="${LANG:-C.UTF-8}" \
-      HOME=/var/lib/agent-vault \
-      AGENT_VAULT_DATA_DIR=/var/lib/agent-vault \
-      AGENT_VAULT_HARK_TOKEN_FILE=/etc/agent-vault/hark-token \
-      AGENT_VAULT_CONTROL_SOCKET=/run/agent-vault/control.sock \
-      AGENT_VAULT_DEPLOY_SOCKET=/run/agent-vault/deploy.sock \
-      AGENT_VAULT_PORT="$PORT" \
-      "$SYSTEM_BIN" "$@"
-  else
-    "$user_bin" "$@"
-  fi
-}
-
-systemctl_vault() {
-  if $system; then systemctl "$@"; else systemctl --user "$@"; fi
+  "$bin" "$@"
 }
 
 need() {
@@ -67,7 +38,6 @@ Usage: agent-vault <command>
   device add [name]     Show a one-time ticket to pair the desktop app
   device list           List the paired devices
   device remove <name>  Remove a paired device
-  github-token          Hardened install: save a read-only GitHub token for deploys
 EOF
 }
 
@@ -87,34 +57,13 @@ hark_token() {
   jq -r '.token // empty' "$dir/config.json" | vaultd hark-token --stdin
 }
 
-github_token() {
-  $system || { echo "Only the hardened install (install.sh --system) deploys. Upgrade with: git pull && ./install.sh" >&2; exit 1; }
-  local repo token status
-  repo="$(sed -n 's/^GITHUB_REPO=//p' /etc/agent-vault-deploy.conf 2>/dev/null)"
-  [[ -n "$repo" ]] || { echo "install.sh --system found no GitHub repository. Check 'git remote get-url origin'." >&2; exit 1; }
-  echo "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new"
-  echo "  Repository access: only $repo"
-  echo "  Permissions: Actions: Read-only (Metadata: Read-only is added by itself)"
-  read -rsp "Token: " token
-  echo
-  status="$(printf 'Authorization: Bearer %s\n' "$token" |
-    curl -s -o /dev/null -w '%{http_code}' -H @- "https://api.github.com/repos/$repo/actions/workflows/desktop.yml")"
-  [[ "$status" == 200 ]] || { echo "GitHub refused the token (HTTP $status). Check the repository and the Actions permission." >&2; exit 1; }
-  printf '%s\n' "$token" | sudo install -m600 -o root -g root /dev/stdin /etc/agent-vault-deploy/github-token
-  echo "Saved. Deploys now ship the desktop app."
-}
-
 history() {
   local n="${1:-20}" dir lines
   [[ "$n" =~ ^[0-9]+$ ]] || { echo "Usage: agent-vault history [n]" >&2; exit 2; }
   need jq column
   dir="$(vaultd paths | sed -n 's/^data_dir: //p')"
   [[ -n "$dir" ]] || { echo "'agent-vaultd paths' did not show the data directory." >&2; exit 1; }
-  if $system; then
-    lines="$(sudo -u "$VAULT_USER" tail -n "$n" -- "$dir/history.jsonl" 2>/dev/null || true)"
-  else
-    lines="$(tail -n "$n" -- "$dir/history.jsonl" 2>/dev/null || true)"
-  fi
+  lines="$(tail -n "$n" -- "$dir/history.jsonl" 2>/dev/null || true)"
   [[ -n "$lines" ]] || { echo "No history yet."; return; }
   jq -r '[(.time | strflocaltime("%Y-%m-%d %H:%M")), .status, (if .by == "" then "-" else .by end), .title, .prompt] | @tsv' <<<"$lines" |
     column -t -s $'\t' -N TIME,RESULT,BY,TITLE,PROMPT -T PROMPT
@@ -127,7 +76,7 @@ case "$command" in
     vaultd "$command" "$@"
     ;;
   status)
-    systemctl_vault is-active agent-vault || true
+    systemctl --user is-active agent-vault || true
     vaultd status
     ;;
   setup)
@@ -144,18 +93,11 @@ case "$command" in
   hark-token)
     hark_token "$@"
     ;;
-  github-token)
-    github_token
-    ;;
   history)
     history "$@"
     ;;
   logs)
-    if $system; then
-      journalctl -u agent-vault -f -o cat
-    else
-      journalctl --user -u agent-vault -f -o cat
-    fi
+    journalctl --user -u agent-vault -f -o cat
     ;;
   help | --help | -h)
     usage

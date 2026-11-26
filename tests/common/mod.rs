@@ -184,7 +184,6 @@ pub struct Broker {
     /// The test directory: the home and XDG directories are in it.
     pub root: PathBuf,
     pub control_socket: PathBuf,
-    pub deploy_socket: PathBuf,
     pub hark_token_file: PathBuf,
     pub hark: Arc<FakeHark>,
     /// The person's Bitwarden account, with the sample items.
@@ -229,7 +228,6 @@ fn environment(root: &Path, default_paths: bool) -> Vec<(String, String)> {
             ("AGENT_VAULT_DATA_DIR", root.to_owned()),
             ("AGENT_VAULT_STATE_DIR", root.join("pending")),
             ("AGENT_VAULT_HARK_TOKEN_FILE", root.join("hark-token")),
-            ("AGENT_VAULT_DEPLOY_SOCKET", root.join("deploy.sock")),
             ("AGENT_VAULT_CONTROL_SOCKET", root.join("control.sock")),
         ]);
     }
@@ -312,8 +310,10 @@ impl Broker {
 
     pub async fn launch(server: &str, options: Options<'_>) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // A short name: a socket path in it must stay under 108 bytes (SUN_LEN), also when the
+        // checkout is deep.
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "broker-{}-{}",
+            "b{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -323,9 +323,9 @@ impl Broker {
         env.extend(options.env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
         let paths = run_paths(&env).await;
         let path = |name: &str| PathBuf::from(&paths[name]);
-        let (dir, control_socket, deploy_socket, hark_token_file) =
-            (path("data_dir"), path("control_socket"), path("deploy_socket"), path("hark_token_file"));
-        for path in [&dir, &control_socket, &deploy_socket, &hark_token_file] {
+        let (dir, control_socket, hark_token_file) =
+            (path("data_dir"), path("control_socket"), path("hark_token_file"));
+        for path in [&dir, &control_socket, &hark_token_file] {
             assert!(path.starts_with(&root), "{} is outside the test directory", path.display());
         }
         std::fs::create_dir_all(&dir).unwrap();
@@ -350,7 +350,6 @@ impl Broker {
                     dir,
                     root,
                     control_socket,
-                    deploy_socket,
                     hark_token_file,
                     hark,
                     account,
@@ -533,27 +532,11 @@ impl Broker {
         request.send().await.expect("the broker answers").status().as_u16()
     }
 
-    /// Asks for a deploy approval on the root-only socket, as `agent-vault-deploy` does.
-    pub async fn approve_deploy(&self, body: Value) -> Value {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut socket = tokio::net::UnixStream::connect(&self.deploy_socket).await.expect("the deploy socket");
-        let body = body.to_string();
-        let request = format!(
-            "POST /approve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        socket.write_all(request.as_bytes()).await.unwrap();
-        let mut answer = String::new();
-        socket.read_to_string(&mut answer).await.unwrap();
-        let json = answer.split("\r\n\r\n").nth(1).unwrap_or_default();
-        serde_json::from_str(json.trim()).unwrap_or(Value::Null)
-    }
-
     pub async fn mcp(&self) -> Mcp<'_> {
         Mcp::connect(self).await
     }
 
-    /// Puts a desktop build where `agent-vault-deploy` puts it after an approval.
+    /// Puts a desktop build where the broker serves it from.
     pub fn serve_build(&self, commit: &str, bytes: &[u8]) {
         std::fs::create_dir_all(self.dir.join("desktop")).unwrap();
         std::fs::write(self.dir.join("desktop/agent-vault.exe"), bytes).unwrap();

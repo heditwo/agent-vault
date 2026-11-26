@@ -172,7 +172,6 @@ async fn files_with_secrets_are_readable_only_by_their_owner() {
     assert_eq!(mode(broker.dir.join("pending")), 0o700);
     assert_eq!(mode(broker.dir.join("history.jsonl")), 0o600);
     assert_eq!(mode(broker.dir.join("iroh.key")), 0o600, "the broker's key");
-    assert_eq!(mode(broker.dir.join("deploy.sock")), 0o600, "only the owner can ask for a deploy approval");
 }
 
 #[tokio::test]
@@ -306,6 +305,17 @@ async fn no_file_holds_the_master_password_the_vault_key_or_a_decrypted_secret()
             assert!(!bytes.windows(secret.len()).any(|window| window == secret), "{what} is in {file:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn an_agent_has_no_way_to_approve_or_pair_over_tcp() {
+    let broker = Broker::start().await;
+
+    for path in ["/approve", "/devices/add", "/devices/remove", "/pending/show"] {
+        let (status, body) = broker.post(path, json!({ "title": "t", "prompt": "p", "name": "x", "id": "x" })).await;
+        assert_eq!(status, 404, "{path} on TCP: {body}");
+    }
+    assert!(broker.hark.prompts().is_empty(), "nothing reached the phone");
 }
 
 #[tokio::test]
@@ -521,7 +531,6 @@ async fn the_broker_keeps_its_files_in_the_persons_own_directories() {
 
     assert_eq!(broker.dir, home.join(".local/state/agent-vault"));
     assert_eq!(broker.control_socket, broker.root.join("run/agent-vault/control.sock"));
-    assert_eq!(broker.deploy_socket, broker.root.join("run/agent-vault/deploy.sock"));
     assert_eq!(broker.hark_token_file, home.join(".config/agent-vault/hark-token"));
     assert_eq!(broker.health().await["hark"], true, "the broker reads the token from the default file");
     let (status, _) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
@@ -533,16 +542,14 @@ async fn the_broker_keeps_its_files_in_the_persons_own_directories() {
     for file in ["session.json", "vault-cache.json", "history.jsonl", "iroh.key"] {
         assert_eq!(mode(broker.dir.join(file)), 0o600, "{file}");
     }
-    assert!(broker.deploy_socket.exists());
     let paths = broker.run(&["paths"], "").await;
     assert_eq!(
         paths.stdout,
         format!(
-            "data_dir: {}\nhark_token_file: {}\ncontrol_socket: {}\ndeploy_socket: {}\nport: {}\n",
+            "data_dir: {}\nhark_token_file: {}\ncontrol_socket: {}\nport: {}\n",
             broker.dir.display(),
             broker.hark_token_file.display(),
             broker.control_socket.display(),
-            broker.deploy_socket.display(),
             broker.port
         )
     );

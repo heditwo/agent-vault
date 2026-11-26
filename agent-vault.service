@@ -1,5 +1,5 @@
-# The single-user install: the broker runs as you, in your systemd user manager. install.sh
-# copies this file to ~/.config/systemd/user/agent-vault.service.
+# The broker runs as you, in your systemd user manager. install.sh copies this file to
+# ~/.config/systemd/user/agent-vault.service.
 [Unit]
 Description=Agent Vault: password broker with phone approval
 

@@ -255,8 +255,6 @@ pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
             &format!("{} ({shown_user})", prompt::name(&name)),
             &checked.reason,
         ),
-        style: "signal",
-        wait: None,
         single_use: true,
         log: caller.tag(json!({ "type": "change", "host": host, "entry": name })),
     };
@@ -335,8 +333,6 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
             &format!("new login {} ({})", prompt::name(&name), prompt::name(&user)),
             &checked.reason,
         ),
-        style: "signal",
-        wait: None,
         single_use: true,
         log: caller.tag(json!({ "type": "create", "host": host, "entry": name })),
     };

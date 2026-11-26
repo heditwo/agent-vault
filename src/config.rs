@@ -1,6 +1,6 @@
 //! Settings from the environment. Each one has a default that fits a broker that runs as the
-//! person, as a systemd user service. Each `AGENT_VAULT_*` variable replaces its default, and
-//! an install with a separate system user sets them. An empty variable counts as unset.
+//! person, as a systemd user service. Each `AGENT_VAULT_*` variable replaces its default. An
+//! empty variable counts as unset.
 //!
 //! | Setting | Variable | Default |
 //! | --- | --- | --- |
@@ -8,7 +8,6 @@
 //! | Pending changes | `AGENT_VAULT_STATE_DIR` | `<data>/pending` |
 //! | Hark token | `AGENT_VAULT_HARK_TOKEN_FILE` | `$XDG_CONFIG_HOME/agent-vault/hark-token`, else `~/.config/agent-vault/hark-token` |
 //! | Control socket | `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock`, else `<data>/control.sock` |
-//! | Deploy socket | `AGENT_VAULT_DEPLOY_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/deploy.sock`, else `<data>/deploy.sock` |
 //!
 //! # What the files give to a program that runs as you
 //!
@@ -39,7 +38,6 @@
 //! | `history.jsonl` | The prompts of the finished requests: sites, item names, reasons, who answered. Never a secret. | A false history, for the person and for the paired apps. |
 //! | `hark-token` (in the config directory) | A program can send prompts and notifications as the broker. It cannot answer a prompt: only a person on the phone can. | The broker reads the token at start. A token of another Hark account sends the prompts after the next start to the phones of that account. Who has that phone approves the requests. |
 //! | `control.sock` | — | A program can see the state and the paired device names, lock, sync, list and delete pending changes, remove devices, and try master passwords. After five wrong passwords it must wait, but a restart of the broker clears that count. `pending show` and `device add` need the master password in the request. |
-//! | `deploy.sock` | — | A program can show an INSTALL prompt. The approval gives the program nothing: only `agent-vault-deploy`, which runs as root, installs. |
 //! | The HTTP port | — | Any local program can ask for a secret. A person approves each one. |
 //!
 //! An item with "master password re-prompt" is never released, changed, or used for a one-time
@@ -71,7 +69,6 @@ pub struct Config {
     pub hark_token_file: PathBuf,
     pub data_dir: PathBuf,
     pub pending_dir: PathBuf,
-    pub deploy_socket: PathBuf,
     /// Where the person logs in and unlocks. See `control`.
     pub control_socket: PathBuf,
 }
@@ -115,7 +112,6 @@ impl Config {
                 None => Ok(home()?.join(".config/agent-vault/hark-token")),
             })?,
             pending_dir: path("AGENT_VAULT_STATE_DIR", &|| Ok(data_dir.join("pending")))?,
-            deploy_socket: path("AGENT_VAULT_DEPLOY_SOCKET", &|| runtime("deploy.sock"))?,
             control_socket: path("AGENT_VAULT_CONTROL_SOCKET", &|| runtime("control.sock"))?,
             data_dir,
         })
@@ -143,7 +139,6 @@ mod tests {
         assert_eq!(config.pending_dir, Path::new("/home/me/.local/state/agent-vault/pending"));
         assert_eq!(config.hark_token_file, Path::new("/home/me/.config/agent-vault/hark-token"));
         assert_eq!(config.control_socket, Path::new("/home/me/.local/state/agent-vault/control.sock"));
-        assert_eq!(config.deploy_socket, Path::new("/home/me/.local/state/agent-vault/deploy.sock"));
         assert_eq!(config.port, 8787);
     }
 
@@ -160,7 +155,6 @@ mod tests {
         assert_eq!(config.pending_dir, Path::new("/state/agent-vault/pending"));
         assert_eq!(config.hark_token_file, Path::new("/config/agent-vault/hark-token"));
         assert_eq!(config.control_socket, Path::new("/run/user/1000/agent-vault/control.sock"));
-        assert_eq!(config.deploy_socket, Path::new("/run/user/1000/agent-vault/deploy.sock"));
     }
 
     #[test]
@@ -182,7 +176,6 @@ mod tests {
         let config = config(&[("HOME", "/home/me"), ("AGENT_VAULT_DATA_DIR", "/var/lib/agent-vault")]).unwrap();
         assert_eq!(config.pending_dir, Path::new("/var/lib/agent-vault/pending"));
         assert_eq!(config.control_socket, Path::new("/var/lib/agent-vault/control.sock"));
-        assert_eq!(config.deploy_socket, Path::new("/var/lib/agent-vault/deploy.sock"));
     }
 
     #[test]
@@ -192,14 +185,12 @@ mod tests {
             ("AGENT_VAULT_STATE_DIR", "/var/lib/agent-vault/changes"),
             ("AGENT_VAULT_HARK_TOKEN_FILE", "/etc/agent-vault/hark-token"),
             ("AGENT_VAULT_CONTROL_SOCKET", "/run/agent-vault/control.sock"),
-            ("AGENT_VAULT_DEPLOY_SOCKET", "/run/agent-vault/deploy.sock"),
             ("AGENT_VAULT_PORT", "9000"),
         ])
         .unwrap();
         assert_eq!(config.pending_dir, Path::new("/var/lib/agent-vault/changes"));
         assert_eq!(config.hark_token_file, Path::new("/etc/agent-vault/hark-token"));
         assert_eq!(config.control_socket, Path::new("/run/agent-vault/control.sock"));
-        assert_eq!(config.deploy_socket, Path::new("/run/agent-vault/deploy.sock"));
         assert_eq!(config.port, 9000);
     }
 

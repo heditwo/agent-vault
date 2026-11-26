@@ -3,7 +3,7 @@
 //! site or the item out of the prompt.
 
 /// The longest prompt that the phone and the desktop app show in full.
-pub const MAX_PROMPT: usize = 240;
+const MAX_PROMPT: usize = 240;
 pub const MAX_REASON: usize = 160;
 const MAX_HOST: usize = 64;
 const MAX_NAME: usize = 40;
@@ -62,11 +62,6 @@ pub fn compose(caller: Option<&str>, host: &str, summary: &str, reason: &str) ->
     let room = MAX_PROMPT.saturating_sub(prompt.chars().count());
     prompt.push_str(&keep_start(reason, room.max(1)));
     prompt.chars().take(MAX_PROMPT).collect()
-}
-
-/// A prompt that another program wrote (the deploy script), made safe to show.
-pub fn bounded(text: &str) -> String {
-    clean(text, MAX_PROMPT)
 }
 
 pub fn last4(number: &str) -> String {

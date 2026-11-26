@@ -147,7 +147,7 @@ async fn only_a_paired_device_downloads_the_served_build() {
     let info = desktop.call(Request::UpdateInfo).await.unwrap();
     assert_eq!(info["update"]["commit"], "0123456789abcdef0123456789abcdef01234567");
     let downloaded = desktop.download_build().await;
-    assert!(downloaded.unwrap() == build, "the app gets the bytes that the deploy stored");
+    assert!(downloaded.unwrap() == build, "the app gets the bytes that the broker stored");
 }
 
 #[tokio::test(flavor = "multi_thread")]

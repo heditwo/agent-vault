@@ -84,8 +84,6 @@ pub async fn release(app: &Arc<App>, caller: &Caller, request: SecretRequest) ->
     let ask = Ask {
         title: title.into(),
         prompt: prompt::compose(caller.label.as_deref(), &site.host, &summary, &reason),
-        style: "signal",
-        wait: None,
         single_use: kind == Kind::Card,
         log: caller.tag(item.clone()),
     };

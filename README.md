@@ -25,19 +25,17 @@ sequenceDiagram
 | `src/` | The broker (`agent-vaultd`): Rust, axum, one thread. It also has the subcommands `login`, `unlock`, `lock`, `status` and `sync`. |
 | `crates/protocol` | The protocol between the broker and the desktop app. |
 | `desktop/` | The desktop app (Rune). |
-| `tests/` | Tests that run the real broker against a real Vaultwarden server, and the real deploy script. See "Tests". |
-| `agent-vault` | The command that you use. It starts `agent-vaultd` as you, or as the vault user of the hardened install. |
+| `tests/` | Tests that run the real broker against a real Vaultwarden server. See "Tests". |
+| `agent-vault` | The command that you use. It runs the `agent-vaultd` that is next to it. |
 | `install.sh` | Builds the broker and installs it. See "Install". |
-| `packaging/agent-vault.user.service` | The systemd user service of the single-user install. |
-| `packaging/agent-vault.system.service` | The systemd service of the hardened install. It runs as the user `agent-vault`, in a sandbox. |
-| `agent-vault-deploy` | Hardened install only: builds and installs a new broker after a phone approval. |
+| `agent-vault.service` | The systemd user service. |
 | `.github/workflows` | `desktop.yml` builds `agent-vault.exe` on Windows. `broker.yml` runs the checks. |
 
 The broker's modules:
 
 | Module | Contents |
 | --- | --- |
-| `http`, `mcp`, `deploy` | The ways in for programs: the HTTP API, the MCP tools, the deploy socket. |
+| `http`, `mcp` | The ways in for programs: the HTTP API and the MCP tools. |
 | `control`, `cli` | Your way in: the control socket, and the subcommands that use it. The master password goes only here. |
 | `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
 | `approvals`, `prompt` | Who may get what, and the text that you decide from. |
@@ -56,14 +54,9 @@ The desktop app's modules:
 
 ## Why it is safe enough
 
-There are two installs:
+The broker runs as you, as a systemd user service. You need no root, and no other user. This protects less than a broker that runs as a separate user would. Read "What it does not protect" before you install it.
 
-- The single-user install (the default). The broker runs as you. You need no root, and no other user.
-- The hardened install (`install.sh --system`). The broker runs as the system user `agent-vault`, and your agents run as you.
-
-The single-user install is the default because the separate user is too much setup for most people. It protects less. Read "What the single-user install does not protect" before you select it.
-
-### In both installs
+### What holds
 
 - The vault keys are only in the broker's memory. Other processes of the same user cannot read that memory: the broker sets `PR_SET_DUMPABLE=0`, so `/proc/PID/mem`, ptrace, gdb and core dumps are refused. A test checks `/proc/PID/mem`.
 - No file is enough to read the vault. The files on disk have the items as Bitwarden encrypts them, and the vault key encrypted with a key that only the master password gives. No file has the master password, a key that is not encrypted, or a decrypted item. A test checks this.
@@ -87,19 +80,9 @@ The single-user install is the default because the separate user is too much set
 - Text from an agent cannot hold line breaks or control characters where it is shown or saved.
 - The files that the broker writes (history, pending changes, devices, its key, the vault files) have mode 0600.
 
-### Only in the hardened install
+### What it does not protect
 
-- A program that runs as you cannot read or change the broker's files, its program, or its Hark token.
-- It cannot replace `agent-vaultd` or `agent-vault`: root owns them.
-- It cannot pair its own device, because it cannot write `devices.json`.
-- It cannot replace the desktop build that paired apps download.
-- It cannot use the saved Bitwarden refresh token.
-- The service runs in a systemd sandbox: no capabilities, a read-only system, no access to `/home`, and only its own directories to write to.
-- New versions come through the deploy from the phone (see "Deploy from the phone"). The build runs as a third user, in a sandbox.
-
-### What the single-user install does not protect
-
-In the single-user install, the broker's files and program belong to you. So every program that runs as you, an AI agent too, can change them. An agent that sets out to attack the machine can:
+The broker's files and program belong to you. So every program that runs as you, an AI agent too, can change them. An agent that sets out to attack the machine can:
 
 - Replace `agent-vaultd` or the `agent-vault` script, or put a false one earlier in `PATH`. It then gets the master password at the next unlock.
 - Edit `devices.json` to pair a device of its own, and then approve its own requests.
@@ -107,17 +90,16 @@ In the single-user install, the broker's files and program belong to you. So eve
 - Read the Bitwarden refresh token in `session.json`, and with it change or delete vault items. It cannot read them: the items stay encrypted.
 - Read the Hark token. With it, it can send prompts to your phone. It cannot answer them.
 
-Such an agent can also read your SSH keys, your cloud credentials and your browser profiles, with or without agent-vault. So the single-user install protects you from an agent that is tricked or careless, not from one that attacks. If you want the stronger separation, use the hardened install.
+Such an agent can also read your SSH keys, your cloud credentials and your browser profiles, with or without agent-vault. So agent-vault protects you from an agent that is tricked or careless, not from one that attacks.
 
 ## Limits
 
 - The broker is tested against Vaultwarden. It is not tested yet against Bitwarden's own cloud (bitwarden.com, bitwarden.eu).
 - Two-step login works with an authenticator app or with email codes. Other methods (security keys, Duo, YubiKey OTP) do not work. Turn on an authenticator app or email codes for the account.
-- The vault locks each time the broker stops: after an upgrade, a deploy, a crash, or a reboot. Run `agent-vault unlock` again.
+- The vault locks each time the broker stops: after an upgrade, a crash, or a reboot. Run `agent-vault unlock` again.
 - The session ID comes from the agent. It keeps different sessions apart, but a hostile local process can send the ID of another session. Through the HTTP API, all requests share one scope.
 - Cards and identities have no saved website. The site in the request is what the agent says. The broker cannot make sure that the agent uses the card on that site. Approve only payments that you expect.
 - After the agent has the password, the agent controls where it goes. Approve only requests that you expect.
-- In the hardened install: if an agent can use `sudo` without a password, the separation does not protect you.
 - The Windows build on GitHub keeps the compiled dependencies in a cache. A build on `main` writes the cache and a later build reads it, so code in one commit can change the app that a later commit builds, also after that commit is removed. Without the cache a build takes 21 minutes. The broker build on this machine has no such cache.
 
 ## Requirements
@@ -129,11 +111,8 @@ Such an agent can also read your SSH keys, your cloud credentials and your brows
 - `npx` (Node.js), for the Hark sign-in in the browser. Not necessary with `agent-vault hark-token --paste`.
 - A Bitwarden account, on bitwarden.com or on a server of your own (Vaultwarden).
 - The Hark app on an iPhone, or the desktop app on a Windows PC, to approve.
-- The hardened install also needs `sudo`, `git`, `jq`, `bsdtar` (libarchive) and `util-linux`. On Arch Linux, the script installs them with `pacman`. On other systems, it tells you which ones are missing.
 
 ## Install
-
-### Single-user install
 
 1. Build and install the broker. Do not use `sudo`:
 
@@ -164,7 +143,7 @@ Such an agent can also read your SSH keys, your cloud credentials and your brows
 
    This needs `npx` (Node.js). It opens hark.fyi in your browser. Sign in and approve the connection "Agent Vault". It asks only for `notifications:send`, `interactions:create` and `interactions:read`, and it expires after 90 days. The token goes to `~/.config/agent-vault/hark-token` (mode 0600). If you have no browser on that machine, `agent-vault hark-token --paste` reads a token that you paste.
 
-   Use this token, not your normal `harkctl auth login` token: it has fewer permissions, and you can revoke it alone. In the single-user install, agents can read both tokens.
+   Use this token, not your normal `harkctl auth login` token: it has fewer permissions, and you can revoke it alone. Agents that run as you can read both tokens.
 
    Hark does not let a program make or renew its own token. The broker checks the token every day, and sends a notification 7 days before it expires. To renew the token, run `agent-vault hark-token` again. To revoke it, remove "Agent Vault" from the Services list in the Hark dashboard.
 
@@ -172,42 +151,20 @@ Such an agent can also read your SSH keys, your cloud credentials and your brows
 
 The broker starts also without a Hark token and without a Bitwarden account. Then it answers `/health`, and `agent-vault login` works.
 
-### Hardened install
-
-```sh
-./install.sh --system
-```
-
-Run it as your user. The script builds the broker as you, then uses `sudo` for the rest:
-
-- It makes the system users `agent-vault` (the broker) and `agent-vault-build` (the deploy builds).
-- It installs `agent-vaultd` in `/usr/local/lib/agent-vault`, `agent-vault` in `/usr/local/bin`, and `agent-vault-deploy` in `/usr/local/sbin`.
-- The broker's files go in `/var/lib/agent-vault`, the Hark token in `/etc/agent-vault/hark-token`, and the sockets in `/run/agent-vault`. The service sets these paths.
-- It adds a sudo rule that lets your user run `agent-vault-deploy` without a password, with no arguments.
-
-Then do steps 2 to 4 of the single-user install. `agent-vault` runs each command as the user `agent-vault` through `sudo`, so it can ask for your password.
-
-The script refuses to install over the other install. Remove that one first.
-
-If you upgrade from the old design with `rbw`: the broker does not read rbw's files. Log in again with `agent-vault login`. The script tells you which old files you can delete.
-
 ### Upgrade
-
-Single-user install:
 
 ```sh
 git pull && ./install.sh
 ```
 
-Hardened install: `git pull && ./install.sh --system`, or a deploy from the phone (see "Deploy from the phone").
-
 An upgrade keeps the login, the paired devices, the history and the Hark token. The broker restarts, and the vault keys are only in its memory, so the vault is locked after each upgrade. Run `agent-vault unlock`. The script tells you this. If the broker does not answer after the restart, the script stops with an error and shows the command for the log.
+
+If you upgrade from the old design with `rbw`: the broker does not read rbw's files. Log in again with `agent-vault login`.
 
 ### Uninstall
 
 ```sh
-./install.sh --uninstall            # single-user install
-./install.sh --system --uninstall   # hardened install
+./install.sh --uninstall
 ```
 
 This stops and removes the service, `agent-vaultd` and `agent-vault`. It keeps your data, and shows where it is and the command to delete it. Linger stays on: `loginctl disable-linger` turns it off.
@@ -232,16 +189,7 @@ Install and pair a PC:
 2. On the vault machine, run `agent-vault device add "Windows PC"`. It shows a ticket (`av1.…`), valid for 10 minutes and one device.
 3. Paste the ticket into the app, and press Pair.
 
-Updates:
-
-- In the single-user install, the broker has no deploy, so it gets no new desktop builds. Download a newer release by hand.
-- In the hardened install, updates come from the broker, not from the internet:
-  - GitHub Actions builds `agent-vault.exe` for each commit that changes the app. A build takes approximately 2 minutes. It takes approximately 25 minutes when `desktop/Cargo.lock` or the Rust version changed, because the build then compiles all the dependencies again.
-  - `sudo agent-vault-deploy` gets that build for the commit it deploys, and shows its hash in the INSTALL prompt with the broker change. It waits a maximum of 5 minutes for GitHub to start the build and 60 minutes for the build to complete. Only after you approve does the broker serve the build.
-  - GitHub keeps each build for 30 days.
-  - The deploy uses only the build of the last commit. If the last commit did not change the app, GitHub has no build for it, and that deploy does not update the app, also when an earlier commit changed the app. Deploy when the last commit is one that changed the app.
-  - The broker tells the paired apps about a new build at once. The apps also check 20 seconds after start, every hour, and when you click Check for updates in the tray menu or in Settings. With Install updates automatically on (the default), they download the build over iroh when no request is open, check its SHA-256, replace themselves, and restart. Otherwise the window shows Update available with an Install button, and the tray menu shows Install update.
-  - The deploy reads the builds from GitHub with a read-only token. Save it once with `agent-vault github-token`.
+Updates: the broker serves the build in `desktop/` of its data directory to the paired apps. Nothing puts a build there yet, so download a newer release by hand.
 
 `agent-vault device list` and `agent-vault device remove <name>` manage the paired devices. A device that you remove can no longer see or answer requests from that moment.
 
@@ -261,52 +209,22 @@ To render the app's screens without a display: `cargo run --manifest-path deskto
 
 The app has no code signature, so Windows SmartScreen warns the first time you start it.
 
-## Deploy from the phone
-
-Only in the hardened install. In the single-user install, an upgrade is `git pull && ./install.sh`: without a separate user, an approval would protect nothing, because an agent that runs as you could change the broker directly.
-
-After the first install, an agent can install a new version of the broker without SSH:
-
-```sh
-sudo agent-vault-deploy
-```
-
-1. The command reads the last commit of the repository. It does not use uncommitted changes.
-2. It builds that commit as the system user `agent-vault-build`, in a sandbox. Your user cannot change the build result. The build never runs as root.
-   - The build directory is new for each deploy and is removed after it. A commit that you deny cannot change what a later commit builds.
-   - The crates download first, with network and without code from the commit. Then the build runs without network, so its build scripts cannot reach the internet or the broker.
-3. It sends a prompt: "INSTALL new agent-vault code?", with the commit, its message, the size of the change, and the binary hash.
-   - The prompt goes to the broker, through a socket in `/run/agent-vault` that only root and the vault user can reach. The broker shows it on your phone and on the paired desktops, for 14 minutes.
-   - If the broker does not answer, the prompt goes to Hark only, for 5 minutes. This needs the Hark token.
-4. Only if you approve, it installs the broker binary and restarts the service. If the new broker does not answer `/health`, it puts the previous version back.
-
-After a deploy, the vault is locked, because the broker restarted. The deploy tells you to run `agent-vault unlock`. A locked broker counts as healthy.
-
-The deploy installs only the broker binary (`agent-vaultd`). Changes to `agent-vault`, `packaging/`, `install.sh`, or `agent-vault-deploy` need `install.sh --system` over SSH. The deploy prints a list when such files changed. This keeps an agent from using a deploy to change how the service runs, or to change the command where you type your master password.
-
-A deploy with nothing to wait for takes approximately 90 seconds until the prompt: the build starts from an empty directory each time.
-
-When you approve, you approve a commit, not code you read. The commit message comes from the agent. Approve only when you expect a deploy.
-
 ## Tests
 
 ```sh
-cargo test          # the broker
-tests/deploy.sh     # the deploy script
+cargo test
 ```
 
 - `tests/behavior.rs`, `tests/security.rs` and `tests/devices.rs` do not call the code's own functions. They start the real `agent-vaultd` with a stand-in for Hark and a real Vaultwarden server, register an account on it, send the requests that an agent sends, and check what the phone showed and what the agent got. `tests/devices.rs` connects as a desktop app over iroh.
 - The tests need a Vaultwarden binary. They use `VAULTWARDEN_BIN`, or `vaultwarden` from `PATH`. On Arch Linux: `pacman -S vaultwarden`. On other systems, copy `/vaultwarden` out of the Docker image `vaultwarden/server:1.37.2-alpine`: it is a static binary that runs on any x86-64 Linux. `broker.yml` does this, with the image pinned by its digest.
 - `src/` has small tests for rules that are pure functions: which sites match, the length limits of a prompt, the check of a pairing ticket, the limit on wrong passwords.
-- `tests/deploy.sh` (10 checks) runs `agent-vault-deploy` as the root of a user namespace, against commits that attack the build. It needs an installed hardened agent-vault, user namespaces, and `python3`. Without a hardened install it skips.
-- `install.sh --prefix DIR` installs the single-user files under `DIR`, starts nothing, and shows the `systemctl` commands. Use it with `HOME` set to a test directory to test the install without your real home.
-- GitHub Actions (`broker.yml`) runs the format check, clippy, `cargo test` and shellcheck. It does not run `tests/deploy.sh`.
+- `install.sh --prefix DIR` installs the files under `DIR`, starts nothing, and shows the `systemctl` commands. Use it with `HOME` set to a test directory to test the install without your real home.
+- GitHub Actions (`broker.yml`) runs the format check, clippy, `cargo test` and shellcheck.
 
 The tests that failed before the fix that they protect, on the old design with `rbw`:
 
 - Seven of the ten tests in `tests/security.rs` at that time. The other three keep rules that the broker already obeyed.
 - Two more broker tests: one failed poll of Hark must not lose your answer, and a device that is removed during a wait gets no list.
-- Four of the checks in `tests/deploy.sh`.
 
 ## Performance
 
@@ -322,12 +240,12 @@ The broker waits for a person, so its own speed does not limit anything. Measure
 
 The rows for `/health`, `/secret` and `/change` measured `rbw` processes that no longer exist, so they are removed. One thread is enough, because an approval takes seconds.
 
-What did cost time was the build, and the build is on the path of each deploy:
+What did cost time was the build:
 
 | Build | Before | Now |
 | --- | --- | --- |
 | Broker, after a change | 153 s | 12 s |
-| Broker, clean (each deploy) | 262 s | 87 s |
+| Broker, clean | 262 s | 87 s |
 | Desktop app, after a change | 114 s | 6 s |
 | Windows app on GitHub | 411 s to 530 s | 101 s |
 | Broker checks on GitHub | (none) | 77 s |
@@ -337,7 +255,6 @@ What did cost time was the build, and the build is on the path of each deploy:
 
 - "Now" is also the old design: the broker had no vault code then. The vault code adds to the build time and the binary size.
 - The first three rows and the sizes: "Before" used link-time optimization and one codegen unit. They made the binaries smaller. They did not make a request faster: with `rbw` out of the way, the two builds answered `/health` in 0.48 ms and 0.49 ms.
-- A deploy builds the broker from an empty directory each time, for security, and still took less time than a cached build did before.
 - The Windows row: GitHub gives a private repository 2 CPUs. Of the 411 s, 295 s was link-time optimization of the app's own code, and 55 s was the cache. "Before" is five builds, and "Now" is one build. Without the cache, a build takes 1240 s to 1587 s.
 
 ## Commands
@@ -359,16 +276,14 @@ What did cost time was the build, and the build is on the path of each deploy:
 | `agent-vault device add [name]` | Show a ticket to pair the desktop app: one device, 10 minutes. |
 | `agent-vault device list` | List the paired devices. |
 | `agent-vault device remove <name>` | Remove a paired device. |
-| `agent-vault github-token` | Hardened install: save a read-only GitHub token, so that deploys can get the desktop app. |
-| `sudo agent-vault-deploy` | Hardened install: build and install the last commit after your approval. |
 
 `agent-vault setup` from the old design still works, and runs `agent-vault login`.
 
-`agent-vault` runs the `agent-vaultd` that is next to it in `~/.local/bin`, not one from `PATH`. In the hardened install, it runs `/usr/local/lib/agent-vault/agent-vaultd` as the user `agent-vault`.
+`agent-vault` runs the `agent-vaultd` that is next to it in `~/.local/bin`, not one from `PATH`.
 
 ## Settings
 
-The broker reads these environment variables. The single-user service sets none of them. The hardened service sets the paths to `/var/lib/agent-vault`, `/etc/agent-vault` and `/run/agent-vault`.
+The broker reads these environment variables. The service sets none of them.
 
 | Variable | Default | Use |
 | --- | --- | --- |
@@ -382,7 +297,6 @@ The broker reads these environment variables. The single-user service sets none 
 | `AGENT_VAULT_DATA_DIR` | `$XDG_STATE_HOME/agent-vault` (else `~/.local/state/…`) | The vault files, history, devices, the broker's key, the desktop build. |
 | `AGENT_VAULT_STATE_DIR` | `<data dir>/pending` | Password changes that are not saved. |
 | `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock` | The socket for login, unlock, lock and the other subcommands. |
-| `AGENT_VAULT_DEPLOY_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/deploy.sock` | The socket for deploy approvals (hardened install). |
 
 `agent-vaultd paths` shows the paths that the broker uses. The subcommands read the same variables as the broker. If you set `XDG_STATE_HOME` or `XDG_CONFIG_HOME` in your shell, set them also for the systemd user manager (`systemctl --user import-environment`, or `~/.config/environment.d/`), so that the service and your commands use the same files.
 

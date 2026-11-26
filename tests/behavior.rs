@@ -387,22 +387,6 @@ async fn a_login_asks_for_the_code_of_an_authenticator_app() {
 }
 
 #[tokio::test]
-async fn a_deploy_approval_reaches_the_phone_from_the_root_socket() {
-    let broker = Broker::start().await;
-
-    let answer =
-        broker.approve_deploy(json!({ "title": "INSTALL new agent-vault code?", "prompt": "Commit abc1234." })).await;
-
-    assert_eq!(answer, json!({ "status": "approved" }));
-    let prompt = broker.hark.last_prompt();
-    assert_eq!((prompt.title.as_str(), prompt.prompt.as_str()), ("INSTALL new agent-vault code?", "Commit abc1234."));
-    assert_eq!(broker.history().last().unwrap()["title"], "INSTALL new agent-vault code?");
-
-    let (status, _) = broker.post("/approve", json!({ "title": "t", "prompt": "p" })).await;
-    assert_eq!(status, 404, "agents cannot reach the deploy approval over TCP");
-}
-
-#[tokio::test]
 async fn the_mcp_tools_use_the_same_rules_and_keep_sessions_apart() {
     let broker = Broker::start().await;
     let mut mcp = broker.mcp().await;
