@@ -23,8 +23,11 @@ tokio-util = "0.7"
 url = "2.5.9"
 webauthn-rs = "0.6.2"
 
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["io-util", "rt-multi-thread"] }
+
+# No LTO: the broker waits for a person, so build time matters and run time does not. A clean
+# build takes 87 s in place of 262 s. See README.md, "Performance".
 [profile.release]
-lto = "fat"
-codegen-units = 1
 panic = "abort"
 strip = true

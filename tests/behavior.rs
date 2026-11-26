@@ -1,0 +1,395 @@
+//! What an agent and a person see from the broker today. These tests run the real binary and
+//! keep that behavior fixed while the code changes.
+
+mod common;
+
+use common::{Broker, GITHUB_ID, Phone};
+use serde_json::{Value, json};
+
+fn github() -> Value {
+    json!({ "url": "https://github.com/login", "reason": "Sign in to check Actions" })
+}
+
+#[tokio::test]
+async fn a_login_is_released_after_approval_and_the_approval_is_reused() {
+    let broker = Broker::start().await;
+
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, json!({ "name": "GitHub", "username": "hedi", "password": "github-password" }));
+
+    let prompt = broker.hark.last_prompt();
+    assert_eq!(prompt.title, "Agent wants a password");
+    assert_eq!(prompt.prompt, "github.com: GitHub (hedi). Reason: Sign in to check Actions");
+
+    let (status, _) = broker.post("/secret", github()).await;
+    assert_eq!(status, 200);
+    assert_eq!(broker.hark.prompts().len(), 1, "the approval lasts for the next request");
+
+    let history = broker.history();
+    assert_eq!(history.len(), 2);
+    assert_eq!((&history[0]["status"], &history[0]["by"]), (&json!("approved"), &json!("phone")));
+    assert_eq!(history[1]["by"], "earlier approval");
+    assert!(!broker.read("history.jsonl").contains("github-password"));
+    assert!(!broker.read("broker.log").contains("github-password"));
+}
+
+#[tokio::test]
+async fn a_denied_request_gets_nothing() {
+    let broker = Broker::start().await;
+    broker.hark.set_phone(Phone::Denies);
+
+    let (status, body) = broker.post("/secret", github()).await;
+
+    assert_eq!(status, 403);
+    assert_eq!(body, json!({ "status": "denied", "error": "The user did not approve this request." }));
+}
+
+#[tokio::test]
+async fn a_request_waits_with_202_until_the_person_answers() {
+    let broker = Broker::start_with(&[("AGENT_VAULT_WAIT_SECONDS", "1"), ("AGENT_VAULT_PROMPT_SECONDS", "30")]).await;
+    broker.hark.set_phone(Phone::Waits);
+
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!(status, 202);
+    assert_eq!(body["status"], "pending");
+
+    broker.hark.answer("approved");
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(broker.hark.prompts().len(), 1, "the same request joins the open prompt");
+}
+
+#[tokio::test]
+async fn a_failed_poll_does_not_lose_the_answer_from_the_phone() {
+    let broker = Broker::start_with(&[("AGENT_VAULT_PROMPT_SECONDS", "30"), ("AGENT_VAULT_WAIT_SECONDS", "20")]).await;
+    broker.hark.failing_polls.store(1, std::sync::atomic::Ordering::Relaxed);
+
+    let (status, body) = broker.post("/secret", github()).await;
+
+    assert_eq!(status, 200, "the person approved on the phone: {body}");
+    assert_eq!(broker.history()[0]["by"], "phone");
+}
+
+#[tokio::test]
+async fn an_unanswered_prompt_expires() {
+    let broker = Broker::start_with(&[("AGENT_VAULT_PROMPT_SECONDS", "1"), ("AGENT_VAULT_WAIT_SECONDS", "20")]).await;
+    broker.hark.set_phone(Phone::Unreachable);
+
+    let (status, body) = broker.post("/secret", github()).await;
+
+    assert_eq!(status, 403);
+    assert_eq!(body["status"], "expired");
+}
+
+#[tokio::test]
+async fn a_card_approval_is_for_one_use() {
+    let broker = Broker::start().await;
+    let request = json!({ "type": "card", "url": "https://shop.example/checkout", "reason": "Pay for order 1" });
+
+    let (status, body) = broker.post("/secret", request.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        json!({ "name": "Visa", "cardholder_name": "Hedi", "brand": "Visa", "number": "4111 1111 1111 4242",
+                "exp_month": "12", "exp_year": "2030", "code": "123" })
+    );
+    let prompt = broker.hark.last_prompt();
+    assert_eq!(prompt.title, "Agent wants a card (one use)");
+    assert_eq!(prompt.prompt, "shop.example: card Visa (Visa •••• 4242). Reason: Pay for order 1");
+    assert!(!prompt.prompt.contains("4111"));
+
+    let (status, _) = broker.post("/secret", request).await;
+    assert_eq!(status, 200);
+    assert_eq!(broker.hark.prompts().len(), 2, "each use of a card needs a new approval");
+}
+
+#[tokio::test]
+async fn an_identity_never_includes_id_numbers() {
+    let broker = Broker::start().await;
+    let request = json!({ "type": "identity", "url": "https://shop.example", "reason": "Fill the address" });
+
+    let (status, body) = broker.post("/secret", request).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(body["first_name"], "Hedi");
+    assert_eq!(body["address1"], "1 Main St");
+    for hidden in ["ssn", "passport_number", "license_number"] {
+        assert!(body.get(hidden).is_none(), "{hidden} must not be released");
+    }
+    assert_eq!(broker.hark.last_prompt().prompt, "shop.example: identity Me. Reason: Fill the address");
+}
+
+#[tokio::test]
+async fn requests_that_match_nothing_or_too_much_say_so() {
+    let broker = Broker::start().await;
+
+    let (status, _) = broker.post("/secret", json!({ "url": "https://unknown.example", "reason": "x" })).await;
+    assert_eq!(status, 404);
+
+    let (status, body) = broker
+        .post("/secret", json!({ "type": "card", "name": "Amex", "url": "https://shop.example", "reason": "x" }))
+        .await;
+    assert_eq!(status, 404);
+    assert_eq!(body["available"], json!(["Visa"]));
+
+    let mut vault = broker.vault();
+    let mut second = vault[0].clone();
+    second["id"] = "55555555-5555-4555-8555-555555555555".into();
+    second["data"]["username"] = "work".into();
+    vault.as_array_mut().unwrap().push(second);
+    broker.set_vault(&vault);
+
+    let (status, _) = broker.post("/secret", github()).await;
+    assert_eq!(status, 409, "two logins match the site");
+    let mut with_user = github();
+    with_user["user"] = "work".into();
+    let (status, body) = broker.post("/secret", with_user).await;
+    assert_eq!((status, &body["username"]), (200, &json!("work")));
+
+    assert!(broker.hark.prompts().len() == 1, "only the request that found one item asked the person");
+}
+
+#[tokio::test]
+async fn bad_requests_and_a_locked_vault_are_refused_without_a_prompt() {
+    let broker = Broker::start().await;
+
+    for body in [
+        json!({ "reason": "no url" }),
+        json!({ "url": "https://github.com" }),
+        json!({ "url": "https://github.com", "type": "note", "reason": "x" }),
+    ] {
+        let (status, _) = broker.post("/secret", body).await;
+        assert_eq!(status, 400);
+    }
+    let (status, _) = broker.post("/secret", json!({ "url": "https://github.com", "reason": "x".repeat(5000) })).await;
+    assert_eq!(status, 413, "a body over 4 KiB is refused");
+
+    broker.lock_vault();
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!(status, 503);
+    assert!(body["error"].as_str().unwrap().contains("agent-vault unlock"));
+
+    assert!(broker.hark.prompts().is_empty());
+}
+
+#[tokio::test]
+async fn web_pages_and_foreign_hosts_are_refused() {
+    let broker = Broker::start().await;
+
+    assert_eq!(broker.post_with_headers("/secret", &[("Origin", "https://evil.example")], github()).await, 403);
+    assert_eq!(broker.post_with_headers("/secret", &[("Host", "evil.example")], github()).await, 403);
+    assert_eq!(broker.post_with_headers("/mcp", &[("Origin", "https://evil.example")], json!({})).await, 403);
+    assert!(broker.hark.prompts().is_empty());
+}
+
+#[tokio::test]
+async fn revoke_removes_the_approvals() {
+    let broker = Broker::start().await;
+    broker.post("/secret", github()).await;
+
+    let (status, body) = broker.post("/revoke", json!({})).await;
+    assert_eq!((status, body), (200, json!({ "ok": true })));
+
+    broker.post("/secret", github()).await;
+    assert_eq!(broker.hark.prompts().len(), 2);
+}
+
+#[tokio::test]
+async fn a_password_change_is_saved_only_after_confirm() {
+    let broker = Broker::start().await;
+
+    let (status, started) =
+        broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate", "length": 32 })).await;
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(started["old_password"], "github-password");
+    let new_password = started["new_password"].as_str().unwrap().to_owned();
+    assert_eq!(new_password.len(), 32);
+    assert_eq!((&started["name"], &started["username"]), (&json!("GitHub"), &json!("hedi")));
+    assert_eq!(broker.hark.last_prompt().title, "Agent wants to CHANGE a password");
+    assert_eq!(broker.hark.last_prompt().prompt, "github.com: GitHub (hedi). Reason: Rotate");
+
+    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], "github-password", "nothing is saved yet");
+    let pending = broker.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!((&pending[0]["status"], &pending[0]["op"]), (&json!("pending"), &json!("change")));
+    assert_eq!(pending[0]["new_password"], new_password.as_str());
+
+    let (status, _) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Again" })).await;
+    assert_eq!(status, 409, "one open change for an item at a time");
+
+    let (status, body) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
+    assert_eq!((status, body), (200, json!({ "ok": true, "saved": true })));
+    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], new_password.as_str());
+    assert!(broker.pending().is_empty());
+
+    let (status, _) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
+    assert_eq!(status, 404, "a write_id works one time");
+    assert!(!broker.read("broker.log").contains(&new_password));
+}
+
+#[tokio::test]
+async fn a_cancelled_change_is_kept_for_the_person_and_not_saved() {
+    let broker = Broker::start().await;
+    let (_, started) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
+
+    let (status, body) = broker.post("/cancel", json!({ "write_id": started["write_id"] })).await;
+
+    assert_eq!((status, body), (200, json!({ "ok": true, "saved": false })));
+    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], "github-password");
+    assert_eq!(broker.pending()[0]["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_change_is_refused_when_the_item_changed_in_the_vault() {
+    let broker = Broker::start().await;
+    let (_, started) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
+    let mut vault = broker.vault();
+    vault[0]["data"]["password"] = "changed-by-the-person".into();
+    broker.set_vault(&vault);
+
+    let (status, body) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
+
+    assert_eq!(status, 502);
+    assert_eq!(body["saved"], false);
+    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], "changed-by-the-person");
+    assert_eq!(broker.pending()[0]["status"], "save_failed");
+    let notifications = broker.hark.notifications.lock().unwrap().clone();
+    assert_eq!(notifications.len(), 1);
+    assert!(notifications[0].contains("agent-vault pending") && !notifications[0].contains("github-password"));
+}
+
+#[tokio::test]
+async fn a_change_is_refused_for_notes_that_rbw_would_alter() {
+    let broker = Broker::start().await;
+    let mut vault = broker.vault();
+    vault[0]["notes"] = "# recovery codes\n1234".into();
+    broker.set_vault(&vault);
+
+    let (status, _) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
+
+    assert_eq!(status, 409);
+    assert!(broker.hark.prompts().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_login_is_saved_after_confirm() {
+    let broker = Broker::start().await;
+    let request = json!({ "url": "https://new.example/signup?x=1", "user": "me@example.com", "reason": "Sign up", "symbols": false });
+
+    let (status, started) = broker.post("/create", request.clone()).await;
+    assert_eq!(status, 200, "{started}");
+    let password = started["password"].as_str().unwrap();
+    assert!(password.len() == 24 && password.chars().all(char::is_alphanumeric));
+    assert_eq!(broker.hark.last_prompt().title, "Agent wants to SAVE a new login");
+    assert_eq!(
+        broker.hark.last_prompt().prompt,
+        "new.example: new login new.example (me@example.com). Reason: Sign up"
+    );
+
+    let (status, _) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
+    assert_eq!(status, 200);
+    let vault = broker.vault();
+    let saved = vault.as_array().unwrap().last().unwrap();
+    assert_eq!((&saved["name"], &saved["data"]["username"]), (&json!("new.example"), &json!("me@example.com")));
+    assert_eq!(saved["data"]["password"], password);
+    assert_eq!(saved["data"]["uris"][0]["uri"], "https://new.example");
+
+    let (status, _) = broker.post("/create", request).await;
+    assert_eq!(status, 409, "the login now exists");
+    let (status, _) = broker.post("/create", json!({ "url": "https://new.example", "reason": "no user" })).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_change_is_reported_after_a_restart() {
+    let mut broker = Broker::start().await;
+    let (_, started) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
+    assert_eq!(broker.pending()[0]["status"], "pending");
+
+    broker.restart().await;
+
+    for _ in 0..100 {
+        if !broker.hark.notifications.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let notifications = broker.hark.notifications.lock().unwrap().clone();
+    assert_eq!(notifications.len(), 1, "the person is told about the interrupted change");
+    assert!(notifications[0].contains("github.com") && notifications[0].contains("agent-vault pending"));
+    assert_eq!(broker.pending()[0]["status"], "interrupted");
+    assert_eq!(broker.pending()[0]["new_password"], started["new_password"], "the new password is not lost");
+    let (status, _) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
+    assert_eq!(status, 404, "a change does not survive a restart as confirmable");
+    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], "github-password");
+}
+
+#[tokio::test]
+async fn a_deploy_approval_reaches_the_phone_from_the_root_socket() {
+    let broker = Broker::start().await;
+
+    let answer =
+        broker.approve_deploy(json!({ "title": "INSTALL new agent-vault code?", "prompt": "Commit abc1234." })).await;
+
+    assert_eq!(answer, json!({ "status": "approved" }));
+    let prompt = broker.hark.last_prompt();
+    assert_eq!((prompt.title.as_str(), prompt.prompt.as_str()), ("INSTALL new agent-vault code?", "Commit abc1234."));
+    assert_eq!(broker.history().last().unwrap()["title"], "INSTALL new agent-vault code?");
+
+    let (status, _) = broker.post("/approve", json!({ "title": "t", "prompt": "p" })).await;
+    assert_eq!(status, 404, "agents cannot reach the deploy approval over TCP");
+}
+
+#[tokio::test]
+async fn the_mcp_tools_use_the_same_rules_and_keep_sessions_apart() {
+    let broker = Broker::start().await;
+    let mut mcp = broker.mcp().await;
+
+    assert_eq!(
+        mcp.tools().await,
+        [
+            "cancel_write",
+            "change_password",
+            "confirm_write",
+            "get_card",
+            "get_identity",
+            "get_login",
+            "revoke_approvals",
+            "save_new_login",
+            "status"
+        ]
+    );
+    assert_eq!(mcp.call("status", json!({}), None).await, json!({ "ok": true, "unlocked": true }));
+
+    let login = mcp.call("get_login", github(), Some("ses_aaaa1111")).await;
+    assert_eq!(login, json!({ "name": "GitHub", "username": "hedi", "password": "github-password", "ok": true }));
+    assert_eq!(
+        broker.hark.last_prompt().prompt,
+        "[session …1111] github.com: GitHub (hedi). Reason: Sign in to check Actions"
+    );
+
+    mcp.call("get_login", github(), Some("ses_aaaa1111")).await;
+    assert_eq!(broker.hark.prompts().len(), 1, "the same session reuses its approval");
+    mcp.call("get_login", github(), Some("ses_bbbb2222")).await;
+    assert_eq!(broker.hark.prompts().len(), 2, "another session must ask again");
+
+    let started = mcp
+        .call("change_password", json!({ "url": "https://github.com", "reason": "Rotate" }), Some("ses_aaaa1111"))
+        .await;
+    assert_eq!(started["ok"], true, "{started}");
+    let stolen = mcp.call("confirm_write", json!({ "write_id": started["write_id"] }), Some("ses_bbbb2222")).await;
+    assert_eq!(
+        (&stolen["ok"], &stolen["status"]),
+        (&json!(false), &json!(404)),
+        "only the session that started a change confirms it"
+    );
+    let saved = mcp.call("confirm_write", json!({ "write_id": started["write_id"] }), Some("ses_aaaa1111")).await;
+    assert_eq!(saved, json!({ "ok": true, "saved": true }));
+
+    broker.hark.set_phone(Phone::Denies);
+    let denied =
+        mcp.call("get_card", json!({ "url": "https://shop.example", "reason": "Pay" }), Some("ses_aaaa1111")).await;
+    assert_eq!((&denied["ok"], &denied["status"]), (&json!(false), &json!(403)));
+    assert!(denied.get("number").is_none());
+}
