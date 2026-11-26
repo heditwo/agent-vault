@@ -3,7 +3,7 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -58,11 +58,12 @@ struct Config {
     broker: EndpointId,
 }
 
+/// Where the app keeps its key, its broker and its settings.
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let base = set("APPDATA")
+        .or_else(|| set("XDG_CONFIG_HOME"))
+        .or_else(|| set("HOME").map(|home| home.join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("agent-vault")
 }
@@ -76,23 +77,35 @@ fn save_config(config: &Config) -> Result<(), String> {
     fs::write(dir().join("config.json"), serde_json::to_string_pretty(config).unwrap()).map_err(|e| e.to_string())
 }
 
+/// Lets only this user read the file. On Windows, `%AppData%` already gives that.
+fn make_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let _ = path;
+    Ok(())
+}
+
+/// The key that proves this device to the broker. A program that can read it can approve
+/// requests as this device.
 fn device_key() -> Result<SecretKey, String> {
     let path = dir().join("device.key");
     if let Ok(bytes) = fs::read(&path)
         && let Ok(bytes) = <[u8; 32]>::try_from(bytes.as_slice())
     {
+        // An older version made this file readable for all users on Linux.
+        let _ = make_private(&path);
         return Ok(SecretKey::from_bytes(&bytes));
     }
     let key = SecretKey::generate();
     fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    // An empty file first, so the key is never in a file that other users can read.
+    fs::write(&path, []).and_then(|()| make_private(&path)).map_err(|e| e.to_string())?;
     fs::write(&path, key.to_bytes()).map_err(|e| e.to_string())?;
     Ok(key)
 }
 
 fn device_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "This computer".into())
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "This computer".into())
 }
 
 pub type Publish = Box<dyn Fn(Snapshot) + Send + 'static>;
@@ -135,7 +148,7 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
         Err(e) => return net.show(|s| s.link = Link::Offline(format!("Network setup failed: {e}"))),
     };
 
-    let (updates, mut update_rx) = mpsc::unbounded_channel::<Result<(Vec<Item>, Option<String>), String>>();
+    let (updates, mut update_rx) = mpsc::unbounded_channel::<Polled>();
     let mut connection: Option<Connection> = None;
     let mut retry = tokio::time::Instant::now();
     let mut update_check = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -285,10 +298,19 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
     }
 }
 
-async fn poll(connection: Connection, updates: mpsc::UnboundedSender<Result<(Vec<Item>, Option<String>), String>>) {
+/// One answer of the long poll: the open requests and the commit of the build that the broker
+/// serves, or why the connection is lost.
+type Polled = Result<(Vec<Item>, Option<String>), String>;
+
+async fn poll(connection: Connection, updates: mpsc::UnboundedSender<Polled>) {
     let mut since = 0u64;
     loop {
-        let answer = match tokio::time::timeout(Duration::from_secs(35), call(&connection, &Request::Pending { since, wait: 25 })).await {
+        let answer = match tokio::time::timeout(
+            Duration::from_secs(35),
+            call(&connection, &Request::Pending { since, wait: 25 }),
+        )
+        .await
+        {
             Ok(answer) => answer,
             Err(_) => Err("The vault stopped answering.".into()),
         };

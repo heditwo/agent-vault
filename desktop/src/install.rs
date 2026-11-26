@@ -81,7 +81,14 @@ mod windows_install {
     fn set_string(key: PCWSTR, name: PCWSTR, value: &str) {
         let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
         unsafe {
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ.0, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
+            let _ = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                REG_SZ.0,
+                Some(wide.as_ptr().cast()),
+                (wide.len() * 2) as u32,
+            );
         }
     }
 
@@ -184,13 +191,17 @@ mod windows_install {
         use windows::Win32::{
             Foundation::{HWND, LPARAM, WPARAM},
             System::LibraryLoader::GetModuleHandleW,
-            UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SendMessageW, WM_SETICON},
+            UI::WindowsAndMessaging::{
+                ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SendMessageW, WM_SETICON,
+            },
         };
         let hwnd = HWND(hwnd as *mut _);
         unsafe {
             let Ok(module) = GetModuleHandleW(None) else { return };
             for (kind, size) in [(ICON_BIG, 32), (ICON_SMALL, 16)] {
-                if let Ok(icon) = LoadImageW(Some(module.into()), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
+                if let Ok(icon) =
+                    LoadImageW(Some(module.into()), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+                {
                     SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
                 }
             }

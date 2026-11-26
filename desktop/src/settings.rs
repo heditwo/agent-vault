@@ -18,7 +18,14 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { always_on_top: false, corner_card: true, notifications: false, hotkey: true, start_with_windows: true, auto_update: true }
+        Settings {
+            always_on_top: false,
+            corner_card: true,
+            notifications: false,
+            hotkey: true,
+            start_with_windows: true,
+            auto_update: true,
+        }
     }
 }
 
@@ -38,6 +45,7 @@ impl Settings {
 
     pub fn save(&self) {
         let _ = fs::create_dir_all(crate::net::dir());
-        let _ = fs::write(crate::net::dir().join("settings.json"), serde_json::to_string_pretty(self).unwrap_or_default());
+        let _ =
+            fs::write(crate::net::dir().join("settings.json"), serde_json::to_string_pretty(self).unwrap_or_default());
     }
 }

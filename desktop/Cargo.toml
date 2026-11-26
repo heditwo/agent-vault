@@ -35,9 +35,9 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
 
+# No LTO: the app draws a small window a few times a minute, so build time matters and run
+# time does not. A build after a source change takes 6 s in place of 114 s.
 [profile.release]
-lto = "thin"
-codegen-units = 1
 strip = true
 
 [build-dependencies]
