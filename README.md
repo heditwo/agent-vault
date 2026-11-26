@@ -59,9 +59,9 @@ The broker runs as you, as a systemd user service. You need no root, and no othe
 ### What holds
 
 - The vault keys are only in the broker's memory. Other processes of the same user cannot read that memory: the broker sets `PR_SET_DUMPABLE=0`, so `/proc/PID/mem`, ptrace, gdb and core dumps are refused. A test checks `/proc/PID/mem`.
-- No file is enough to read the vault. The files on disk have the items as Bitwarden encrypts them, and the vault key encrypted with a key that only the master password gives. No file has the master password, a key that is not encrypted, or a decrypted item. A test checks this.
+- No file has the master password, a key that is not encrypted, or a decrypted item. A test checks this. The files on disk have the items as Bitwarden encrypts them, and the vault key encrypted with a key that only the master password gives. So the files are as safe as your master password is hard to guess: see "What it does not protect".
 - The master password goes only to the control socket (mode 0600, in a directory with mode 0700). It never goes to the HTTP API, an argument, or an environment variable.
-- After 5 wrong master passwords, each attempt must wait: 30 seconds, then twice as long each time, to a maximum of 10 minutes. The terminal and the paired desktops share this limit.
+- After 5 wrong master passwords, each attempt must wait: 30 seconds, then twice as long each time, to a maximum of 10 minutes. The terminal and the paired desktops share this limit. The limit is in the broker's memory, so it starts again when the broker starts again.
 - An agent has no other program to ask for a password. There is no `rbw-agent`, and the broker gives nothing without an approval.
 - Only a person can answer a Hark prompt. On a desktop, only a paired device can approve. The HTTP API and the MCP tools have no way to approve.
 - Each prompt starts with the agent that asks, for example `[diamondcatz …4f2a]`: the project folder and the end of the OpenCode session ID.
@@ -88,7 +88,10 @@ The broker's files and program belong to you. So every program that runs as you,
 - Edit `devices.json` to pair a device of its own, and then approve its own requests.
 - Replace the desktop build in the data directory. Paired apps download it, and with automatic updates on, they install it and run it.
 - Read the Bitwarden refresh token in `session.json`, and with it change or delete vault items. It cannot read them: the items stay encrypted.
+- Guess your master password with no limit. `session.json` has the vault key, encrypted with a key that the master password gives. An agent can copy the file and try passwords on its own, where the broker's limit on wrong passwords does not apply. A long master password that is not a known phrase is the only protection.
+- Start the broker again to remove the limit on wrong passwords, and then try passwords through the control socket.
 - Read the Hark token. With it, it can send prompts to your phone. It cannot answer them.
+- Replace the Hark token with the token of another Hark account, and tell the broker to read it. The prompts then go to the phone of that account, and that person can approve.
 - Read the GitHub token. With it, it can read the private repository: the code, its history, and the releases.
 
 New desktop builds also come without your approval:
@@ -255,34 +258,48 @@ The tests that failed before the fix that they protect, on the old design with `
 
 ## Performance
 
-All numbers here are from the old design, when the broker started `rbw` for each request. The broker now reads the vault in its own memory, so the request times are not valid any more. They must be measured again.
-
-The broker waits for a person, so its own speed does not limit anything. Measured on the installed broker of the old design (median of 25 requests):
+The broker waits for a person, so its own speed does not limit anything. Measured on the installed release build, with a test account of 6 items on a local Vaultwarden (median of 200 requests):
 
 | Request | Time | What the time is |
 | --- | --- | --- |
-| Unknown route | 0.1 ms | The broker alone. |
-| Almost idle | 4 s of CPU in 1.9 hours, 25 MB | One thread. The time includes the start and 180 test requests. |
-| Desktop update download, 15.5 MB | 0.35 s | Read the file and send it over iroh, on one machine. |
+| Unknown route | 0.15 ms | The broker alone. |
+| `/health` | 0.15 ms | Reads the state in memory. |
+| `/secret`, no login matches | 0.16 ms | Decrypts the websites of each login to compare them. |
+| `/secret`, no card matches | 0.16 ms | Decrypts the name of each card. |
+| `agent-vault unlock` | 15 ms | The key derivation: PBKDF2 with 100 000 iterations, the lowest that the server accepts. |
+| `agent-vault lock` | 3 ms | |
+| Memory | 23 MB | Two threads: the second runs the key derivation. |
 
-The rows for `/health`, `/secret` and `/change` measured `rbw` processes that no longer exist, so they are removed. One thread is enough, because an approval takes seconds.
+- The old design started an `rbw` process for each step, so a lookup took 39 ms to 45 ms and `/health` took 1 ms. The broker now reads the vault in its own memory.
+- A lookup decrypts the websites of each login, so its time grows with the number of logins. It is not measured with a large vault. An approval takes seconds, so this has much room.
+- An account with the default 600 000 iterations takes approximately six times as long to unlock. That is not measured.
+- A password change and a sync talk to the Bitwarden server, so the network sets their time. They are not measured.
 
-What did cost time was the build:
+The build:
 
-| Build | Before | Now |
-| --- | --- | --- |
-| Broker, after a change | 153 s | 12 s |
-| Broker, clean | 262 s | 87 s |
-| Desktop app, after a change | 114 s | 6 s |
-| Windows app on GitHub | 411 s to 530 s | 101 s |
-| Broker checks on GitHub | (none) | 77 s |
-| Broker binary | 15.2 MB | 20.9 MB |
-| Broker memory | 20 MB | 25 MB |
-| Desktop binary (Linux build) | 46.0 MB | 51.2 MB |
+| Build | Time or size |
+| --- | --- |
+| Broker, clean, release | 103 s |
+| Broker, after a change, release | 19 s |
+| Broker binary | 23.6 MB |
+| The tests, after the build | 20 s to 40 s |
 
-- "Now" is also the old design: the broker had no vault code then. The vault code adds to the build time and the binary size.
-- The first three rows and the sizes: "Before" used link-time optimization and one codegen unit. They made the binaries smaller. They did not make a request faster: with `rbw` out of the way, the two builds answered `/health` in 0.48 ms and 0.49 ms.
-- The Windows row: GitHub gives a private repository 2 CPUs. Of the 411 s, 295 s was link-time optimization of the app's own code, and 55 s was the cache. "Before" is five builds, and "Now" is one build. Without the cache, a build takes 1240 s to 1587 s.
+These are for the broker with the vault inside. Before the vault moved in, a clean build took 87 s and the binary was 20.9 MB.
+
+The release profile has no link-time optimization. With it and one codegen unit, a clean build took 262 s and a build after a change took 153 s, for a binary of 15.2 MB. It did not make a request faster: the two builds answered `/health` in 0.48 ms and 0.49 ms.
+
+These numbers are from before the vault moved into the broker, and are not measured again:
+
+| Build | Time or size |
+| --- | --- |
+| Desktop app, after a change | 6 s (114 s with link-time optimization) |
+| Desktop binary (Linux build) | 51.2 MB |
+| Windows app on GitHub, with the cache | 101 s |
+| Windows app on GitHub, without the cache | 1240 s to 1587 s |
+| Broker checks on GitHub | 77 s |
+| Desktop update download, 15.5 MB, over iroh on one machine | 0.35 s |
+
+GitHub gives a private repository 2 CPUs, which is why the build without the cache is slow.
 
 ## Commands
 
