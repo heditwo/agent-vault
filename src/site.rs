@@ -3,7 +3,7 @@
 use url::Url;
 
 pub struct Site {
-    /// The URL as `rbw` gets it, to find the logins saved for it.
+    /// The URL as the agent sent it, with `https://` before a bare host name.
     pub url: String,
     /// Lower case, without a trailing dot.
     pub host: String,

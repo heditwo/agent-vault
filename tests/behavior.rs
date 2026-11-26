@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Broker, GITHUB_ID, Phone};
+use common::{Broker, Phone};
 use serde_json::{Value, json};
 
 fn github() -> Value {
@@ -133,12 +133,8 @@ async fn requests_that_match_nothing_or_too_much_say_so() {
     assert_eq!(status, 404);
     assert_eq!(body["available"], json!(["Visa"]));
 
-    let mut vault = broker.vault();
-    let mut second = vault[0].clone();
-    second["id"] = "55555555-5555-4555-8555-555555555555".into();
-    second["data"]["username"] = "work".into();
-    vault.as_array_mut().unwrap().push(second);
-    broker.set_vault(&vault);
+    broker.account.add_login("GitHub", "work", "work-password", "https://github.com").await;
+    broker.sync().await;
 
     let (status, _) = broker.post("/secret", github()).await;
     assert_eq!(status, 409, "two logins match the site");
@@ -165,7 +161,7 @@ async fn bad_requests_and_a_locked_vault_are_refused_without_a_prompt() {
     let (status, _) = broker.post("/secret", json!({ "url": "https://github.com", "reason": "x".repeat(5000) })).await;
     assert_eq!(status, 413, "a body over 4 KiB is refused");
 
-    broker.lock_vault();
+    broker.lock().await;
     let (status, body) = broker.post("/secret", github()).await;
     assert_eq!(status, 503);
     assert!(body["error"].as_str().unwrap().contains("agent-vault unlock"));
@@ -209,7 +205,7 @@ async fn a_password_change_is_saved_only_after_confirm() {
     assert_eq!(broker.hark.last_prompt().title, "Agent wants to CHANGE a password");
     assert_eq!(broker.hark.last_prompt().prompt, "github.com: GitHub (hedi). Reason: Rotate");
 
-    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], "github-password", "nothing is saved yet");
+    assert_eq!(broker.item("GitHub").await["data"]["password"], "github-password", "nothing is saved yet");
     let pending = broker.pending();
     assert_eq!(pending.len(), 1);
     assert_eq!((&pending[0]["status"], &pending[0]["op"]), (&json!("pending"), &json!("change")));
@@ -220,7 +216,7 @@ async fn a_password_change_is_saved_only_after_confirm() {
 
     let (status, body) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
     assert_eq!((status, body), (200, json!({ "ok": true, "saved": true })));
-    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], new_password.as_str());
+    assert_eq!(broker.item("GitHub").await["data"]["password"], new_password.as_str());
     assert!(broker.pending().is_empty());
 
     let (status, _) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
@@ -236,7 +232,7 @@ async fn a_cancelled_change_is_kept_for_the_person_and_not_saved() {
     let (status, body) = broker.post("/cancel", json!({ "write_id": started["write_id"] })).await;
 
     assert_eq!((status, body), (200, json!({ "ok": true, "saved": false })));
-    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], "github-password");
+    assert_eq!(broker.item("GitHub").await["data"]["password"], "github-password");
     assert_eq!(broker.pending()[0]["status"], "cancelled");
 }
 
@@ -244,15 +240,14 @@ async fn a_cancelled_change_is_kept_for_the_person_and_not_saved() {
 async fn a_change_is_refused_when_the_item_changed_in_the_vault() {
     let broker = Broker::start().await;
     let (_, started) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
-    let mut vault = broker.vault();
-    vault[0]["data"]["password"] = "changed-by-the-person".into();
-    broker.set_vault(&vault);
+    let id = broker.item("GitHub").await["id"].as_str().unwrap().to_owned();
+    broker.account.change_password(&id, "changed-by-the-person").await;
 
     let (status, body) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
 
     assert_eq!(status, 502);
     assert_eq!(body["saved"], false);
-    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], "changed-by-the-person");
+    assert_eq!(broker.item("GitHub").await["data"]["password"], "changed-by-the-person", "nothing was saved");
     assert_eq!(broker.pending()[0]["status"], "save_failed");
     let notifications = broker.hark.notifications.lock().unwrap().clone();
     assert_eq!(notifications.len(), 1);
@@ -260,16 +255,49 @@ async fn a_change_is_refused_when_the_item_changed_in_the_vault() {
 }
 
 #[tokio::test]
-async fn a_change_is_refused_for_notes_that_rbw_would_alter() {
+async fn a_password_change_keeps_the_notes_exactly_and_the_old_password_in_the_history() {
     let broker = Broker::start().await;
-    let mut vault = broker.vault();
-    vault[0]["notes"] = "# recovery codes\n1234".into();
-    broker.set_vault(&vault);
+    let notes = "\n# recovery codes\r\n1234 5678\r\n\n#last line ";
+    let id = broker.item("GitHub").await["id"].as_str().unwrap().to_owned();
+    broker.account.set_notes(&id, notes).await;
+    broker.sync().await;
 
-    let (status, _) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
+    let (status, started) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
+    assert_eq!(status, 200, "{started}");
+    let (status, body) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
+    assert_eq!(status, 200, "{body}");
 
-    assert_eq!(status, 409);
-    assert!(broker.hark.prompts().is_empty());
+    let saved = broker.item("GitHub").await;
+    assert_eq!(saved["data"]["password"], started["new_password"]);
+    assert_eq!(saved["notes"].as_str().map(str::as_bytes), Some(notes.as_bytes()), "the notes did not change");
+    assert_eq!(saved["history"][0], "github-password", "the old password is first in the history");
+    assert_eq!(saved["data"]["username"], "hedi");
+    assert_eq!(saved["data"]["uris"][0]["uri"], "https://github.com");
+}
+
+#[tokio::test]
+async fn items_of_an_organization_and_items_with_their_own_key_are_released_and_changed() {
+    let mut broker = Broker::start().await;
+    broker.account.add_organization_login("Shop", "family", "shop-password", "https://shop.example").await;
+    broker.account.add_login_with_own_key("Forum", "hedi", "forum-password", "https://forum.example").await;
+    broker.sync().await;
+
+    for (name, site, user, password) in [
+        ("Shop", "https://shop.example", "family", "shop-password"),
+        ("Forum", "https://forum.example", "hedi", "forum-password"),
+    ] {
+        let (status, body) = broker.post("/secret", json!({ "url": site, "reason": "Sign in" })).await;
+        assert_eq!((status, &body["password"]), (200, &json!(password)), "{name}: {body}");
+
+        let (status, started) = broker.post("/change", json!({ "url": site, "reason": "Rotate" })).await;
+        assert_eq!(status, 200, "{name}: {started}");
+        let (status, body) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
+        assert_eq!(status, 200, "{name}: {body}");
+        let saved = broker.item(name).await;
+        assert_eq!(saved["data"]["password"], started["new_password"], "{name}");
+        assert_eq!(saved["data"]["username"], user, "{name}: the other values still decrypt");
+        assert_eq!(saved["history"][0], password, "{name}");
+    }
 }
 
 #[tokio::test]
@@ -289,11 +317,10 @@ async fn a_new_login_is_saved_after_confirm() {
 
     let (status, _) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
     assert_eq!(status, 200);
-    let vault = broker.vault();
-    let saved = vault.as_array().unwrap().last().unwrap();
-    assert_eq!((&saved["name"], &saved["data"]["username"]), (&json!("new.example"), &json!("me@example.com")));
+    let saved = broker.item("new.example").await;
+    assert_eq!(saved["data"]["username"], "me@example.com");
     assert_eq!(saved["data"]["password"], password);
-    assert_eq!(saved["data"]["uris"][0]["uri"], "https://new.example");
+    assert_eq!(saved["data"]["uris"], json!([{ "uri": "https://new.example", "match_type": null }]));
 
     let (status, _) = broker.post("/create", request).await;
     assert_eq!(status, 409, "the login now exists");
@@ -322,7 +349,38 @@ async fn an_unconfirmed_change_is_reported_after_a_restart() {
     assert_eq!(broker.pending()[0]["new_password"], started["new_password"], "the new password is not lost");
     let (status, _) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
     assert_eq!(status, 404, "a change does not survive a restart as confirmable");
-    assert_eq!(broker.vault_item(GITHUB_ID)["data"]["password"], "github-password");
+    assert_eq!(broker.item("GitHub").await["data"]["password"], "github-password");
+
+    broker.unlock().await;
+    let (status, started) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
+    assert_eq!(status, 200, "{started}");
+    let (status, body) = broker.post("/confirm", json!({ "write_id": started["write_id"] })).await;
+    assert_eq!(status, 200, "the saved login still works after the restart: {body}");
+    assert_eq!(broker.item("GitHub").await["data"]["password"], started["new_password"]);
+}
+
+#[tokio::test]
+async fn a_login_asks_for_the_code_of_an_authenticator_app() {
+    const SECRET: &str = "KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TF";
+    let broker = Broker::start_logged_out().await;
+    broker.account.enable_authenticator(SECRET).await;
+    let code = {
+        let secret = totp_rs::Secret::Encoded(SECRET.into()).to_bytes().unwrap();
+        totp_rs::TOTP::new_unchecked(totp_rs::Algorithm::SHA1, 6, 1, 30, secret).generate_current().unwrap()
+    };
+    let account = &broker.account;
+    let login = ["login", &account.server, "--email", &account.email, "--password-stdin"];
+
+    let refused = broker.run(&login, &format!("{}\n000000\n", account.password)).await;
+    assert!(!refused.success, "a wrong code does not log in");
+    assert!(refused.stderr.contains("authenticator app"), "the person is asked for the code: {}", refused.stderr);
+    assert_eq!(broker.health().await["state"], "logged_out");
+
+    let run = broker.run(&login, &format!("{}\n{code}\n", account.password)).await;
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(broker.health().await["state"], "unlocked");
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!((status, &body["password"]), (200, &json!("github-password")));
 }
 
 #[tokio::test]
@@ -360,7 +418,7 @@ async fn the_mcp_tools_use_the_same_rules_and_keep_sessions_apart() {
             "status"
         ]
     );
-    assert_eq!(mcp.call("status", json!({}), None).await, json!({ "ok": true, "unlocked": true }));
+    assert_eq!(mcp.call("status", json!({}), None).await, json!({ "ok": true, "unlocked": true, "state": "unlocked" }));
 
     let login = mcp.call("get_login", github(), Some("ses_aaaa1111")).await;
     assert_eq!(login, json!({ "name": "GitHub", "username": "hedi", "password": "github-password", "ok": true }));

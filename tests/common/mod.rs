@@ -1,7 +1,9 @@
-//! Starts the real broker binary against a fake Hark server and a fake `rbw`, so tests see what
-//! a person would see on the phone and what an agent gets back.
+//! Starts the real broker binary against a fake Hark server and a real Vaultwarden server, so
+//! tests see what a person would see on the phone and what an agent gets back.
 
 #![allow(dead_code)]
+
+mod vaultwarden;
 
 use std::{
     path::{Path, PathBuf},
@@ -19,31 +21,22 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
+pub use vaultwarden::{Account, Server};
 
-pub const GITHUB_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub const BANK_ID: &str = "22222222-2222-4222-8222-222222222222";
-pub const MAIL_ID: &str = "66666666-6666-4666-8666-666666666666";
+/// The one-time code secret of the "Mail" login.
+pub const MAIL_TOTP: &str = "otpauth://totp/Mail:hedi?secret=JBSWY3DPEHPK3PXP&issuer=Mail";
 
-pub fn sample_vault() -> Value {
-    json!([
-        { "id": GITHUB_ID, "name": "GitHub", "type": "Login", "notes": null,
-          "data": { "username": "hedi", "password": "github-password", "totp": null,
-                    "uris": [{ "uri": "https://github.com", "match_type": null }] } },
-        { "id": MAIL_ID, "name": "Mail", "type": "Login", "notes": null,
-          "data": { "username": "hedi", "password": "mail-password", "totp": "otpauth://totp/x",
-                    "uris": [{ "uri": "https://mail.example", "match_type": null }] } },
-        { "id": BANK_ID, "name": "Bank", "type": "Login", "notes": null,
-          "data": { "username": "hedi@example.com", "password": "bank-password", "totp": null,
-                    "uris": [{ "uri": "https://mybank.com", "match_type": null }] } },
-        { "id": "33333333-3333-4333-8333-333333333333", "name": "Visa", "type": "Card", "notes": null,
-          "data": { "cardholder_name": "Hedi", "brand": "Visa", "number": "4111 1111 1111 4242",
-                    "exp_month": "12", "exp_year": "2030", "code": "123" } },
-        { "id": "44444444-4444-4444-8444-444444444444", "name": "Me", "type": "Identity", "notes": null,
-          "data": { "title": "Mr", "first_name": "Hedi", "middle_name": null, "last_name": "Test",
-                    "email": "hedi@example.com", "phone": "555", "address1": "1 Main St", "address2": null,
-                    "address3": null, "city": "Town", "state": "CA", "postal_code": "90000", "country": "US",
-                    "username": "hedi", "ssn": "000-00-0000", "passport_number": "P123", "license_number": "L123" } }
-    ])
+/// The codes for `MAIL_TOTP` around now, so that a test does not fail at the end of a period.
+pub fn mail_codes() -> Vec<String> {
+    let totp = totp_rs::TOTP::new_unchecked(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        totp_rs::Secret::Encoded("JBSWY3DPEHPK3PXP".into()).to_bytes().unwrap(),
+    );
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    [now - 30, now, now + 30].iter().map(|time| totp.generate(*time)).collect()
 }
 
 /// What the person does with a phone prompt.
@@ -187,17 +180,31 @@ pub struct Broker {
     pub port: u16,
     pub dir: PathBuf,
     pub hark: Arc<FakeHark>,
+    /// The person's Bitwarden account, with the sample items.
+    pub account: Account,
     hark_port: u16,
     env: Vec<(String, String)>,
     http: reqwest::Client,
 }
 
+/// The settings that the broker and its subcommands get. The home and XDG directories are in
+/// the test directory, so nothing reads or writes the person's own files.
+fn settings(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("HOME", dir.join("home")),
+        ("XDG_CONFIG_HOME", dir.join("home/.config")),
+        ("XDG_CACHE_HOME", dir.join("home/.cache")),
+        ("XDG_DATA_HOME", dir.join("home/.local/share")),
+        ("XDG_RUNTIME_DIR", dir.join("run")),
+        ("AGENT_VAULT_CONTROL_SOCKET", dir.join("control.sock")),
+    ]
+}
+
 fn spawn(dir: &Path, port: u16, hark_port: u16, env: &[(String, String)]) -> Child {
     let log = |name: &str| std::fs::OpenOptions::new().create(true).append(true).open(dir.join(name)).unwrap();
     Command::new(env!("CARGO_BIN_EXE_agent-vaultd"))
+        .envs(settings(dir))
         .env("AGENT_VAULT_PORT", port.to_string())
-        .env("AGENT_VAULT_RBW", Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-rbw"))
-        .env("FAKE_RBW_DIR", dir.join("rbw"))
         .env("AGENT_VAULT_HARK_API", format!("http://127.0.0.1:{hark_port}"))
         .env("AGENT_VAULT_HARK_TOKEN_FILE", dir.join("hark-token"))
         .env("AGENT_VAULT_STATE_DIR", dir.join("pending"))
@@ -230,12 +237,44 @@ async fn is_ready(child: &mut Child, port: u16) -> bool {
     false
 }
 
+/// What a subcommand of `agent-vaultd` did.
+pub struct Run {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 impl Broker {
+    /// A broker that is logged in to the shared server and unlocked.
     pub async fn start() -> Self {
         Self::start_with(&[]).await
     }
 
     pub async fn start_with(env: &[(&str, &str)]) -> Self {
+        let broker = Self::launch(&Server::shared().url, env).await;
+        broker.login().await;
+        broker
+    }
+
+    /// A broker that is logged in to `server` and unlocked.
+    pub async fn start_on(server: &Server) -> Self {
+        let broker = Self::launch(&server.url, &[]).await;
+        broker.login().await;
+        broker
+    }
+
+    pub async fn start_locked() -> Self {
+        let broker = Self::start().await;
+        broker.lock().await;
+        broker
+    }
+
+    /// A broker without an account. The person's account exists on the server.
+    pub async fn start_logged_out() -> Self {
+        Self::launch(&Server::shared().url, &[]).await
+    }
+
+    async fn launch(server: &str, env: &[(&str, &str)]) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "broker-{}-{}",
@@ -243,9 +282,10 @@ impl Broker {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("rbw")).unwrap();
-        std::fs::write(dir.join("rbw/vault.json"), sample_vault().to_string()).unwrap();
+        std::fs::create_dir_all(dir.join("run")).unwrap();
         std::fs::write(dir.join("hark-token"), "hark_test\n").unwrap();
+        let account = Account::register(server).await;
+        account.seed().await;
 
         let (hark, hark_port) = start_hark().await;
         let env: Vec<(String, String)> =
@@ -256,7 +296,7 @@ impl Broker {
             let port = free_port();
             let mut child = spawn(&dir, port, hark_port, &env);
             if is_ready(&mut child, port).await {
-                return Broker { child, port, dir, hark, hark_port, env, http: reqwest::Client::new() };
+                return Broker { child, port, dir, hark, account, hark_port, env, http: reqwest::Client::new() };
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -276,6 +316,86 @@ impl Broker {
         );
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Runs `agent-vaultd` with `args`, as the person does in a terminal, with `stdin` as input.
+    pub async fn run(&self, args: &[&str], stdin: &str) -> Run {
+        use tokio::io::AsyncWriteExt as _;
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-vaultd"))
+            .envs(settings(&self.dir))
+            .env("AGENT_VAULT_DATA_DIR", &self.dir)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).await.unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        Run {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// `agent-vaultd login` with the account's server, email address and master password.
+    pub async fn login(&self) {
+        let account = &self.account;
+        let run = self
+            .run(
+                &["login", &account.server, "--email", &account.email, "--password-stdin"],
+                &format!("{}\n", account.password),
+            )
+            .await;
+        assert!(run.success, "the login works: {} {}", run.stderr, self.read("broker.log"));
+    }
+
+    /// `agent-vaultd unlock` with this master password.
+    pub async fn unlock_with(&self, password: &str) -> Run {
+        self.run(&["unlock", "--password-stdin"], &format!("{password}\n")).await
+    }
+
+    pub async fn unlock(&self) {
+        let run = self.unlock_with(&self.account.password.clone()).await;
+        assert!(run.success, "the vault unlocks: {}", run.stderr);
+    }
+
+    pub async fn lock(&self) {
+        let run = self.run(&["lock"], "").await;
+        assert!(run.success, "the vault locks: {}", run.stderr);
+    }
+
+    /// Makes the broker get the items from the server now, as `agent-vaultd sync` does.
+    pub async fn sync(&self) {
+        let run = self.run(&["sync"], "").await;
+        assert!(run.success, "the sync works: {}", run.stderr);
+    }
+
+    /// A request on the control socket, as the subcommands send it.
+    pub async fn control(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut socket =
+            tokio::net::UnixStream::connect(self.dir.join("control.sock")).await.expect("the control socket");
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).await.unwrap();
+        let status = answer.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+        let json = answer.split("\r\n\r\n").nth(1).unwrap_or_default();
+        (status, serde_json::from_str(json.trim()).unwrap_or(Value::Null))
+    }
+
+    pub async fn health(&self) -> Value {
+        self.http.get(self.url("/health")).send().await.unwrap().json().await.unwrap()
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
@@ -291,26 +411,9 @@ impl Broker {
         std::fs::read_to_string(self.dir.join(file)).unwrap_or_default()
     }
 
-    /// The `rbw` command lines the broker ran, one per line, shell-quoted.
-    pub fn rbw_calls(&self) -> Vec<String> {
-        self.read("rbw/calls.log").lines().map(|line| line.trim().to_owned()).collect()
-    }
-
-    pub fn vault(&self) -> Value {
-        serde_json::from_str(&self.read("rbw/vault.json")).unwrap()
-    }
-
-    pub fn set_vault(&self, vault: &Value) {
-        std::fs::write(self.dir.join("rbw/vault.json"), vault.to_string()).unwrap();
-    }
-
-    pub fn vault_item(&self, id: &str) -> Value {
-        self.vault().as_array().unwrap().iter().find(|item| item["id"] == id).cloned().expect("the item exists")
-    }
-
-    /// Makes `rbw unlocked` fail, as it does before `agent-vault unlock`.
-    pub fn lock_vault(&self) {
-        std::fs::write(self.dir.join("rbw/locked"), "").unwrap();
+    /// An item as it is on the server now, decrypted.
+    pub async fn item(&self, name: &str) -> Value {
+        self.account.item(name).await
     }
 
     /// The saved password changes and new logins, as `agent-vault pending` reads them.

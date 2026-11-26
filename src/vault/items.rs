@@ -1,0 +1,286 @@
+//! Vault items: the keys that open them, and an item decrypted for one request.
+
+use std::{borrow::Cow, collections::HashMap};
+
+use rbw::{
+    cipherstring::CipherString,
+    db::EntryData,
+    locked::{Keys, PrivateKey},
+};
+use serde_json::{Map, Value};
+
+use super::Kind;
+
+/// The keys of an unlocked vault: the account's vault key, its private key, and one key per
+/// organization.
+#[derive(Clone)]
+pub struct Unlocked {
+    pub vault: Keys,
+    private: PrivateKey,
+    orgs: HashMap<String, Keys>,
+}
+
+impl Unlocked {
+    /// Opens the vault key with the key from the master password, and the other keys with it.
+    pub fn open(
+        master: &Keys,
+        protected_key: &str,
+        protected_private_key: &str,
+        org_keys: &HashMap<String, String>,
+    ) -> rbw::error::Result<Unlocked> {
+        let vault = match CipherString::new(protected_key)?.decrypt_locked_symmetric(master) {
+            Ok(vault) => Keys::new(vault),
+            Err(rbw::error::Error::InvalidMac) => {
+                return Err(rbw::error::Error::IncorrectPassword { message: "wrong master password".into() });
+            }
+            Err(e) => return Err(e),
+        };
+        let private = PrivateKey::new(CipherString::new(protected_private_key)?.decrypt_locked_symmetric(&vault)?);
+        let mut unlocked = Unlocked { vault, private, orgs: HashMap::new() };
+        unlocked.add_organizations(org_keys)?;
+        Ok(unlocked)
+    }
+
+    /// Opens the keys of organizations that the account joined since the unlock.
+    pub fn add_organizations(&mut self, org_keys: &HashMap<String, String>) -> rbw::error::Result<()> {
+        for (org, key) in org_keys {
+            if !self.orgs.contains_key(org) {
+                let key = CipherString::new(key)?.decrypt_locked_asymmetric(&self.private)?;
+                self.orgs.insert(org.clone(), Keys::new(key));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lacks_organizations(&self, org_keys: &HashMap<String, String>) -> bool {
+        org_keys.keys().any(|org| !self.orgs.contains_key(org))
+    }
+
+    /// The key that opens the values of one item. An item can have a key of its own, which is
+    /// encrypted with the vault key or with the key of its organization.
+    pub fn item_key(&self, org_id: Option<&str>, item_key: Option<&str>) -> Result<Cow<'_, Keys>, String> {
+        let base = match org_id {
+            Some(org) => self.orgs.get(org).ok_or("The vault has no key for the item's organization.")?,
+            None => &self.vault,
+        };
+        match item_key {
+            None => Ok(Cow::Borrowed(base)),
+            Some(key) => {
+                let key = CipherString::new(key)
+                    .and_then(|key| key.decrypt_locked_symmetric(base))
+                    .map_err(|e| format!("The item's own key does not decrypt: {e}"))?;
+                Ok(Cow::Owned(Keys::new(key)))
+            }
+        }
+    }
+
+    pub fn key_of(&self, entry: &rbw::db::Entry) -> Result<Cow<'_, Keys>, String> {
+        self.item_key(entry.org_id.as_deref(), entry.key.as_deref())
+    }
+}
+
+pub fn decrypt(key: &Keys, text: &str) -> Result<String, String> {
+    let bytes = CipherString::new(text)
+        .and_then(|text| text.decrypt_symmetric(key, None))
+        .map_err(|e| format!("A value does not decrypt: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| "A value is not text.".into())
+}
+
+pub fn decrypt_optional(key: &Keys, text: Option<&str>) -> Result<Option<String>, String> {
+    text.map(|text| decrypt(key, text)).transpose()
+}
+
+pub fn encrypt(key: &Keys, text: &str) -> Result<String, String> {
+    CipherString::encrypt_symmetric(key, text.as_bytes())
+        .map(|encrypted| encrypted.to_string())
+        .map_err(|e| format!("A value does not encrypt: {e}"))
+}
+
+pub fn kind_of(data: &EntryData) -> Option<Kind> {
+    match data {
+        EntryData::Login { .. } => Some(Kind::Login),
+        EntryData::Card { .. } => Some(Kind::Card),
+        EntryData::Identity { .. } => Some(Kind::Identity),
+        EntryData::SecureNote | EntryData::SshKey { .. } => None,
+    }
+}
+
+/// The encrypted values of an item, by the names that the broker uses.
+fn encrypted_fields(data: &EntryData) -> Vec<(&'static str, Option<&str>)> {
+    match data {
+        EntryData::Login { username, password, totp, .. } => {
+            vec![("username", username.as_deref()), ("password", password.as_deref()), ("totp", totp.as_deref())]
+        }
+        EntryData::Card { cardholder_name, number, brand, exp_month, exp_year, code } => vec![
+            ("cardholder_name", cardholder_name.as_deref()),
+            ("brand", brand.as_deref()),
+            ("number", number.as_deref()),
+            ("exp_month", exp_month.as_deref()),
+            ("exp_year", exp_year.as_deref()),
+            ("code", code.as_deref()),
+        ],
+        EntryData::Identity {
+            title,
+            first_name,
+            middle_name,
+            last_name,
+            address1,
+            address2,
+            address3,
+            city,
+            state,
+            postal_code,
+            country,
+            phone,
+            email,
+            ssn,
+            license_number,
+            passport_number,
+            username,
+        } => vec![
+            ("title", title.as_deref()),
+            ("first_name", first_name.as_deref()),
+            ("middle_name", middle_name.as_deref()),
+            ("last_name", last_name.as_deref()),
+            ("email", email.as_deref()),
+            ("phone", phone.as_deref()),
+            ("address1", address1.as_deref()),
+            ("address2", address2.as_deref()),
+            ("address3", address3.as_deref()),
+            ("city", city.as_deref()),
+            ("state", state.as_deref()),
+            ("postal_code", postal_code.as_deref()),
+            ("country", country.as_deref()),
+            ("username", username.as_deref()),
+            ("ssn", ssn.as_deref()),
+            ("passport_number", passport_number.as_deref()),
+            ("license_number", license_number.as_deref()),
+        ],
+        EntryData::SecureNote | EntryData::SshKey { .. } => Vec::new(),
+    }
+}
+
+/// One vault item, decrypted for one request and dropped after it.
+pub struct Entry {
+    id: String,
+    name: String,
+    notes: Option<String>,
+    fields: Vec<(&'static str, Option<String>)>,
+}
+
+impl Entry {
+    pub fn open(keys: &Unlocked, entry: &rbw::db::Entry) -> Result<Entry, String> {
+        let key = keys.key_of(entry)?;
+        let fields = encrypted_fields(&entry.data)
+            .into_iter()
+            .map(|(name, value)| Ok((name, decrypt_optional(&key, value)?)))
+            .collect::<Result<_, String>>()?;
+        Ok(Entry {
+            id: entry.id.clone(),
+            name: decrypt(&key, &entry.name)?,
+            notes: decrypt_optional(&key, entry.notes.as_deref())?,
+            fields,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn value(&self, key: &str) -> Option<&str> {
+        self.fields.iter().find(|(name, _)| *name == key).and_then(|(_, value)| value.as_deref())
+    }
+
+    /// A field that has a value, or `None` when it is missing or empty.
+    pub fn field(&self, key: &str) -> Option<&str> {
+        self.value(key).filter(|value| !value.is_empty())
+    }
+
+    pub fn password(&self) -> Option<&str> {
+        self.value("password")
+    }
+
+    pub fn username(&self) -> Option<&str> {
+        self.value("username")
+    }
+
+    pub fn notes(&self) -> Option<&str> {
+        self.notes.as_deref()
+    }
+
+    pub fn has_one_time_code(&self) -> bool {
+        self.field("totp").is_some()
+    }
+
+    pub fn released(&self, kind: Kind) -> Value {
+        let mut released = Map::new();
+        released.insert("name".into(), self.name.clone().into());
+        for field in kind.released_fields() {
+            released.insert((*field).into(), self.value(field).into());
+        }
+        Value::Object(released)
+    }
+}
+
+/// The current one-time code for a TOTP secret, read as rbw reads it: an `otpauth://totp/`
+/// URL, a `steam://` URL, or a bare base32 secret.
+pub fn one_time_code(secret: &str) -> Result<String, String> {
+    use totp_rs::{Algorithm, TOTP};
+
+    const STEP: u64 = 30;
+    let decode = |secret: &str| {
+        let secret: String = secret.chars().filter(|c| *c != ' ' && *c != '=').collect();
+        totp_rs::Secret::Encoded(secret.to_ascii_uppercase())
+            .to_bytes()
+            .map_err(|_| "The one-time code secret is not valid base32.".to_owned())
+    };
+    let totp = match url::Url::parse(secret.trim()) {
+        Ok(url) if url.scheme() == "otpauth" => {
+            if url.host_str() != Some("totp") {
+                return Err("Only time-based one-time codes (otpauth://totp/) are supported.".into());
+            }
+            let query: HashMap<_, _> = url.query_pairs().collect();
+            let secret = decode(query.get("secret").ok_or("The otpauth URL has no secret.")?)?;
+            let algorithm = match query.get("algorithm").map(|a| a.to_ascii_uppercase()).as_deref() {
+                None | Some("SHA1") => Algorithm::SHA1,
+                Some("SHA256") => Algorithm::SHA256,
+                Some("SHA512") => Algorithm::SHA512,
+                Some(_) => return Err("The otpauth URL has an unknown algorithm.".into()),
+            };
+            let number = |name: &str, default: u64| {
+                query.get(name).map_or(Ok(default), |value| {
+                    value.parse().map_err(|_| format!("'{name}' in the otpauth URL is not a number."))
+                })
+            };
+            let digits = usize::try_from(number("digits", 6)?).map_err(|_| "Too many digits.")?;
+            TOTP::new_unchecked(algorithm, digits, 1, number("period", STEP)?, secret)
+        }
+        Ok(url) if url.scheme() == "steam" => TOTP::new_steam(decode(url.host_str().unwrap_or_default())?),
+        Ok(_) => return Err("A one-time code URL must start with otpauth:// or steam://.".into()),
+        Err(_) => TOTP::new_unchecked(Algorithm::SHA1, 6, 1, STEP, decode(secret)?),
+    };
+    totp.generate_current().map_err(|_| "The system clock is wrong.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_time_code;
+
+    #[test]
+    fn one_time_codes_come_from_urls_and_bare_secrets() {
+        let bare = one_time_code("JBSWY3DPEHPK3PXP").unwrap();
+        assert_eq!(bare.len(), 6);
+        assert!(bare.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(one_time_code("jbsw y3dp ehpk 3pxp").unwrap(), bare);
+        assert_eq!(one_time_code("otpauth://totp/Mail:hedi?secret=JBSWY3DPEHPK3PXP&issuer=Mail").unwrap(), bare);
+        assert_eq!(one_time_code("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=8").unwrap().len(), 8);
+        assert_eq!(one_time_code("steam://JBSWY3DPEHPK3PXP").unwrap().len(), 5);
+        for bad in ["otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP", "otpauth://totp/x", "not base32!", "https://x"] {
+            assert!(one_time_code(bad).is_err(), "{bad}");
+        }
+    }
+}

@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::{app::App, approvals::Caller, log, mcp::VaultMcp, reply::Reply, secrets, writes};
+use crate::{app::App, approvals::Caller, log, mcp::VaultMcp, reply::Reply, secrets, vault::VaultState, writes};
 
 pub const MAX_BODY_BYTES: usize = 4096;
 
@@ -71,7 +71,8 @@ async fn cancel(State(app): State<Arc<App>>, body: Bytes) -> Reply {
 }
 
 pub async fn status(app: &App) -> Reply {
-    Reply::ok(json!({ "ok": true, "unlocked": app.vault.is_unlocked().await }))
+    let state = app.vault.state().await;
+    Reply::ok(json!({ "ok": true, "unlocked": state == VaultState::Unlocked, "state": state.as_str() }))
 }
 
 pub fn revoke_all(app: &App) -> Reply {
