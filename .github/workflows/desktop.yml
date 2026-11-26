@@ -6,6 +6,10 @@ on:
     paths: ["desktop/**", "crates/protocol/**", ".github/workflows/desktop.yml"]
   workflow_dispatch:
 
+# The build needs to read the repository and nothing else.
+permissions:
+  contents: read
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -13,14 +17,17 @@ jobs:
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       AGENT_VAULT_COMMIT: ${{ github.sha }}
+    # The result installs itself on a PC that can approve requests, so each action is one
+    # reviewed commit. A tag such as v4 can move to other code.
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          workspaces: desktop
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # No build cache: a cache is written by the build of one commit and read by the build of
+      # the next, so a commit that was never approved could change a later, approved build.
       - run: cargo build --release --locked --manifest-path desktop/Cargo.toml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: agent-vault-windows
           path: desktop/target/release/agent-vault.exe
