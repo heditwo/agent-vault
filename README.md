@@ -21,17 +21,25 @@ sequenceDiagram
 
 | Path | Contents |
 | --- | --- |
-| `src/main.rs` | The broker (`agent-vaultd`): Rust, axum, one thread. |
-| `src/writes.rs` | Password changes and new logins. |
-| `src/mcp.rs` | The MCP server (`/mcp`). |
-| `src/devices.rs` | Paired devices and approvals over iroh. |
+| `src/` | The broker (`agent-vaultd`): Rust, axum, one thread. |
 | `crates/protocol` | The protocol between the broker and the desktop app. |
 | `desktop/` | The desktop app (Rune). |
-| `.github/workflows/desktop.yml` | Builds `agent-vault.exe` on Windows. |
+| `tests/` | Tests that run the real broker and the real deploy script. See "Tests". |
 | `agent-vault` | The command to set up, unlock, lock, and read logs. |
-| `agent-vault.service` | The systemd service. It runs as the user `agent-vault`. |
+| `agent-vault.service` | The systemd service. It runs as the user `agent-vault`, in a sandbox. |
 | `install.sh` | Builds the broker and installs all the files. |
 | `agent-vault-deploy` | Builds and installs a new broker after a phone approval. |
+| `.github/workflows` | `desktop.yml` builds `agent-vault.exe` on Windows. `broker.yml` runs the checks. |
+
+The broker's modules:
+
+| Module | Contents |
+| --- | --- |
+| `http`, `mcp`, `deploy` | The ways in: the HTTP API, the MCP tools, the deploy socket. |
+| `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
+| `approvals`, `prompt` | Who may get what, and the text that you decide from. |
+| `vault`, `hark`, `devices` | The outside: `rbw`, the phone, the paired desktops. |
+| `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
 ## Why it is safe enough
 
@@ -47,6 +55,10 @@ sequenceDiagram
 - The phone prompt shows only the last 4 digits of a card.
 - The broker can change a login's password or save a new login, after you approve. The broker makes the password, not the agent. It saves to Bitwarden only after the agent confirms that the site accepted it. The agent cannot delete items.
 - The broker does not accept requests from web pages (`Origin` header) or requests with a foreign `Host` header.
+- A prompt always shows the owner of the site, the item, and the reason. Each part has its own length limit, so a long value from the agent cannot push another part out of the prompt. A long site name is cut at its start, because its end says who owns it.
+- If a login has a one-time code (TOTP), the prompt says "and its one-time code": the approval also covers the code for its 15 minutes.
+- Text from an agent goes to `rbw` only as a value, never as an option, and cannot hold line breaks or control characters where it is shown or saved.
+- The service runs in a systemd sandbox: no capabilities, a read-only system, no access to `/home`, and only its own two directories to write to.
 
 Limits:
 
@@ -114,12 +126,14 @@ Install and pair a PC:
 
 Updates come from the broker, not from the internet:
 
-- GitHub Actions builds `agent-vault.exe` for each commit that changes the app.
+- GitHub Actions builds `agent-vault.exe` for each commit that changes the app. Each build starts from nothing: a cache would let the build of one commit change the build of a later commit.
 - `sudo agent-vault-deploy` gets that build for the commit it deploys (it waits for the build if necessary), and shows its hash in the INSTALL prompt with the broker change. The prompt goes to Hark and to the paired desktops, through a socket in `/run/agent-vault` that only root can reach; if the broker does not answer, it goes to Hark only. Only after you approve does the broker serve the build.
 - Paired apps check the broker 20 seconds after start, every hour, and when you click Check for updates in the tray menu. With Install updates automatically on (the default), they download the build over iroh when no request is open, check its SHA-256, replace themselves, and restart. Otherwise the window shows Update available with an Install button, and the tray menu shows Install update.
 - The deploy reads the builds from GitHub with a read-only token. Save it once with `agent-vault github-token` over SSH.
 
 `agent-vault device list` and `agent-vault device remove <name>` manage the paired devices.
+
+The app's key is in `device.key` in that folder. A program that can read it can approve requests as that device.
 
 To render the app's screens without a display: `cargo run --manifest-path desktop/Cargo.toml -- --snap pending.png --scene pending` (scenes: `setup`, `pending`, `empty`, `offline`).
 
@@ -136,13 +150,54 @@ sudo agent-vault-deploy
 `install.sh` adds a sudo rule that lets your user run this one command without a password, with no arguments.
 
 1. The command reads the last commit of the repository. It does not use uncommitted changes.
-2. It builds that commit as the system user `agent-vault-build`. Your user cannot change the build result. The build never runs as root.
+2. It builds that commit as the system user `agent-vault-build`, in a sandbox. Your user cannot change the build result. The build never runs as root.
+   - The build directory is new for each deploy and is removed after it. A commit that you deny cannot change what a later commit builds.
+   - The crates download first, with network and without code from the commit. Then the build runs without network, so its build scripts cannot reach the internet or the broker.
 3. It sends a prompt to your phone: "INSTALL new agent-vault code?", with the commit, its message, the size of the change, and the binary hash.
 4. Only if you approve, it installs the broker binary and restarts the service. If the new broker does not start, it puts the previous version back.
 
 The deploy installs only the broker binary (`agent-vaultd`). Changes to `agent-vault`, `agent-vault.service`, `install.sh`, or `agent-vault-deploy` need `install.sh` over SSH. The deploy prints a list when such files changed. This keeps an agent from using a deploy to change how the service runs, or to change the command where you type your master password.
 
 When you approve, you approve a commit, not code you read. The commit message comes from the agent. Approve only when you expect a deploy.
+
+## Tests
+
+```sh
+cargo test          # the broker
+tests/deploy.sh     # the deploy script
+```
+
+The tests do not call the code's own functions. They start the real `agent-vaultd` with a stand-in for Hark and for `rbw`, send the requests that an agent sends, and check what the phone showed and what the agent got. `tests/devices.rs` connects as a desktop app over iroh. `tests/deploy.sh` runs `agent-vault-deploy` as the root of a user namespace, against commits that attack the build.
+
+`tests/security.rs` has the security rules of the broker. Seven of its ten tests failed on the broker before the fixes that they protect. The other three keep rules that the broker already obeyed. Four of the seven checks in `tests/deploy.sh` failed on the deploy script before its fix.
+
+## Performance
+
+The broker waits for a person, so its own speed does not limit anything. Measured on the installed broker (25 requests each):
+
+| Request | Time (median) | What the time is |
+| --- | --- | --- |
+| Unknown route | 0.1 ms | The broker alone. |
+| `/health` | 1.0 ms | One `rbw` process. |
+| `/secret`, no item matches | 44 ms | Two `rbw` processes: `unlocked` and `get`. |
+| `/change`, no item matches | 376 ms | `rbw sync` talks to Bitwarden. |
+| Idle | 7 s of CPU in 3.4 hours, 20 MB | One thread. |
+| Desktop update download, 15.5 MB | 0.35 s | Read the file and send it over iroh, on one machine. |
+
+An approval takes seconds, so 44 ms is about 1 % of a request. A cache or a pool of `rbw` processes would add code that holds secrets and would save nothing that a person can see. One thread is enough for the same reason.
+
+What did cost time was the build, and the build is on the path of each deploy:
+
+| Build | Before | Now |
+| --- | --- | --- |
+| Broker, after a change | 153 s | 12 s |
+| Broker, clean (each deploy) | 262 s | 87 s |
+| Desktop app, after a change | 114 s | 6 s |
+| Broker binary | 15.2 MB | 20.9 MB |
+| Broker memory at start | 15 MB | 20 MB |
+| Desktop binary (Linux build) | 46.0 MB | 51.2 MB |
+
+"Before" used link-time optimization and one codegen unit. They made the binaries smaller. They did not make a request faster: with `rbw` out of the way, the two builds answer `/health` in 0.48 ms and 0.49 ms. A deploy now builds from an empty directory each time, for security, and still takes less time than a cached build did before.
 
 ## Commands
 
@@ -179,7 +234,7 @@ When you approve, you approve a commit, not code you read. The commit message co
 
 | Status | Meaning |
 | --- | --- |
-| 200 | Approved. Body for a login: `{name, username, password, totp?}`. Card: `{name, cardholder_name, brand, number, exp_month, exp_year, code}`. Identity: `{name, title, first_name, middle_name, last_name, email, phone, address1, address2, address3, city, state, postal_code, country, username}`. |
+| 200 | Approved. Body for a login: `{name, username, password, totp?}` (`totp` only if you send `"totp": true` and the login has a code). Card: `{name, cardholder_name, brand, number, exp_month, exp_year, code}`. Identity: `{name, title, first_name, middle_name, last_name, email, phone, address1, address2, address3, city, state, postal_code, country, username}`. |
 | 202 | Waiting for you. Send the same request again. |
 | 403 | Denied, expired, or not delivered. `status: "used"`: the one-use card approval was already used. |
 | 404 | No item matches. For cards and identities, `available` lists the item names. |
