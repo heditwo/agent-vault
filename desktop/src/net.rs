@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use agent_vault_protocol::{ALPN, HistoryEntry, Item, Request, Ticket, call, fetch};
+use agent_vault_protocol::{ALPN, HistoryEntry, Item, Password, Request, Ticket, call, fetch};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{Connection, presets},
@@ -28,6 +28,8 @@ pub enum Command {
     CheckUpdate,
     InstallUpdate,
     LoadHistory,
+    UnlockVault(Password),
+    LockVault,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,6 +42,32 @@ pub enum Link {
     Offline(String),
 }
 
+/// The state of the vault on the broker, from the last `Pending` answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Vault {
+    /// Not connected, or a broker that is older than the vault state.
+    #[default]
+    Unknown,
+    /// The broker has no Bitwarden account.
+    LoggedOut,
+    Locked,
+    Unlocked,
+}
+
+impl Vault {
+    fn from_answer(state: &serde_json::Value) -> Self {
+        match state.as_str() {
+            Some("logged_out") => Vault::LoggedOut,
+            Some("locked") => Vault::Locked,
+            Some("unlocked") => Vault::Unlocked,
+            _ => Vault::Unknown,
+        }
+    }
+}
+
+/// What a broker that is older than a request answers to it.
+const UNKNOWN_REQUEST: &str = "The request is not valid.";
+
 /// What the network thread shows: the window and the overlay each keep a copy.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
@@ -51,6 +79,9 @@ pub struct Snapshot {
     pub update: Option<String>,
     /// Finished requests, newest first, once the History page asked for them.
     pub history: Option<Vec<HistoryEntry>>,
+    pub vault: Vault,
+    /// Why the last unlock failed, for the unlock card.
+    pub unlock_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,7 +179,7 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
         Err(e) => return net.show(|s| s.link = Link::Offline(format!("Network setup failed: {e}"))),
     };
 
-    let (updates, mut update_rx) = mpsc::unbounded_channel::<Polled>();
+    let (updates, mut update_rx) = mpsc::unbounded_channel::<Result<Polled, String>>();
     let mut connection: Option<Connection> = None;
     let mut retry = tokio::time::Instant::now();
     let mut update_check = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -231,6 +262,26 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
                             Err(e) => net.show(|s| s.message = Some(format!("Update check failed: {e}"))),
                         },
                     },
+                    Command::UnlockVault(_) | Command::LockVault if connection.is_none() => {
+                        net.show(|s| s.message = Some("Not connected to the vault.".into()));
+                    }
+                    Command::UnlockVault(password) => {
+                        net.show(|s| { s.busy = Some("unlock".into()); s.unlock_error = None; });
+                        let result = call(connection.as_ref().unwrap(), &Request::VaultUnlock { password }).await;
+                        match result {
+                            Ok(_) => net.show(|s| { s.busy = None; s.vault = Vault::Unlocked; }),
+                            Err(e) if e == UNKNOWN_REQUEST => net.show(|s| { s.busy = None; s.unlock_error = Some("Update the broker to unlock from here.".into()); }),
+                            Err(e) => net.show(|s| { s.busy = None; s.unlock_error = Some(e); }),
+                        }
+                    }
+                    Command::LockVault => {
+                        net.show(|s| { s.busy = Some("lock".into()); s.message = None; });
+                        match call(connection.as_ref().unwrap(), &Request::VaultLock).await {
+                            Ok(_) => net.show(|s| { s.busy = None; s.vault = Vault::Locked; }),
+                            Err(e) if e == UNKNOWN_REQUEST => net.show(|s| { s.busy = None; s.message = Some("Update the broker to lock from here.".into()); }),
+                            Err(e) => net.show(|s| { s.busy = None; s.message = Some(e); }),
+                        }
+                    }
                     Command::Approve(id) | Command::Deny(id) if connection.is_none() => {
                         let _ = id;
                         net.show(|s| s.message = Some("Not connected to the vault.".into()));
@@ -248,14 +299,21 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
                 }
             }
             update = update_rx.recv() => match update {
-                Some(Ok((items, served))) => {
+                Some(Ok(Polled { items, served, vault })) => {
                     let newer = served.filter(|commit| install::BUILD != "dev" && commit != install::BUILD);
                     let short = newer.as_ref().map(|commit| commit.chars().take(7).collect::<String>());
                     if short.is_some() && net.snapshot.update != short && auto_update.load(Ordering::Relaxed) {
                         update_check = tokio::time::Instant::now() + Duration::from_secs(3);
                     }
                     let changed = net.snapshot.items != items;
-                    net.show(|s| { s.items = items; s.update = short; });
+                    net.show(|s| {
+                        s.items = items;
+                        s.update = short;
+                        if s.vault != vault {
+                            s.unlock_error = None;
+                        }
+                        s.vault = vault;
+                    });
                     if changed && net.snapshot.history.is_some() && let Some(conn) = connection.as_ref() {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         if let Ok(entries) = load_history(conn).await {
@@ -266,7 +324,7 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
                 Some(Err(e)) => {
                     connection = None;
                     retry = tokio::time::Instant::now() + Duration::from_secs(3);
-                    net.show(|s| { s.items.clear(); s.link = Link::Offline(e); });
+                    net.show(|s| { s.items.clear(); s.vault = Vault::Unknown; s.link = Link::Offline(e); });
                 }
                 None => return,
             },
@@ -298,11 +356,15 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, auto_
     }
 }
 
-/// One answer of the long poll: the open requests and the commit of the build that the broker
-/// serves, or why the connection is lost.
-type Polled = Result<(Vec<Item>, Option<String>), String>;
+/// One answer of the long poll.
+struct Polled {
+    items: Vec<Item>,
+    /// The commit of the build that the broker serves.
+    served: Option<String>,
+    vault: Vault,
+}
 
-async fn poll(connection: Connection, updates: mpsc::UnboundedSender<Polled>) {
+async fn poll(connection: Connection, updates: mpsc::UnboundedSender<Result<Polled, String>>) {
     let mut since = 0u64;
     loop {
         let answer = match tokio::time::timeout(
@@ -317,7 +379,11 @@ async fn poll(connection: Connection, updates: mpsc::UnboundedSender<Polled>) {
         let result = answer.and_then(|answer| {
             since = answer["version"].as_u64().unwrap_or(since);
             let items = serde_json::from_value::<Vec<Item>>(answer["items"].clone()).map_err(|e| e.to_string())?;
-            Ok((items, answer["update"].as_str().map(str::to_owned)))
+            Ok(Polled {
+                items,
+                served: answer["update"].as_str().map(str::to_owned),
+                vault: Vault::from_answer(&answer["vault"]),
+            })
         });
         let failed = result.is_err();
         if updates.send(result).is_err() || failed {

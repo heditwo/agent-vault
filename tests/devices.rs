@@ -7,6 +7,9 @@ use agent_vault_protocol::Request;
 use common::{Broker, Phone};
 use serde_json::{Value, json};
 
+const STRANGER_PASSWORD: &str = "stranger-master-password-6c1e";
+const MASTER_PASSWORD: &str = "desktop-master-password-93ab";
+
 fn github() -> Value {
     json!({ "url": "https://github.com/login", "reason": "Sign in" })
 }
@@ -30,6 +33,9 @@ async fn a_device_that_is_not_paired_gets_nothing() {
     let stranger = broker.desktop().await;
 
     let refusals = [
+        stranger.vault_state().await,
+        stranger.unlock_vault(STRANGER_PASSWORD).await,
+        stranger.call(Request::VaultLock).await,
         stranger.call(Request::Pending { since: 0, wait: 0 }).await,
         stranger.call(Request::History { limit: 10 }).await,
         stranger.call(Request::UpdateInfo).await,
@@ -41,6 +47,11 @@ async fn a_device_that_is_not_paired_gets_nothing() {
     for refusal in refusals {
         assert!(refusal.is_err_and(|error| error.contains("not paired")), "an unpaired device must be refused");
     }
+    let log = broker.read("broker.log");
+    assert!(!log.contains(STRANGER_PASSWORD), "the broker logged a password");
+    assert!(log_events(&broker, "vault_unlock").is_empty(), "the password of an unpaired device reached the vault");
+    assert!(log_events(&broker, "vault_lock").is_empty());
+    assert!(!broker.rbw_calls().iter().any(|call| call == "lock"), "an unpaired device locked the vault");
     assert!(stranger.pair("a-token-that-nobody-issued-0123456789").await.is_err(), "no ticket, no pairing");
     assert!(stranger.pair("").await.is_err());
 
@@ -159,4 +170,96 @@ async fn a_device_that_is_removed_during_a_long_poll_gets_no_list() {
     assert!(polled.is_err_and(|error| error.contains("not paired")), "the removed device got the open requests");
     broker.hark.answer("denied");
     assert_eq!(agent.await.unwrap().0, 403);
+}
+
+/// The log lines of one event.
+fn log_events(broker: &Broker, event: &str) -> Vec<Value> {
+    broker
+        .read("broker.log")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["event"] == event)
+        .collect()
+}
+
+/// The files in the broker's data directory that hold `secret`.
+fn files_with(dir: &std::path::Path, secret: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_with(&path, secret));
+        } else if std::fs::read(&path).is_ok_and(|bytes| bytes.windows(secret.len()).any(|w| w == secret.as_bytes())) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_sees_the_state_of_the_vault() {
+    let broker = Broker::start().await;
+    let desktop = broker.desktop().await;
+    desktop.pair(&broker.add_ticket("Windows PC")).await.unwrap();
+
+    let unlocked = desktop.vault_state().await.unwrap();
+    broker.lock_vault();
+    let locked = desktop.vault_state().await.unwrap();
+
+    // TODO(real vault): also expect "logged_out" when no Bitwarden account is set up.
+    assert_eq!((unlocked, locked), (json!("unlocked"), json!("locked")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_sends_the_master_password_to_the_vault_and_nowhere_else() {
+    let broker = Broker::start().await;
+    let desktop = broker.desktop().await;
+    desktop.pair(&broker.add_ticket("Windows PC")).await.unwrap();
+    broker.lock_vault();
+
+    let unlocked = desktop.unlock_vault(MASTER_PASSWORD).await;
+
+    // TODO(real vault): today the vault cannot unlock, and this is its failure text, passed
+    // through unchanged. With the real vault, expect `Ok`, then "unlocked" in the next
+    // `Pending`, and the result "unlocked" in the log line below.
+    assert_eq!(unlocked, Err("The vault did not unlock: this broker cannot unlock the vault".to_owned()));
+    let attempts = log_events(&broker, "vault_unlock");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!((&attempts[0]["device"], &attempts[0]["result"]), (&json!("Windows PC"), &json!("failed")));
+    assert!(!broker.read("broker.log").contains(MASTER_PASSWORD), "the broker logged the password");
+    assert!(!broker.read("history.jsonl").contains(MASTER_PASSWORD), "the history holds the password");
+    assert_eq!(files_with(&broker.dir, MASTER_PASSWORD), Vec::<std::path::PathBuf>::new(), "a file holds the password");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_locks_the_vault() {
+    let broker = Broker::start().await;
+    let desktop = broker.desktop().await;
+    desktop.pair(&broker.add_ticket("Windows PC")).await.unwrap();
+
+    let locked = desktop.call(Request::VaultLock).await;
+
+    assert_eq!(locked.unwrap()["ok"], true);
+    assert!(broker.rbw_calls().iter().any(|call| call == "lock"), "the broker did not lock the vault");
+    assert_eq!(log_events(&broker, "vault_lock")[0]["device"], "Windows PC");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_ends_the_long_poll_of_the_paired_devices() {
+    let broker = Broker::start().await;
+    let (desktop, other) = (broker.desktop().await, broker.desktop().await);
+    desktop.pair(&broker.add_ticket("Windows PC")).await.unwrap();
+    other.pair(&broker.add_ticket("Laptop")).await.unwrap();
+    let version = other.call(Request::Pending { since: 0, wait: 0 }).await.unwrap()["version"].as_u64().unwrap();
+    let poll = other.call(Request::Pending { since: version, wait: 8 });
+    tokio::pin!(poll);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(300), &mut poll).await.is_err());
+
+    // The stand-in for rbw does not change its state on `rbw lock`.
+    broker.lock_vault();
+    desktop.call(Request::VaultLock).await.unwrap();
+    let polled = tokio::time::timeout(std::time::Duration::from_secs(2), poll).await;
+
+    let answer = polled.expect("the lock ended the wait at once").unwrap();
+    assert_eq!(answer["vault"], "locked");
 }

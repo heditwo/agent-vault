@@ -534,6 +534,19 @@ impl Desktop {
         Ok(serde_json::from_value(answer["items"].clone()).unwrap())
     }
 
+    /// The state of the vault that the broker shows to this device: the `vault` field of the
+    /// `Pending` answer.
+    pub async fn vault_state(&self) -> Result<Value, String> {
+        let answer = self.call(agent_vault_protocol::Request::Pending { since: 0, wait: 0 }).await?;
+        Ok(answer["vault"].clone())
+    }
+
+    /// Sends the master password, as the app's unlock card does.
+    pub async fn unlock_vault(&self, password: &str) -> Result<Value, String> {
+        let password = agent_vault_protocol::Password::new(password.to_owned());
+        self.call(agent_vault_protocol::Request::VaultUnlock { password }).await
+    }
+
     /// Waits until the broker shows one open request, and returns it.
     pub async fn next_request(&self) -> agent_vault_protocol::Item {
         for _ in 0..100 {

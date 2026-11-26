@@ -12,13 +12,13 @@ use rune::{
 
 use self::{
     history::history_page,
-    requests::{setup, status, update_banner},
+    requests::{logged_out, setup, status, unlock, update_banner},
     settings::settings_page,
     widgets::{accent, lock_glyph, request},
 };
 use crate::{
     install,
-    net::{Command, Link},
+    net::{Command, Link, Vault},
     state::{Card, Page, Sends, State},
 };
 
@@ -86,15 +86,24 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         body = body.child(history_page(s, t));
     } else if s.snap.link == Link::NotPaired || s.snap.busy.as_deref() == Some("pair") {
         body = body.child(setup(s, t, dark));
-    } else if s.snap.items.is_empty() {
-        let note = match &s.snap.link {
-            Link::Offline(reason) => reason.clone(),
-            _ => "No requests. New requests show here, in the corner of the screen, and in the tray menu.".into(),
-        };
-        body = body.child(text(note).key("empty").font(type_::BODY).color(t.text_secondary).wrap());
     } else {
-        for (i, item) in s.snap.items.iter().enumerate() {
-            body = body.child(request::<State>(item, &s.snap, t, dark, i == 0));
+        if s.snap.link == Link::Connected {
+            match s.snap.vault {
+                Vault::Locked => body = body.child(unlock(s, t, dark)),
+                Vault::LoggedOut => body = body.child(logged_out(t)),
+                Vault::Unknown | Vault::Unlocked => {}
+            }
+        }
+        if s.snap.items.is_empty() {
+            let note = match &s.snap.link {
+                Link::Offline(reason) => reason.clone(),
+                _ => "No requests. New requests show here, in the corner of the screen, and in the tray menu.".into(),
+            };
+            body = body.child(text(note).key("empty").font(type_::BODY).color(t.text_secondary).wrap());
+        } else {
+            for (i, item) in s.snap.items.iter().enumerate() {
+                body = body.child(request::<State>(item, &s.snap, t, dark, i == 0));
+            }
         }
     }
     if let Some(message) = &s.snap.message {
@@ -112,7 +121,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let first = s.snap.items.first().map(|i| i.id.clone());
-    let idle = s.snap.busy.is_none() && s.snap.link == Link::Connected && s.page == Page::Requests;
+    // Esc in the password field must not deny a request.
+    let typing = tx.focused() == Some("password");
+    let idle = s.snap.busy.is_none() && s.snap.link == Link::Connected && s.page == Page::Requests && !typing;
     match (&ev.key, first) {
         (Key::Enter, Some(id)) if idle => s.send(Command::Approve(id)),
         (Key::Escape, Some(id)) if idle => s.send(Command::Deny(id)),
