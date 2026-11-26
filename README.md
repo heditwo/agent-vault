@@ -234,6 +234,8 @@ To render the app's screens without a display: `cargo run --manifest-path deskto
 
 The app has no code signature, so Windows SmartScreen warns the first time you start it.
 
+For the options of an iPhone app of your own in place of Hark, see [docs/ios-app.md](docs/ios-app.md).
+
 ## Tests
 
 ```sh
