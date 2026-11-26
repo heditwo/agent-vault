@@ -1,6 +1,13 @@
 //! Writing to the vault: a password change or a new login. The broker makes the password and
 //! gives it to the agent, and saves it to Bitwarden only after the agent confirms that the site
 //! accepted it. Each change is on disk before the agent has the password, so it cannot be lost.
+//!
+//! A file in the pending directory is JSON. `id`, `op`, `status`, `host`, `url`, `name`,
+//! `username`, `entry_id`, `created` and `caller` are plain, so `agent-vault pending` lists them
+//! while the vault is locked. With `"sealed": true`, `old_password`, `new_password` and `notes`
+//! are encrypted with the vault key (`Vault::seal`): other programs of the same user can read
+//! the file, and only the unlocked broker can read the passwords. A file from an older broker
+//! has them in clear text, and the broker seals it at the first unlock.
 
 use std::{
     collections::HashMap,
@@ -21,6 +28,7 @@ use crate::{
     reply::Reply,
     secrets::given,
     site::Site,
+    vault::{LookupError, Vault, VaultState},
 };
 
 const MIN_LENGTH: u32 = 12;
@@ -46,6 +54,17 @@ enum Status {
     Unconfirmed,
 }
 
+/// The fields of a pending file that hold secrets.
+const SEALED_FIELDS: [&str; 3] = ["old_password", "new_password", "notes"];
+
+/// The secret values, encrypted with the vault key.
+#[derive(Serialize, Clone, Default)]
+struct Sealed {
+    old_password: Option<String>,
+    new_password: String,
+    notes: Option<String>,
+}
+
 #[derive(Serialize, Clone)]
 struct PendingWrite {
     id: String,
@@ -56,15 +75,39 @@ struct PendingWrite {
     name: String,
     username: Option<String>,
     entry_id: Option<String>,
+    #[serde(skip)]
     old_password: Option<String>,
+    #[serde(skip)]
     new_password: String,
+    #[serde(skip)]
     notes: Option<String>,
     created: String,
     caller: Option<String>,
+    /// Made when the write starts, so a later status change does not need the vault unlocked.
+    #[serde(flatten)]
+    sealed: Sealed,
     #[serde(skip)]
     scope: String,
     #[serde(skip)]
     expires: Instant,
+}
+
+impl PendingWrite {
+    fn seal(&mut self, vault: &Vault) -> Result<(), String> {
+        let seal = |value: &Option<String>| value.as_deref().map(|value| vault.seal(value)).transpose();
+        self.sealed = Sealed {
+            old_password: seal(&self.old_password)?,
+            new_password: vault.seal(&self.new_password)?,
+            notes: seal(&self.notes)?,
+        };
+        Ok(())
+    }
+
+    fn record(&self) -> Result<String, serde_json::Error> {
+        let mut record = serde_json::to_value(self)?;
+        record["sealed"] = true.into();
+        serde_json::to_string_pretty(&record)
+    }
 }
 
 #[derive(Deserialize)]
@@ -97,7 +140,7 @@ impl Writes {
     /// Makes the directory and returns how many changes an earlier run left in it.
     pub fn prepare(&self) -> std::io::Result<usize> {
         files::create_private_dir(&self.dir)?;
-        Ok(fs::read_dir(&self.dir)?.filter(|entry| entry.is_ok()).count())
+        Ok(records(&self.dir).len())
     }
 
     fn file(&self, id: &str) -> PathBuf {
@@ -105,7 +148,7 @@ impl Writes {
     }
 
     fn save_file(&self, write: &PendingWrite) -> std::io::Result<()> {
-        files::write_private(&self.file(&write.id), serde_json::to_string_pretty(write)?.as_bytes())
+        files::replace_private(&self.file(&write.id), write.record()?.as_bytes())
     }
 
     fn keep_as(&self, write: &mut PendingWrite, status: Status) {
@@ -115,7 +158,8 @@ impl Writes {
         }
     }
 
-    fn start(&self, write: PendingWrite) -> Result<(), Reply> {
+    fn start(&self, vault: &Vault, mut write: PendingWrite) -> Result<(), Reply> {
+        write.seal(vault).map_err(|_| Reply::vault_locked())?;
         self.save_file(&write).map_err(|e| {
             log::event(json!({ "event": "state_error", "error": e.to_string() }));
             Reply::error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the pending change.")
@@ -233,11 +277,12 @@ pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
         notes: entry.notes().map(str::to_owned),
         created: log::timestamp(),
         caller: caller.label.clone(),
+        sealed: Sealed::default(),
         scope: caller.scope.clone(),
         expires: Instant::now() + app.config.write_timeout,
     };
     let id = write.id.clone();
-    app.writes.start(write)?;
+    app.writes.start(&app.vault, write)?;
     log::event(json!({ "event": "change_started", "write_id": id, "host": host, "entry": name }));
     Ok(Reply::ok(json!({
         "write_id": id,
@@ -271,7 +316,7 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
         return Err(Reply::vault_locked());
     }
     app.vault.sync().await;
-    if app.vault.find_login(&checked.site, Some(&user)).await.is_ok() {
+    if matches!(app.vault.find_login(&checked.site, Some(&user)).await, Ok(_) | Err(LookupError::NeedsMasterPassword)) {
         return Err(Reply::error(
             StatusCode::CONFLICT,
             "A login for this site and user already exists. Use /change to change its password.",
@@ -312,11 +357,12 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
         notes: None,
         created: log::timestamp(),
         caller: caller.label.clone(),
+        sealed: Sealed::default(),
         scope: caller.scope.clone(),
         expires: Instant::now() + app.config.write_timeout,
     };
     let id = write.id.clone();
-    app.writes.start(write)?;
+    app.writes.start(&app.vault, write)?;
     log::event(json!({ "event": "create_started", "write_id": id, "host": host, "entry": name }));
     Ok(Reply::ok(json!({
         "write_id": id,
@@ -390,33 +436,155 @@ async fn notify_unsaved(app: &App, write: &PendingWrite, what: &str) {
     };
     app.hark
         .notify(&format!(
-            "The {op} for {} ({}) {what}. The password is kept on the vault machine. Run 'agent-vault pending' to see it.",
+            "The {op} for {} ({}) {what}. The broker keeps the password, encrypted. Run 'agent-vault pending' to see it.",
             write.host,
             prompt::name(&write.name)
         ))
         .await;
 }
 
-/// After a start: marks the changes that the last run left open, and tells the person. Their
-/// write IDs died with that run, so the agent can no longer confirm them.
-pub async fn report_interrupted(app: Arc<App>) {
-    let Ok(entries) = fs::read_dir(&app.writes.dir) else {
-        return;
+/// The pending files and their contents. A file that is not JSON is not a change.
+fn records(dir: &std::path::Path) -> Vec<(PathBuf, Value)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
     };
-    let mut sites = Vec::new();
-    for path in entries.flatten().map(|entry| entry.path()) {
-        let Ok(text) = fs::read_to_string(&path) else { continue };
-        let Ok(mut write) = serde_json::from_str::<Value>(&text) else {
-            continue;
+    let mut records: Vec<(PathBuf, Value)> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .filter_map(|path| {
+            let record = serde_json::from_str::<Value>(&fs::read_to_string(&path).ok()?).ok()?;
+            record.is_object().then_some((path, record))
+        })
+        .collect();
+    records.sort_by(|(_, a), (_, b)| a["created"].as_str().cmp(&b["created"].as_str()));
+    records
+}
+
+fn write_record(path: &std::path::Path, record: &Value) -> std::io::Result<()> {
+    files::replace_private(path, serde_json::to_string_pretty(record)?.as_bytes())
+}
+
+/// A write ID: 24 hexadecimal characters. Nothing else can name a file.
+fn is_write_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+impl Writes {
+    /// The changes that were not saved, without their secrets.
+    pub fn list(&self) -> Vec<Value> {
+        const SHOWN: [&str; 9] = ["id", "op", "status", "host", "url", "name", "username", "created", "caller"];
+        records(&self.dir)
+            .into_iter()
+            .map(|(_, record)| SHOWN.iter().map(|field| ((*field).to_owned(), record[*field].clone())).collect())
+            .collect()
+    }
+
+    /// One change with its passwords. Needs the vault unlocked.
+    pub fn show(&self, vault: &Vault, id: &str) -> Result<Value, Reply> {
+        let not_found =
+            || Reply::error(StatusCode::NOT_FOUND, "No pending change has this ID. See 'agent-vault pending'.");
+        if !is_write_id(id) {
+            return Err(not_found());
+        }
+        let text = fs::read_to_string(self.file(id)).map_err(|_| not_found())?;
+        let mut record: Value = serde_json::from_str(&text).map_err(|_| not_found())?;
+        if record["sealed"] == true {
+            for field in SEALED_FIELDS {
+                if let Some(sealed) = record[field].as_str() {
+                    let opened = vault.open_sealed(sealed).map_err(|e| {
+                        Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &format!("The {field} does not decrypt: {e}"))
+                    })?;
+                    record[field] = opened.into();
+                }
+            }
+        }
+        if let Some(record) = record.as_object_mut() {
+            record.remove("sealed");
+        }
+        Ok(record)
+    }
+
+    /// Deletes one change, or all with `None`. Returns how many it deleted.
+    pub fn clear(&self, id: Option<&str>) -> Result<usize, Reply> {
+        let paths: Vec<PathBuf> = match id {
+            Some(id) if is_write_id(id) && self.file(id).is_file() => vec![self.file(id)],
+            Some(_) => {
+                return Err(Reply::error(
+                    StatusCode::NOT_FOUND,
+                    "No pending change has this ID. See 'agent-vault pending'.",
+                ));
+            }
+            None => records(&self.dir).into_iter().map(|(path, _)| path).collect(),
         };
+        let mut deleted = 0;
+        for path in paths {
+            match fs::remove_file(&path) {
+                Ok(()) => deleted += 1,
+                Err(e) => {
+                    return Err(Reply::error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Cannot delete a change: {e}"),
+                    ));
+                }
+            }
+        }
+        log::event(json!({ "event": "pending_cleared", "count": deleted }));
+        Ok(deleted)
+    }
+
+    /// Encrypts the secrets of the files that an older broker wrote in clear text. Returns how
+    /// many files it sealed.
+    fn seal_old_files(&self, vault: &Vault) -> usize {
+        let mut sealed = 0;
+        for (path, mut record) in records(&self.dir) {
+            if record["sealed"] == true {
+                continue;
+            }
+            let mut failed = false;
+            for field in SEALED_FIELDS {
+                if let Some(clear) = record[field].as_str() {
+                    match vault.seal(clear) {
+                        Ok(value) => record[field] = value.into(),
+                        Err(_) => failed = true,
+                    }
+                }
+            }
+            record["sealed"] = true.into();
+            if !failed && write_record(&path, &record).is_ok() {
+                sealed += 1;
+            }
+        }
+        sealed
+    }
+}
+
+/// After a start: tells the person about the changes that the last run left open, then seals
+/// the files of an older broker at the first unlock.
+pub async fn after_start(app: Arc<App>) {
+    report_interrupted(&app).await;
+    let mut changes = app.vault.changes();
+    while app.vault.state().await != VaultState::Unlocked {
+        if changes.changed().await.is_err() {
+            return;
+        }
+    }
+    let sealed = app.writes.seal_old_files(&app.vault);
+    if sealed > 0 {
+        log::event(json!({ "event": "pending_sealed", "count": sealed }));
+    }
+}
+
+/// Marks the changes that the last run left open, and tells the person. Their write IDs died
+/// with that run, so the agent can no longer confirm them.
+async fn report_interrupted(app: &App) {
+    let mut sites = Vec::new();
+    for (path, mut write) in records(&app.writes.dir) {
         if write["status"] != "pending" {
             continue;
         }
         write["status"] = "interrupted".into();
-        let Ok(text) = serde_json::to_string_pretty(&write) else {
-            continue;
-        };
-        if files::write_private(&path, text.as_bytes()).is_ok() {
+        if write_record(&path, &write).is_ok() {
             sites.push(write["host"].as_str().unwrap_or("?").to_owned());
         }
     }

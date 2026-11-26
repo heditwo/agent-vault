@@ -10,11 +10,16 @@ use url::Url;
 
 pub const DEFAULT_SERVER: &str = "https://vault.bitwarden.com";
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// What the Bitwarden servers expect from a client. A recent version makes them send all the
-/// fields of an item.
+/// The values that rbw 1.15.0 sends (`src/api.rs`, `reqwest_client` and `sync`), so that the
+/// requests that the broker makes itself and the requests that rbw makes look like one client
+/// to the server. rbw keeps them private. rbw sends its own version on most requests and
+/// `2024.12.0` on `/sync`, because with an older version Vaultwarden leaves out some items.
+/// The broker's own requests read and write whole items, as `/sync` does, so they send the
+/// version of `/sync`.
 const CLIENT_NAME: &str = "cli";
 const CLIENT_VERSION: &str = "2024.12.0";
 const DEVICE_TYPE: &str = "8";
+pub const RBW_VERSION: &str = "1.15.0";
 
 /// Reads a server URL as the person types it. Plain `http` is accepted only for this machine:
 /// to any other host it would send the login without encryption.
@@ -57,6 +62,35 @@ impl Server {
         }
     }
 
+    /// A new access token for the refresh token. `Unauthorized` means that the server refused
+    /// the refresh token: it expired, or the person removed this device's login.
+    pub async fn refresh(&self, http: &reqwest::Client, refresh_token: &str) -> Result<String, RequestError> {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("client_id", CLIENT_NAME)
+            .append_pair("refresh_token", refresh_token)
+            .finish();
+        let response = headers(http.post(format!("{}/connect/token", self.identity)))
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| RequestError::Failed(format!("The server did not answer: {e}")))?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => return Err(RequestError::Unauthorized),
+            status => return Err(RequestError::Failed(format!("The server did not renew the login ({status})."))),
+        }
+        let answer: Value = response
+            .json()
+            .await
+            .map_err(|_| RequestError::Failed("The server sent a login that is not JSON.".into()))?;
+        answer["access_token"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| RequestError::Failed("The server sent no access token.".into()))
+    }
+
     pub fn client(&self) -> rbw::api::Client {
         rbw::api::Client::new(&self.api, &self.identity, &self.ui, None)
     }
@@ -91,13 +125,21 @@ pub enum RequestError {
     Failed(String),
 }
 
-async fn send(request: reqwest::RequestBuilder, token: &str) -> Result<reqwest::Response, RequestError> {
-    let response = request
-        .bearer_auth(token)
+/// The HTTP client for the broker's own requests, with the user agent of rbw's client.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder().user_agent(format!("rbw/{RBW_VERSION}")).build().expect("HTTP client")
+}
+
+fn headers(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    request
         .header("Bitwarden-Client-Name", CLIENT_NAME)
         .header("Bitwarden-Client-Version", CLIENT_VERSION)
         .header("Device-Type", DEVICE_TYPE)
         .timeout(TIMEOUT)
+}
+
+async fn send(request: reqwest::RequestBuilder, token: &str) -> Result<reqwest::Response, RequestError> {
+    let response = headers(request.bearer_auth(token))
         .send()
         .await
         .map_err(|e| RequestError::Failed(format!("The server did not answer: {e}")))?;
@@ -144,7 +186,13 @@ pub fn edit_request(cipher: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{Server, normalize};
+    use super::{RBW_VERSION, Server, normalize};
+
+    #[test]
+    fn the_copied_rbw_version_is_the_version_that_the_broker_uses() {
+        let manifest = include_str!("../../Cargo.toml");
+        assert!(manifest.contains(&format!("rbw = {{ version = \"={RBW_VERSION}\"")), "update RBW_VERSION");
+    }
 
     #[test]
     fn a_server_url_needs_https_except_on_this_machine() {

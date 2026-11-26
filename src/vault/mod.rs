@@ -39,6 +39,11 @@ pub use self::server::DEFAULT_SERVER;
 /// Longer passwords do not fit in the locked memory that rbw keeps them in.
 const MAX_PASSWORD_BYTES: usize = 1024;
 const PERIODIC_SYNC: Duration = Duration::from_secs(15 * 60);
+/// Bitwarden apps ask for the master password again before they show such an item. The broker
+/// has no terminal to ask in, and the person's approval on the phone is not the master
+/// password, so the broker never releases it.
+pub const NEEDS_MASTER_PASSWORD: &str = "This item needs the master password each time. Agents cannot use it.";
+const LOG_IN_AGAIN: &str = "The server no longer accepts the saved login. Run 'agent-vault login' again.";
 
 #[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -86,10 +91,18 @@ impl Kind {
 
 pub enum LookupError {
     Locked,
+    /// The item has "master password re-prompt" on.
+    NeedsMasterPassword,
     NoLogin,
     SeveralLogins,
-    NoneNamed { kind: Kind, available: Vec<Value> },
-    SeveralNamed { kind: Kind, available: Vec<Value> },
+    NoneNamed {
+        kind: Kind,
+        available: Vec<Value>,
+    },
+    SeveralNamed {
+        kind: Kind,
+        available: Vec<Value>,
+    },
     Unreadable(String),
 }
 
@@ -97,6 +110,7 @@ impl From<LookupError> for Reply {
     fn from(error: LookupError) -> Reply {
         match error {
             LookupError::Locked => Reply::vault_locked(),
+            LookupError::NeedsMasterPassword => Reply::error(StatusCode::FORBIDDEN, NEEDS_MASTER_PASSWORD),
             LookupError::NoLogin => Reply::error(StatusCode::NOT_FOUND, "No entry matches this site."),
             LookupError::SeveralLogins => Reply::error(
                 StatusCode::CONFLICT,
@@ -148,9 +162,7 @@ impl UnlockError {
     /// The text for the person who typed the password.
     pub fn message(&self) -> String {
         match self {
-            UnlockError::NotLoggedIn => {
-                "No Bitwarden account is set up. Run 'agent-vaultd login' on the vault machine.".into()
-            }
+            UnlockError::NotLoggedIn => "No Bitwarden account is set up. Run 'agent-vault login'.".into(),
             UnlockError::WrongPassword => "The master password is wrong.".into(),
             UnlockError::TooManyAttempts { retry_in } => {
                 format!("Too many wrong passwords. Try again in {} seconds.", retry_in.as_secs().max(1))
@@ -254,6 +266,8 @@ struct State {
     cache: Option<Arc<Cache>>,
     keys: Option<Arc<Unlocked>>,
     access_token: Option<String>,
+    /// The server refused the refresh token. Only a new login helps.
+    login_refused: bool,
     limit: Limit,
 }
 
@@ -267,11 +281,13 @@ pub struct Vault {
     /// One login or unlock at a time, so that the limit counts each attempt.
     unlocking: tokio::sync::Mutex<()>,
     syncing: tokio::sync::Mutex<()>,
+    /// Runs each time the keys leave memory, by any path.
+    on_lock: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Vault {
     /// Reads the files of an earlier run. The vault starts locked.
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf, on_lock: impl Fn() + Send + Sync + 'static) -> Self {
         let store = Store::new(dir);
         let state = State {
             account: store.load(store::ACCOUNT),
@@ -281,16 +297,24 @@ impl Vault {
         };
         Vault {
             store,
-            http: reqwest::Client::new(),
+            http: server::http_client(),
             state: Mutex::new(state),
             changed: tokio::sync::watch::Sender::new(0),
             unlocking: tokio::sync::Mutex::default(),
             syncing: tokio::sync::Mutex::default(),
+            on_lock: Box::new(on_lock),
         }
     }
 
     fn state_now(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
+    }
+
+    /// Call with the state locked, so that no request sees the vault unlocked again before the
+    /// approvals are gone.
+    fn locked(&self) {
+        (self.on_lock)();
+        self.state_changed();
     }
 
     fn state_changed(&self) {
@@ -325,6 +349,12 @@ impl Vault {
             .map(|account| (account.server.clone(), account.email.clone()))
     }
 
+    /// True when the server refused the saved login. The vault still works from its copy of the
+    /// items until a new login.
+    pub fn login_refused(&self) -> bool {
+        self.state_now().login_refused
+    }
+
     fn logged_in(&self) -> Option<(Account, Session)> {
         let state = self.state_now();
         Some((state.account.clone()?, state.session.clone()?))
@@ -335,10 +365,9 @@ impl Vault {
         Some((state.keys.clone()?, state.cache.clone()?))
     }
 
-    /// Puts the keys in memory. The key derivation runs on another thread, so the broker
-    /// answers other requests while it runs.
-    pub async fn unlock(&self, master_password: &str) -> Result<(), UnlockError> {
-        let _one_at_a_time = self.unlocking.lock().await;
+    /// Opens the keys with the master password. Each wrong password counts against the limit,
+    /// on every path that checks one.
+    async fn open_with(&self, master_password: &str) -> Result<Unlocked, UnlockError> {
         let (account, session, cache) = {
             let state = self.state_now();
             state.limit.check(Instant::now()).map_err(|retry_in| UnlockError::TooManyAttempts { retry_in })?;
@@ -346,7 +375,7 @@ impl Vault {
                 return Err(UnlockError::NotLoggedIn);
             };
             let cache = state.cache.clone().ok_or_else(|| {
-                UnlockError::Failed("there are no items from the server. Run 'agent-vaultd login' again.".into())
+                UnlockError::Failed("there are no items from the server. Run 'agent-vault login' again.".into())
             })?;
             (account, session, cache)
         };
@@ -359,10 +388,7 @@ impl Vault {
         match opened {
             Some(Ok(keys)) => {
                 state.limit.right_password();
-                state.keys = Some(Arc::new(keys));
-                log::event(json!({ "event": "unlocked" }));
-                self.state_changed();
-                Ok(())
+                Ok(keys)
             }
             None | Some(Err(RbwError::IncorrectPassword { .. })) => {
                 state.limit.wrong_password(Instant::now());
@@ -373,12 +399,45 @@ impl Vault {
         }
     }
 
+    /// Puts the keys in memory. The key derivation runs on another thread, so the broker
+    /// answers other requests while it runs.
+    pub async fn unlock(&self, master_password: &str) -> Result<(), UnlockError> {
+        let _one_at_a_time = self.unlocking.lock().await;
+        let keys = self.open_with(master_password).await?;
+        self.state_now().keys = Some(Arc::new(keys));
+        log::event(json!({ "event": "unlocked" }));
+        self.state_changed();
+        Ok(())
+    }
+
+    /// Checks the master password and does not change the state of the vault. The control
+    /// socket asks for it before it shows a password or pairs a device: any program of the
+    /// person can reach that socket, and the master password is what such a program does not
+    /// know.
+    pub async fn check_password(&self, master_password: &str) -> Result<(), UnlockError> {
+        let _one_at_a_time = self.unlocking.lock().await;
+        self.open_with(master_password).await.map(drop)
+    }
+
     /// Removes the keys from memory.
     pub async fn lock(&self) {
-        if self.state_now().keys.take().is_some() {
+        let mut state = self.state_now();
+        if state.keys.take().is_some() {
             log::event(json!({ "event": "locked" }));
-            self.state_changed();
+            self.locked();
         }
+    }
+
+    /// Encrypts a value with the vault key, for a file that only the broker reads back.
+    pub fn seal(&self, text: &str) -> Result<String, String> {
+        let keys = self.state_now().keys.clone().ok_or("The vault is locked.")?;
+        items::encrypt(&keys.vault, text)
+    }
+
+    /// Decrypts a value from `seal`.
+    pub fn open_sealed(&self, sealed: &str) -> Result<String, String> {
+        let keys = self.state_now().keys.clone().ok_or("The vault is locked.")?;
+        items::decrypt(&keys.vault, sealed)
     }
 
     fn device_id(&self) -> String {
@@ -463,15 +522,21 @@ impl Vault {
 
         let mut state = self.state_now();
         log::event(json!({ "event": "logged_in", "server": account.server, "items": cache.entries.len() }));
+        let replaced = state.keys.is_some();
         *state = State {
             account: Some(account),
             session: Some(session),
             cache: Some(cache),
             keys: Some(Arc::new(keys)),
             access_token: Some(access_token),
+            login_refused: false,
             limit: Limit::default(),
         };
-        self.state_changed();
+        if replaced {
+            self.locked();
+        } else {
+            self.state_changed();
+        }
         Ok(())
     }
 
@@ -510,16 +575,28 @@ impl Vault {
         Ok(())
     }
 
-    async fn access_token(&self, client: &rbw::api::Client, session: &Session, renew: bool) -> Result<String, String> {
+    async fn access_token(&self, server: &Server, session: &Session, renew: bool) -> Result<String, String> {
         if !renew && let Some(token) = self.state_now().access_token.clone() {
             return Ok(token);
         }
-        let token = client
-            .exchange_refresh_token_async(&session.refresh_token)
-            .await
-            .map_err(|e| format!("The server did not accept the saved login ({e}). Run 'agent-vaultd login' again."))?;
-        self.state_now().access_token = Some(token.clone());
-        Ok(token)
+        match server.refresh(&self.http, &session.refresh_token).await {
+            Ok(token) => {
+                let mut state = self.state_now();
+                state.access_token = Some(token.clone());
+                state.login_refused = false;
+                Ok(token)
+            }
+            Err(RequestError::Unauthorized) => {
+                let mut state = self.state_now();
+                if !state.login_refused {
+                    log::event(json!({ "event": "login_refused", "hint": "Run 'agent-vault login'." }));
+                    state.login_refused = true;
+                    self.state_changed();
+                }
+                Err(LOG_IN_AGAIN.into())
+            }
+            Err(RequestError::Failed(message)) => Err(message),
+        }
     }
 
     /// Gets the items from the server and replaces the copy on disk. A failure goes to the log,
@@ -533,10 +610,11 @@ impl Vault {
     pub async fn try_sync(&self) -> Result<(), String> {
         let _one_at_a_time = self.syncing.lock().await;
         let (account, mut session) = self.logged_in().ok_or("No Bitwarden account is set up.")?;
-        let client = Server::new(&account.server).client();
-        let token = self.access_token(&client, &session, false).await?;
+        let server = Server::new(&account.server);
+        let client = server.client();
+        let token = self.access_token(&server, &session, false).await?;
         let synced = match client.sync(&token).await {
-            Err(RbwError::RequestUnauthorized) => client.sync(&self.access_token(&client, &session, true).await?).await,
+            Err(RbwError::RequestUnauthorized) => client.sync(&self.access_token(&server, &session, true).await?).await,
             synced => synced,
         };
         let (protected_key, protected_private_key, org_keys, entries) =
@@ -562,7 +640,7 @@ impl Vault {
             state.keys = None;
             state.session = Some(session);
             log::event(json!({ "event": "locked", "why": "The account has a new encryption key." }));
-            self.state_changed();
+            self.locked();
         }
         Ok(())
     }
@@ -591,7 +669,11 @@ impl Vault {
                 found = Some(entry);
             }
         }
-        Entry::open(&keys, found.ok_or(LookupError::NoLogin)?).map_err(LookupError::Unreadable)
+        let found = found.ok_or(LookupError::NoLogin)?;
+        if found.master_password_reprompt() {
+            return Err(LookupError::NeedsMasterPassword);
+        }
+        Entry::open(&keys, found).map_err(LookupError::Unreadable)
     }
 
     /// A card or an identity by name. Without a name, the only item of that kind.
@@ -607,9 +689,12 @@ impl Vault {
             if wanted.as_deref().is_none_or(|wanted| item_name.to_lowercase() == wanted) {
                 matches.push(entry);
             }
-            available.push(Value::from(item_name));
+            if !entry.master_password_reprompt() {
+                available.push(Value::from(item_name));
+            }
         }
         match matches.as_slice() {
+            [only] if only.master_password_reprompt() => Err(LookupError::NeedsMasterPassword),
             [only] => Entry::open(&keys, only).map_err(LookupError::Unreadable),
             [] => Err(LookupError::NoneNamed { kind, available }),
             _ => Err(LookupError::SeveralNamed { kind, available }),
@@ -623,7 +708,11 @@ impl Vault {
     }
 
     pub async fn one_time_code(&self, id: &str) -> Option<String> {
-        let secret = self.get(id).await?.field("totp")?.to_owned();
+        let entry = self.get(id).await?;
+        if entry.needs_master_password() {
+            return None;
+        }
+        let secret = entry.field("totp")?.to_owned();
         items::one_time_code(&secret)
             .inspect_err(|error| log::event(json!({ "event": "code_failed", "error": error })))
             .ok()
@@ -646,11 +735,10 @@ impl Vault {
     ) -> Result<(), String> {
         let (account, session) = self.logged_in().ok_or("No Bitwarden account is set up.")?;
         let server = Server::new(&account.server);
-        let client = server.client();
-        let token = self.access_token(&client, &session, false).await?;
+        let token = self.access_token(&server, &session, false).await?;
         let (token, cipher) = match server.get_cipher(&self.http, &token, id).await {
             Err(RequestError::Unauthorized) => {
-                let token = self.access_token(&client, &session, true).await?;
+                let token = self.access_token(&server, &session, true).await?;
                 let cipher = server.get_cipher(&self.http, &token, id).await;
                 (token, cipher)
             }
@@ -661,6 +749,9 @@ impl Vault {
             RequestError::Failed(message) => message,
         })?;
 
+        if cipher["reprompt"].as_u64().is_some_and(|reprompt| reprompt != 0) {
+            return Err(NEEDS_MASTER_PASSWORD.into());
+        }
         let request = {
             let (keys, _) = self.unlocked().ok_or("The vault is locked.")?;
             let key = keys.item_key(cipher["organizationId"].as_str(), cipher["key"].as_str())?;
@@ -700,15 +791,15 @@ impl Vault {
             };
             (encrypt(name)?, data)
         };
-        let client = Server::new(&account.server).client();
+        let server = Server::new(&account.server);
         let add = |token: String| {
             let (client, name, data) = (Server::new(&account.server).client(), name.clone(), data.clone());
             // rbw's client makes this request with a blocking HTTP client.
             blocking(move || client.add(&token, &name, &data, None, None))
         };
-        let token = self.access_token(&client, &session, false).await?;
+        let token = self.access_token(&server, &session, false).await?;
         let added = match add(token).await? {
-            Err(RbwError::RequestUnauthorized) => add(self.access_token(&client, &session, true).await?).await?,
+            Err(RbwError::RequestUnauthorized) => add(self.access_token(&server, &session, true).await?).await?,
             added => added,
         };
         added.map_err(|e| format!("The server did not save the login: {e}"))

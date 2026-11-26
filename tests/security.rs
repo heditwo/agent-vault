@@ -157,7 +157,7 @@ async fn text_from_the_agent_cannot_add_lines_to_the_prompt() {
 }
 
 #[tokio::test]
-async fn files_with_secrets_are_readable_only_by_the_vault_user() {
+async fn files_with_secrets_are_readable_only_by_their_owner() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let broker = Broker::start().await;
@@ -221,7 +221,7 @@ async fn a_locked_vault_gives_nothing_and_asks_nobody() {
         assert!(answer["error"].as_str().unwrap().contains("agent-vault unlock"));
     }
     assert!(broker.hark.prompts().is_empty());
-    assert_eq!(broker.health().await, json!({ "ok": true, "unlocked": false, "state": "locked" }));
+    assert_eq!(broker.health().await, json!({ "ok": true, "unlocked": false, "state": "locked", "hark": true }));
 }
 
 #[tokio::test]
@@ -257,9 +257,9 @@ async fn after_a_restart_the_vault_is_locked_and_unlocks_without_the_server() {
 async fn a_broker_without_an_account_says_so() {
     let broker = Broker::start_logged_out().await;
 
-    assert_eq!(broker.health().await, json!({ "ok": true, "unlocked": false, "state": "logged_out" }));
+    assert_eq!(broker.health().await, json!({ "ok": true, "unlocked": false, "state": "logged_out", "hark": true }));
     let run = broker.unlock_with(&broker.account.password.clone()).await;
-    assert!(!run.success && run.stderr.contains("agent-vaultd login"), "{}", run.stderr);
+    assert!(!run.success && run.stderr.contains("agent-vault login"), "{}", run.stderr);
     let run = broker.run(&["status"], "").await;
     assert!(run.success && run.stdout.contains("No Bitwarden account"), "{}", run.stdout);
 
@@ -341,4 +341,210 @@ async fn another_process_of_the_same_user_cannot_read_the_brokers_memory() {
     assert!(control.is_ok(), "this test can read the memory of an ordinary child: {control:?}");
     let error = broker_memory.expect_err("the broker's memory must not be readable");
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+}
+
+fn contains(bytes: &[u8], secret: &str) -> bool {
+    bytes.windows(secret.len()).any(|window| window == secret.as_bytes())
+}
+
+#[tokio::test]
+async fn a_pending_change_holds_no_password_in_clear_text() {
+    let broker = Broker::start().await;
+    let notes = "recovery code 7341-9920";
+    let id = broker.item("Bank").await["id"].as_str().unwrap().to_owned();
+    broker.account.set_notes(&id, notes).await;
+    broker.sync().await;
+    let (status, changed) = broker.post("/change", json!({ "url": "https://mybank.com", "reason": "Rotate" })).await;
+    assert_eq!(status, 200, "{changed}");
+    let (status, created) =
+        broker.post("/create", json!({ "url": "https://new.example", "user": "me", "reason": "Sign up" })).await;
+    assert_eq!(status, 200, "{created}");
+    broker.post("/cancel", json!({ "write_id": changed["write_id"] })).await;
+
+    let secrets =
+        ["bank-password", notes, changed["new_password"].as_str().unwrap(), created["password"].as_str().unwrap()];
+    for file in files_in(&broker.dir.join("pending")) {
+        let bytes = std::fs::read(&file).unwrap();
+        for secret in secrets {
+            assert!(!contains(&bytes, secret), "{secret:?} is in {file:?}");
+        }
+    }
+
+    broker.lock().await;
+    let list = broker.run(&["pending"], "").await;
+    assert!(list.success, "{}", list.stderr);
+    assert!(list.stdout.contains("mybank.com") && list.stdout.contains("cancelled"), "{}", list.stdout);
+    assert!(list.stdout.contains("new.example"), "{}", list.stdout);
+    assert!(secrets.iter().all(|secret| !list.stdout.contains(secret)), "{}", list.stdout);
+    let shown = broker.pending_show(changed["write_id"].as_str().unwrap()).await;
+    assert!(!shown.success && shown.stderr.contains("agent-vault unlock"), "{}", shown.stderr);
+
+    broker.unlock().await;
+    let shown = broker.pending_show(changed["write_id"].as_str().unwrap()).await;
+    assert!(shown.success, "{}", shown.stderr);
+    assert!(shown.stdout.contains("Old password:  bank-password"), "{}", shown.stdout);
+    assert!(shown.stdout.contains(&format!("New password:  {}", secrets[2])), "{}", shown.stdout);
+}
+
+#[tokio::test]
+async fn a_pending_file_from_an_older_broker_is_sealed_at_the_first_unlock() {
+    let mut broker = Broker::start().await;
+    let id = "0123456789abcdef01234567";
+    let old = json!({ "id": id, "op": "change", "status": "cancelled", "host": "github.com",
+        "url": "https://github.com", "name": "GitHub", "username": "hedi", "entry_id": "x",
+        "old_password": "old-clear-text-1", "new_password": "new-clear-text-2", "notes": "notes-clear-text-3",
+        "created": "2026-01-01T00:00:00Z", "caller": null });
+    let file = broker.dir.join(format!("pending/{id}.json"));
+    std::fs::write(&file, old.to_string()).unwrap();
+
+    broker.restart().await;
+    assert!(contains(&std::fs::read(&file).unwrap(), "new-clear-text-2"), "the vault is locked: nothing to seal with");
+    broker.unlock().await;
+    assert_eq!(broker.wait_for_event("pending_sealed").await["count"], 1);
+
+    let bytes = std::fs::read(&file).unwrap();
+    for secret in ["old-clear-text-1", "new-clear-text-2", "notes-clear-text-3"] {
+        assert!(!contains(&bytes, secret), "{secret} is still in the file");
+    }
+    let shown = broker.pending_show(id).await;
+    assert!(shown.success, "{}", shown.stderr);
+    assert!(shown.stdout.contains("old-clear-text-1") && shown.stdout.contains("new-clear-text-2"), "{}", shown.stdout);
+}
+
+#[tokio::test]
+async fn showing_a_pending_password_needs_the_master_password_again() {
+    let broker = Broker::start().await;
+    let (_, started) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
+    let id = started["write_id"].as_str().unwrap();
+    let new_password = started["new_password"].as_str().unwrap();
+
+    let refused = broker.run(&["pending", "show", id, "--password-stdin"], "not the master password\n").await;
+    assert!(!refused.success && refused.stderr.contains("master password is wrong"), "{}", refused.stderr);
+    assert!(!refused.stdout.contains(new_password));
+    let (status, body) = broker.control("POST", "/pending/show", Some(json!({ "id": id }))).await;
+    assert_eq!(status, 400, "no password, no secret: {body}");
+    assert_eq!(broker.control("GET", "/state", None).await.1["state"], "unlocked", "a check does not lock");
+
+    for _ in 0..4 {
+        broker.run(&["pending", "show", id, "--password-stdin"], "wrong\n").await;
+    }
+    let limited = broker.pending_show(id).await;
+    assert!(!limited.success && limited.stderr.contains("Too many wrong passwords"), "{}", limited.stderr);
+    assert!(!limited.stdout.contains(new_password));
+}
+
+#[tokio::test]
+async fn a_lock_removes_the_approvals_also_after_the_next_unlock() {
+    let broker = Broker::start().await;
+    let github = json!({ "url": "https://github.com", "reason": "Sign in" });
+    assert_eq!(broker.post("/secret", github.clone()).await.0, 200);
+
+    broker.lock().await;
+    broker.unlock().await;
+    broker.hark.set_phone(Phone::Denies);
+
+    let (status, body) = broker.post("/secret", github).await;
+    assert_eq!(status, 403, "the approval from before the lock released the password: {body}");
+    assert_eq!(broker.hark.prompts().len(), 2, "the person is asked again");
+}
+
+#[tokio::test]
+async fn items_that_need_the_master_password_each_time_are_never_released() {
+    let broker = Broker::start().await;
+    broker.account.add_reprompt_items().await;
+    broker.sync().await;
+    const REFUSED: &str = "This item needs the master password each time. Agents cannot use it.";
+
+    for (path, request) in [
+        ("/secret", json!({ "url": "https://safe.example", "reason": "Sign in" })),
+        ("/secret", json!({ "url": "https://safe.example", "reason": "Sign in", "totp": true })),
+        ("/change", json!({ "url": "https://safe.example", "reason": "Rotate" })),
+        ("/secret", json!({ "type": "card", "name": "Amex", "url": "https://shop.example", "reason": "Pay" })),
+        ("/secret", json!({ "type": "identity", "name": "Private", "url": "https://shop.example", "reason": "Ship" })),
+    ] {
+        let (status, body) = broker.post(path, request.clone()).await;
+        assert_eq!((status, &body["error"]), (403, &json!(REFUSED)), "{path} {request}: {body}");
+        assert!(body.get("password").is_none() && body.get("number").is_none());
+    }
+    assert!(broker.hark.prompts().is_empty(), "the person is not asked for an item that is refused anyway");
+    assert!(broker.pending().is_empty());
+
+    let (status, body) = broker
+        .post("/secret", json!({ "type": "card", "name": "none", "url": "https://shop.example", "reason": "Pay" }))
+        .await;
+    assert_eq!((status, &body["available"]), (404, &json!(["Visa"])), "{body}");
+    let (status, body) = broker
+        .post("/secret", json!({ "type": "identity", "name": "none", "url": "https://shop.example", "reason": "Ship" }))
+        .await;
+    assert_eq!((status, &body["available"]), (404, &json!(["Me"])), "{body}");
+    let (status, body) =
+        broker.post("/secret", json!({ "type": "card", "url": "https://shop.example", "reason": "Pay" })).await;
+    assert_eq!(status, 409, "two cards match, and only one is offered: {body}");
+    assert_eq!(body["available"], json!(["Visa"]));
+}
+
+#[tokio::test]
+async fn pairing_a_device_needs_the_master_password() {
+    let broker = Broker::start().await;
+
+    let refused = broker.run(&["device", "add", "Laptop", "--password-stdin"], "not the master password\n").await;
+    assert!(!refused.success && refused.stderr.contains("master password is wrong"), "{}", refused.stderr);
+    assert!(!refused.stdout.contains("av1."), "{}", refused.stdout);
+    assert!(!broker.dir.join("device-enroll").exists(), "no ticket without the master password");
+    let (status, _) = broker.control("POST", "/devices/add", Some(json!({ "name": "Laptop" }))).await;
+    assert_eq!(status, 400);
+    assert!(!broker.dir.join("device-enroll").exists());
+
+    let added =
+        broker.run(&["device", "add", "Laptop", "--password-stdin"], &format!("{}\n", broker.account.password)).await;
+    assert!(added.success, "{}", added.stderr);
+    assert!(added.stdout.contains("av1."), "{}", added.stdout);
+    assert!(broker.dir.join("device-enroll").exists());
+}
+
+#[tokio::test]
+async fn the_broker_keeps_its_files_in_the_persons_own_directories() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let options = common::Options { default_paths: true, ..common::Options::default() };
+    let broker = Broker::start_with_options(options).await;
+    let home = broker.root.join("home");
+
+    assert_eq!(broker.dir, home.join(".local/state/agent-vault"));
+    assert_eq!(broker.control_socket, broker.root.join("run/agent-vault/control.sock"));
+    assert_eq!(broker.deploy_socket, broker.root.join("run/agent-vault/deploy.sock"));
+    assert_eq!(broker.hark_token_file, home.join(".config/agent-vault/hark-token"));
+    assert_eq!(broker.health().await["hark"], true, "the broker reads the token from the default file");
+    let (status, _) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
+    assert_eq!(status, 200);
+
+    let mode = |path: std::path::PathBuf| std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(broker.dir.clone()), 0o700, "the data directory");
+    assert_eq!(mode(broker.dir.join("pending")), 0o700);
+    for file in ["session.json", "vault-cache.json", "history.jsonl", "iroh.key"] {
+        assert_eq!(mode(broker.dir.join(file)), 0o600, "{file}");
+    }
+    assert!(broker.deploy_socket.exists());
+    let paths = broker.run(&["paths"], "").await;
+    assert_eq!(
+        paths.stdout,
+        format!(
+            "data_dir: {}\nhark_token_file: {}\ncontrol_socket: {}\ndeploy_socket: {}\nport: {}\n",
+            broker.dir.display(),
+            broker.hark_token_file.display(),
+            broker.control_socket.display(),
+            broker.deploy_socket.display(),
+            broker.port
+        )
+    );
+}
+
+#[tokio::test]
+async fn without_a_home_directory_the_broker_names_the_problem() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_agent-vaultd")).env_clear().output().unwrap();
+    assert!(!run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr).trim(),
+        "Cannot find the home directory: HOME is not set. Set HOME, or set AGENT_VAULT_DATA_DIR and AGENT_VAULT_HARK_TOKEN_FILE."
+    );
 }

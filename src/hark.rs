@@ -32,11 +32,11 @@ pub enum PhoneAnswer {
 pub struct Hark {
     http: reqwest::Client,
     api: String,
-    token: String,
+    token: Option<String>,
 }
 
 impl Hark {
-    pub fn new(api: String, token: String) -> Self {
+    pub fn new(api: String, token: Option<String>) -> Self {
         let http = reqwest::Client::builder()
             .user_agent(concat!("agent-vault/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(POLL_SECONDS + 10))
@@ -47,9 +47,14 @@ impl Hark {
         Hark { http, api, token }
     }
 
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, String> {
         let fail = |detail: String| format!("Hark {method} {path}: {detail}");
-        let mut request = self.http.request(method.clone(), format!("{}{path}", self.api)).bearer_auth(&self.token);
+        let token = self.token.as_deref().ok_or_else(|| fail("the broker has no Hark token".into()))?;
+        let mut request = self.http.request(method.clone(), format!("{}{path}", self.api)).bearer_auth(token);
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -65,6 +70,9 @@ impl Hark {
     /// Shows the prompt and waits for the answer. `interaction` gets the prompt's ID as soon as
     /// Hark has it, so the caller can close the prompt when another device answers first.
     pub async fn ask(&self, prompt: &Prompt<'_>, interaction: &Mutex<Option<String>>) -> Result<PhoneAnswer, String> {
+        if !self.has_token() {
+            return Ok(PhoneAnswer::Undelivered);
+        }
         let created = self
             .call(
                 Method::POST,
@@ -117,6 +125,9 @@ impl Hark {
 
     /// Sends a notification. A failure goes to the log: no caller can do more than that.
     pub async fn notify(&self, body: &str) {
+        if !self.has_token() {
+            return;
+        }
         let sent =
             self.call(Method::POST, "/notifications", Some(json!({ "title": "agent-vault", "body": body }))).await;
         if let Err(message) = sent {
@@ -127,6 +138,9 @@ impl Hark {
     /// Checks the token each day and tells the person before it expires. Hark does not let a
     /// program renew its own token.
     pub async fn watch_token(&self) {
+        if !self.has_token() {
+            return;
+        }
         let mut tick = tokio::time::interval(DAY);
         loop {
             tick.tick().await;
@@ -134,7 +148,7 @@ impl Hark {
                 Ok(status) => status,
                 Err(message) => {
                     log::event(
-                        json!({ "event": "hark_token_error", "error": message, "hint": "Run 'agent-vault hark-token' over SSH." }),
+                        json!({ "event": "hark_token_error", "error": message, "hint": "Run 'agent-vault hark-token'." }),
                     );
                     continue;
                 }
@@ -151,7 +165,7 @@ impl Hark {
             let days = left.as_secs() / DAY.as_secs();
             log::event(json!({ "event": "hark_token_expiring", "days_left": days }));
             self.notify(&format!(
-                "The agent-vault Hark token expires in {days} days. After that, agents cannot get passwords. Run 'agent-vault hark-token' over SSH to renew it."
+                "The agent-vault Hark token expires in {days} days. After that, agents cannot get passwords. Run 'agent-vault hark-token' to renew it."
             ))
             .await;
         }

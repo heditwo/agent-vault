@@ -6,6 +6,7 @@
 mod vaultwarden;
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -21,7 +22,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-pub use vaultwarden::{Account, Server};
+pub use vaultwarden::{Account, Kdf, Server};
 
 /// The one-time code secret of the "Mail" login.
 pub const MAIL_TOTP: &str = "otpauth://totp/Mail:hedi?secret=JBSWY3DPEHPK3PXP&issuer=Mail";
@@ -178,7 +179,13 @@ fn free_port() -> u16 {
 pub struct Broker {
     child: Child,
     pub port: u16,
+    /// The broker's data directory. Its log files are here too.
     pub dir: PathBuf,
+    /// The test directory: the home and XDG directories are in it.
+    pub root: PathBuf,
+    pub control_socket: PathBuf,
+    pub deploy_socket: PathBuf,
+    pub hark_token_file: PathBuf,
     pub hark: Arc<FakeHark>,
     /// The person's Bitwarden account, with the sample items.
     pub account: Account,
@@ -187,32 +194,57 @@ pub struct Broker {
     http: reqwest::Client,
 }
 
-/// The settings that the broker and its subcommands get. The home and XDG directories are in
-/// the test directory, so nothing reads or writes the person's own files.
-fn settings(dir: &Path) -> Vec<(&'static str, PathBuf)> {
-    vec![
-        ("HOME", dir.join("home")),
-        ("XDG_CONFIG_HOME", dir.join("home/.config")),
-        ("XDG_CACHE_HOME", dir.join("home/.cache")),
-        ("XDG_DATA_HOME", dir.join("home/.local/share")),
-        ("XDG_RUNTIME_DIR", dir.join("run")),
-        ("AGENT_VAULT_CONTROL_SOCKET", dir.join("control.sock")),
-    ]
+/// How a test starts the broker.
+#[derive(Clone, Copy)]
+pub struct Options<'a> {
+    pub env: &'a [(&'a str, &'a str)],
+    pub kdf: Kdf,
+    /// Without the `AGENT_VAULT_*` paths: the broker finds its files from `HOME` and the XDG
+    /// variables, which are in the test directory.
+    pub default_paths: bool,
+    pub hark_token: bool,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options { env: &[], kdf: Kdf::Pbkdf2, default_paths: false, hark_token: true }
+    }
+}
+
+/// The whole environment of the broker and its subcommands. Nothing comes from the
+/// environment of the test, so no setting can point to the person's own files.
+fn environment(root: &Path, default_paths: bool) -> Vec<(String, String)> {
+    let home = root.join("home");
+    let mut env: Vec<(&str, PathBuf)> = vec![
+        ("PATH", std::env::var_os("PATH").unwrap_or_default().into()),
+        ("HOME", home.clone()),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_CACHE_HOME", home.join(".cache")),
+        ("XDG_DATA_HOME", home.join(".local/share")),
+        ("XDG_STATE_HOME", home.join(".local/state")),
+        ("XDG_RUNTIME_DIR", root.join("run")),
+    ];
+    if !default_paths {
+        env.extend([
+            ("AGENT_VAULT_DATA_DIR", root.to_owned()),
+            ("AGENT_VAULT_STATE_DIR", root.join("pending")),
+            ("AGENT_VAULT_HARK_TOKEN_FILE", root.join("hark-token")),
+            ("AGENT_VAULT_DEPLOY_SOCKET", root.join("deploy.sock")),
+            ("AGENT_VAULT_CONTROL_SOCKET", root.join("control.sock")),
+        ]);
+    }
+    env.into_iter().map(|(name, value)| (name.to_owned(), value.to_string_lossy().into_owned())).collect()
 }
 
 fn spawn(dir: &Path, port: u16, hark_port: u16, env: &[(String, String)]) -> Child {
     let log = |name: &str| std::fs::OpenOptions::new().create(true).append(true).open(dir.join(name)).unwrap();
     Command::new(env!("CARGO_BIN_EXE_agent-vaultd"))
-        .envs(settings(dir))
-        .env("AGENT_VAULT_PORT", port.to_string())
+        .env_clear()
         .env("AGENT_VAULT_HARK_API", format!("http://127.0.0.1:{hark_port}"))
-        .env("AGENT_VAULT_HARK_TOKEN_FILE", dir.join("hark-token"))
-        .env("AGENT_VAULT_STATE_DIR", dir.join("pending"))
-        .env("AGENT_VAULT_DATA_DIR", dir)
-        .env("AGENT_VAULT_DEPLOY_SOCKET", dir.join("deploy.sock"))
         .env("AGENT_VAULT_PROMPT_SECONDS", "2")
         .env("AGENT_VAULT_WAIT_SECONDS", "5")
         .envs(env.iter().map(|(name, value)| (name, value)))
+        .env("AGENT_VAULT_PORT", port.to_string())
         .stdout(Stdio::from(log("broker.log")))
         .stderr(Stdio::from(log("broker.err")))
         .spawn()
@@ -251,14 +283,18 @@ impl Broker {
     }
 
     pub async fn start_with(env: &[(&str, &str)]) -> Self {
-        let broker = Self::launch(&Server::shared().url, env).await;
+        Self::start_with_options(Options { env, ..Options::default() }).await
+    }
+
+    pub async fn start_with_options(options: Options<'_>) -> Self {
+        let broker = Self::launch(&Server::shared().url, options).await;
         broker.login().await;
         broker
     }
 
     /// A broker that is logged in to `server` and unlocked.
     pub async fn start_on(server: &Server) -> Self {
-        let broker = Self::launch(&server.url, &[]).await;
+        let broker = Self::launch(&server.url, Options::default()).await;
         broker.login().await;
         broker
     }
@@ -271,32 +307,57 @@ impl Broker {
 
     /// A broker without an account. The person's account exists on the server.
     pub async fn start_logged_out() -> Self {
-        Self::launch(&Server::shared().url, &[]).await
+        Self::launch(&Server::shared().url, Options::default()).await
     }
 
-    async fn launch(server: &str, env: &[(&str, &str)]) -> Self {
+    pub async fn launch(server: &str, options: Options<'_>) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "broker-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("run")).unwrap();
-        std::fs::write(dir.join("hark-token"), "hark_test\n").unwrap();
-        let account = Account::register(server).await;
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        let mut env = environment(&root, options.default_paths);
+        env.extend(options.env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
+        let paths = run_paths(&env).await;
+        let path = |name: &str| PathBuf::from(&paths[name]);
+        let (dir, control_socket, deploy_socket, hark_token_file) =
+            (path("data_dir"), path("control_socket"), path("deploy_socket"), path("hark_token_file"));
+        for path in [&dir, &control_socket, &deploy_socket, &hark_token_file] {
+            assert!(path.starts_with(&root), "{} is outside the test directory", path.display());
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        if options.hark_token {
+            std::fs::create_dir_all(hark_token_file.parent().unwrap()).unwrap();
+            std::fs::write(&hark_token_file, "hark_test\n").unwrap();
+        }
+        let account = Account::register_with(server, options.kdf).await;
         account.seed().await;
 
         let (hark, hark_port) = start_hark().await;
-        let env: Vec<(String, String)> =
-            env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
         // Another test can take the free port before this broker listens on it. A broker that
         // cannot listen exits, and this tries the next port.
         for _ in 0..10 {
             let port = free_port();
             let mut child = spawn(&dir, port, hark_port, &env);
             if is_ready(&mut child, port).await {
-                return Broker { child, port, dir, hark, account, hark_port, env, http: reqwest::Client::new() };
+                env.push(("AGENT_VAULT_PORT".into(), port.to_string()));
+                return Broker {
+                    child,
+                    port,
+                    dir,
+                    root,
+                    control_socket,
+                    deploy_socket,
+                    hark_token_file,
+                    hark,
+                    account,
+                    hark_port,
+                    env,
+                    http: reqwest::Client::new(),
+                };
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -324,8 +385,8 @@ impl Broker {
     pub async fn run(&self, args: &[&str], stdin: &str) -> Run {
         use tokio::io::AsyncWriteExt as _;
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-vaultd"))
-            .envs(settings(&self.dir))
-            .env("AGENT_VAULT_DATA_DIR", &self.dir)
+            .env_clear()
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -374,11 +435,35 @@ impl Broker {
         assert!(run.success, "the sync works: {}", run.stderr);
     }
 
+    /// `agent-vault pending show` with the account's master password.
+    pub async fn pending_show(&self, id: &str) -> Run {
+        self.run(&["pending", "show", id, "--password-stdin"], &format!("{}\n", self.account.password)).await
+    }
+
+    /// The lines of the broker's log with this event.
+    pub fn events(&self, event: &str) -> Vec<Value> {
+        self.read("broker.log")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| line["event"] == event)
+            .collect()
+    }
+
+    /// Waits until the broker's log has this event.
+    pub async fn wait_for_event(&self, event: &str) -> Value {
+        for _ in 0..200 {
+            if let Some(line) = self.events(event).pop() {
+                return line;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the broker did not log {event}: {}", self.read("broker.log"));
+    }
+
     /// A request on the control socket, as the subcommands send it.
     pub async fn control(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut socket =
-            tokio::net::UnixStream::connect(self.dir.join("control.sock")).await.expect("the control socket");
+        let mut socket = tokio::net::UnixStream::connect(&self.control_socket).await.expect("the control socket");
         let body = body.map(|body| body.to_string()).unwrap_or_default();
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -444,8 +529,7 @@ impl Broker {
     /// Asks for a deploy approval on the root-only socket, as `agent-vault-deploy` does.
     pub async fn approve_deploy(&self, body: Value) -> Value {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut socket =
-            tokio::net::UnixStream::connect(self.dir.join("deploy.sock")).await.expect("the deploy socket");
+        let mut socket = tokio::net::UnixStream::connect(&self.deploy_socket).await.expect("the deploy socket");
         let body = body.to_string();
         let request = format!(
             "POST /approve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -636,12 +720,30 @@ fn last_event(body: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The paths that `agent-vaultd paths` gives for this environment.
+async fn run_paths(env: &[(String, String)]) -> HashMap<String, String> {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-vaultd"))
+        .env_clear()
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .arg("paths")
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let paths: HashMap<String, String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    paths
+}
+
 impl Drop for Broker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if !std::thread::panicking() {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 }

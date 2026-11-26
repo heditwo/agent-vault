@@ -11,7 +11,7 @@ const MAX_LABEL: usize = 46;
 
 /// Control characters can change what a terminal shows, and text-direction characters can
 /// change the order of what a person reads.
-fn is_hidden(c: char) -> bool {
+pub fn is_hidden(c: char) -> bool {
     c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 

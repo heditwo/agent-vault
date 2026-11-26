@@ -72,7 +72,12 @@ async fn cancel(State(app): State<Arc<App>>, body: Bytes) -> Reply {
 
 pub async fn status(app: &App) -> Reply {
     let state = app.vault.state().await;
-    Reply::ok(json!({ "ok": true, "unlocked": state == VaultState::Unlocked, "state": state.as_str() }))
+    Reply::ok(json!({
+        "ok": true,
+        "unlocked": state == VaultState::Unlocked,
+        "state": state.as_str(),
+        "hark": app.hark.has_token(),
+    }))
 }
 
 pub fn revoke_all(app: &App) -> Reply {

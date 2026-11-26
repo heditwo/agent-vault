@@ -22,6 +22,25 @@ use serde_json::{Value, json};
 /// The lowest PBKDF2 iteration count that Vaultwarden accepts. A low count keeps the tests fast.
 pub const ITERATIONS: u32 = 100_000;
 
+/// How the master password becomes the master key.
+#[derive(Clone, Copy)]
+pub enum Kdf {
+    Pbkdf2,
+    /// The lowest values that Vaultwarden accepts: "Argon2 KDF iterations must be at least 1",
+    /// "Argon2 memory must be between 15 MB and 1024 MB", "Argon2 parallelism must be between 1
+    /// and 16".
+    Argon2id,
+}
+
+impl Kdf {
+    fn settings(self) -> (rbw::api::KdfType, u32, Option<u32>, Option<u32>) {
+        match self {
+            Kdf::Pbkdf2 => (rbw::api::KdfType::Pbkdf2, ITERATIONS, None, None),
+            Kdf::Argon2id => (rbw::api::KdfType::Argon2id, 1, Some(15), Some(1)),
+        }
+    }
+}
+
 fn server_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("VAULTWARDEN_BIN") {
         return PathBuf::from(path);
@@ -183,6 +202,10 @@ pub struct Account {
 
 impl Account {
     pub async fn register(server: &str) -> Account {
+        Self::register_with(server, Kdf::Pbkdf2).await
+    }
+
+    pub async fn register_with(server: &str, kdf: Kdf) -> Account {
         use rsa::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _};
 
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -193,10 +216,11 @@ impl Account {
             bytes.extend(password.bytes());
             locked::Password::new(bytes)
         };
+        let (kdf_type, iterations, memory, parallelism) = kdf.settings();
         let identity = {
             let (email, password) = (email.clone(), locked_password.clone());
             tokio::task::spawn_blocking(move || {
-                Identity::new(&email, &password, rbw::api::KdfType::Pbkdf2, ITERATIONS, None, None).unwrap()
+                Identity::new(&email, &password, kdf_type, iterations, memory, parallelism).unwrap()
             })
             .await
             .unwrap()
@@ -211,8 +235,10 @@ impl Account {
             "name": "Test Person",
             "masterPasswordHash": rbw::base64::encode(identity.master_password_hash.hash()),
             "key": CipherString::encrypt_symmetric(&identity.keys, &vault_key).unwrap().to_string(),
-            "kdf": 0,
-            "kdfIterations": ITERATIONS,
+            "kdf": kdf_type as u8,
+            "kdfIterations": iterations,
+            "kdfMemory": memory,
+            "kdfParallelism": parallelism,
             "keys": {
                 "encryptedPrivateKey": CipherString::encrypt_symmetric(&keys, private_der.as_bytes()).unwrap().to_string(),
                 "publicKey": rbw::base64::encode(public_der.as_bytes()),
@@ -287,6 +313,23 @@ impl Account {
             "address2": null, "address3": null, "city": enc("Town"), "state": enc("CA"),
             "postalCode": enc("90000"), "country": enc("US"), "username": enc("hedi"),
             "ssn": enc("000-00-0000"), "passportNumber": enc("P123"), "licenseNumber": enc("L123") } }))
+            .await;
+    }
+
+    /// Items with "master password re-prompt" on: a login with a one-time code for
+    /// `safe.example`, the card "Amex", and the identity "Private".
+    pub async fn add_reprompt_items(&self) {
+        let enc = |text: &str| encrypt(&self.keys, text);
+        let mut login = self.login_item(&self.keys, "Safe", "hedi", "safe-password", "https://safe.example");
+        login["login"]["totp"] = enc(super::MAIL_TOTP).into();
+        login["reprompt"] = 1.into();
+        self.add_item(login).await;
+        self.add_item(json!({ "type": 3, "name": enc("Amex"), "reprompt": 1, "card": {
+            "cardholderName": enc("Hedi"), "brand": enc("Amex"), "number": enc("3782 822463 10005"),
+            "expMonth": enc("1"), "expYear": enc("2031"), "code": enc("9876") } }))
+            .await;
+        self.add_item(json!({ "type": 4, "name": enc("Private"), "reprompt": 1, "identity": {
+            "firstName": enc("Hidden"), "lastName": enc("Person"), "email": enc("hidden@example.com") } }))
             .await;
     }
 

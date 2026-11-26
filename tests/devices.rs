@@ -4,7 +4,7 @@
 mod common;
 
 use agent_vault_protocol::Request;
-use common::{Broker, Phone};
+use common::{Broker, Options, Phone};
 use serde_json::{Value, json};
 
 const STRANGER_PASSWORD: &str = "stranger-master-password-6c1e";
@@ -49,8 +49,8 @@ async fn a_device_that_is_not_paired_gets_nothing() {
     }
     let log = broker.read("broker.log");
     assert!(!log.contains(STRANGER_PASSWORD), "the broker logged a password");
-    assert!(log_events(&broker, "vault_unlock").is_empty(), "the password of an unpaired device reached the vault");
-    assert!(log_events(&broker, "vault_lock").is_empty());
+    assert!(broker.events("vault_unlock").is_empty(), "the password of an unpaired device reached the vault");
+    assert!(broker.events("vault_lock").is_empty());
     assert_eq!(broker.health().await["state"], "unlocked", "an unpaired device locked the vault");
     assert!(stranger.pair("a-token-that-nobody-issued-0123456789").await.is_err(), "no ticket, no pairing");
     assert!(stranger.pair("").await.is_err());
@@ -109,8 +109,8 @@ async fn a_removed_device_loses_access_at_once() {
     let agent = open_request(&broker).await;
     let item = desktop.next_request().await;
 
-    // What `agent-vault device remove` does.
-    std::fs::write(broker.dir.join("devices.json"), "[]").unwrap();
+    let removed = broker.run(&["device", "remove", "Windows PC"], "").await;
+    assert!(removed.success, "{}", removed.stderr);
 
     assert!(desktop.call(Request::Approve { id: item.id }).await.is_err_and(|error| error.contains("not paired")));
     assert!(desktop.open_requests().await.is_err());
@@ -173,15 +173,6 @@ async fn a_device_that_is_removed_during_a_long_poll_gets_no_list() {
 }
 
 /// The log lines of one event.
-fn log_events(broker: &Broker, event: &str) -> Vec<Value> {
-    broker
-        .read("broker.log")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|line| line["event"] == event)
-        .collect()
-}
-
 /// The files in the broker's data directory that hold `secret`.
 fn files_with(dir: &std::path::Path, secret: &str) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
@@ -231,7 +222,7 @@ async fn a_paired_device_unlocks_the_vault_with_the_master_password() {
     assert_eq!(desktop.vault_state().await.unwrap(), "unlocked");
     let (status, body) = broker.post("/secret", github()).await;
     assert_eq!((status, &body["password"]), (200, &json!("github-password")), "agents get passwords again");
-    let attempts = log_events(&broker, "vault_unlock");
+    let attempts = broker.events("vault_unlock");
     assert_eq!(attempts.len(), 1);
     assert_eq!((&attempts[0]["device"], &attempts[0]["result"]), (&json!("Windows PC"), &json!("unlocked")));
     assert!(!broker.read("broker.log").contains(&master_password), "the broker logged the password");
@@ -253,7 +244,7 @@ async fn a_wrong_master_password_from_a_device_does_not_unlock() {
 
     assert_eq!(refused, Err("The master password is wrong.".to_owned()));
     assert_eq!(desktop.vault_state().await.unwrap(), "locked");
-    assert_eq!(log_events(&broker, "vault_unlock")[0]["result"], "wrong_password");
+    assert_eq!(broker.events("vault_unlock")[0]["result"], "wrong_password");
     assert_eq!(files_with(&broker.dir, WRONG_PASSWORD), Vec::<std::path::PathBuf>::new(), "a file holds the password");
 }
 
@@ -276,7 +267,7 @@ async fn a_device_shares_the_limit_on_wrong_passwords_with_the_terminal() {
     let message = limited.expect_err("the sixth attempt must wait, also with the right password");
     assert!(message.starts_with("Too many wrong passwords. Try again in "), "{message}");
     assert_eq!(desktop.vault_state().await.unwrap(), "locked");
-    assert_eq!(log_events(&broker, "vault_unlock").last().unwrap()["result"], "too_many_attempts");
+    assert_eq!(broker.events("vault_unlock").last().unwrap()["result"], "too_many_attempts");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -291,7 +282,7 @@ async fn a_paired_device_locks_the_vault() {
     assert_eq!(broker.health().await["state"], "locked");
     let (status, _) = broker.post("/secret", github()).await;
     assert_eq!(status, 503, "a request after the lock gets nothing");
-    assert_eq!(log_events(&broker, "vault_lock")[0]["device"], "Windows PC");
+    assert_eq!(broker.events("vault_lock")[0]["device"], "Windows PC");
 }
 
 /// Waits in a long poll as a second device, runs `change`, and returns what the poll answers.
@@ -331,4 +322,54 @@ async fn a_lock_and_an_unlock_from_the_terminal_reach_the_devices_at_once() {
 
     let answer = poll_during(&broker, async || broker.unlock().await).await;
     assert_eq!(answer["vault"], "unlocked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_from_device_add_pairs_a_desktop_and_the_person_sees_each_paired_device() {
+    let mut broker = Broker::start().await;
+    let added =
+        broker.run(&["device", "add", "Laptop", "--password-stdin"], &format!("{}\n", broker.account.password)).await;
+    assert!(added.success, "{}", added.stderr);
+    let ticket = added.stdout.split_whitespace().find(|word| word.starts_with("av1.")).expect("a ticket");
+    let endpoint = broker.read("endpoint-id");
+    let token = ticket.strip_prefix(&format!("av1.{}.", endpoint.trim())).expect("the ticket names this broker");
+
+    let desktop = broker.desktop().await;
+    assert_eq!(desktop.pair(token).await.expect("the ticket pairs")["name"], "Laptop");
+    assert!(desktop.pair(token).await.is_err(), "a ticket pairs one device");
+
+    let list = broker.run(&["device", "list"], "").await;
+    assert!(list.success && list.stdout.contains("Laptop") && list.stdout.contains("click"), "{}", list.stdout);
+    let status = broker.run(&["status"], "").await;
+    assert!(status.stdout.contains("Paired devices (1): Laptop."), "{}", status.stdout);
+    broker.restart().await;
+    let started = broker.events("paired_devices");
+    assert_eq!(started.last().unwrap()["names"], json!(["Laptop"]), "the log names the paired devices at start");
+
+    let missing = broker.run(&["device", "remove", "Desktop"], "").await;
+    assert!(!missing.success && missing.stderr.contains("No device has the name"), "{}", missing.stderr);
+    assert!(broker.run(&["device", "remove", "Laptop"], "").await.success);
+    assert!(broker.run(&["device", "list"], "").await.stdout.contains("No devices."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_hark_token_a_paired_device_still_approves() {
+    let broker = Broker::start_with_options(Options { hark_token: false, ..Options::default() }).await;
+    let desktop = broker.desktop().await;
+    desktop.pair(&broker.add_ticket("Windows PC")).await.unwrap();
+
+    let agent = {
+        let (url, body) = (broker.url("/secret"), github());
+        tokio::spawn(async move {
+            let response = reqwest::Client::new().post(url).json(&body).send().await.unwrap();
+            (response.status().as_u16(), response.json::<Value>().await.unwrap())
+        })
+    };
+    let item = desktop.next_request().await;
+    desktop.call(Request::Approve { id: item.id }).await.expect("the approval is accepted");
+
+    let (status, body) = agent.await.unwrap();
+    assert_eq!((status, &body["password"]), (200, &json!("github-password")), "{body}");
+    assert!(broker.hark.prompts().is_empty(), "nothing went to Hark");
+    assert!(broker.events("hark_error").is_empty());
 }
