@@ -115,7 +115,8 @@ chmod +x "$t/systemctl" "$t/systemd-run"
 mount --bind "$t/systemctl" /usr/bin/systemctl
 mount --bind "$t/systemd-run" /usr/bin/systemd-run
 
-# The broker: answers the approval on the deploy socket and the health check on port 8787.
+# The broker: answers the approval on the deploy socket and the health check on port 8787. A
+# broker that just started has a locked vault, and the deploy must take it as healthy.
 mkdir -p /run/agent-vault
 cat >"$t/broker.py" <<'EOF'
 import http.server, json, socketserver, sys, threading
@@ -136,7 +137,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.reply({"status": open(sys.argv[1] + "/answer").read().strip()})
 
     def do_GET(self):
-        self.reply({"ok": True})
+        self.reply({"ok": True, "unlocked": False, "state": "locked"})
 
     def log_message(self, *args):
         pass
@@ -240,6 +241,7 @@ new_machine
 deploy "$clean" approved
 check "an approved deploy installs the build of the commit" is_clean_build
 check "the prompt names the commit" grep -q "Commit ${clean:0:7} \"clean\"" "$t/prompts"
+check "a broker with a locked vault is healthy, and the deploy says to unlock" grep -q "agent-vault unlock" "$t/deploy.log"
 
 new_machine
 deploy "$clean" denied

@@ -1,188 +1,168 @@
 #!/usr/bin/env bash
+# The person's command. It selects how to start agent-vaultd (as you, or as the vault user of
+# the hardened install) and adds the two things that need other programs: the Hark sign-in in
+# the browser, and the log.
 set -euo pipefail
 
+SYSTEM_UNIT=/etc/systemd/system/agent-vault.service
+SYSTEM_BIN=/usr/local/lib/agent-vault/agent-vaultd
 VAULT_USER=agent-vault
-VAULT_HOME=/var/lib/agent-vault
 PORT="${AGENT_VAULT_PORT:-8787}"
 
-as_vault() {
-  sudo -u "$VAULT_USER" env HOME="$VAULT_HOME" XDG_RUNTIME_DIR=/run/agent-vault SHELL=/bin/bash \
-    script -qec "cd ~ && $(printf '%q ' "$@")" /dev/null
+# The single-user install puts agent-vaultd next to this script. The hardened install puts it
+# where only root can change it, and runs it as the vault user.
+user_bin="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/agent-vaultd"
+if [[ -x "$user_bin" ]]; then
+  system=false
+elif [[ -e "$SYSTEM_UNIT" ]]; then
+  system=true
+else
+  echo "agent-vault is not installed. Run install.sh." >&2
+  exit 1
+fi
+
+vaultd() {
+  if $system; then
+    sudo -u "$VAULT_USER" /usr/bin/env -i PATH=/usr/bin:/bin LANG="${LANG:-C.UTF-8}" \
+      HOME=/var/lib/agent-vault \
+      AGENT_VAULT_DATA_DIR=/var/lib/agent-vault \
+      AGENT_VAULT_STATE_DIR=/var/lib/agent-vault/pending \
+      AGENT_VAULT_HARK_TOKEN_FILE=/etc/agent-vault/hark-token \
+      AGENT_VAULT_CONTROL_SOCKET=/run/agent-vault/control.sock \
+      AGENT_VAULT_DEPLOY_SOCKET=/run/agent-vault/deploy.sock \
+      AGENT_VAULT_PORT="$PORT" \
+      "$SYSTEM_BIN" "$@"
+  else
+    "$user_bin" "$@"
+  fi
+}
+
+systemctl_vault() {
+  if $system; then systemctl "$@"; else systemctl --user "$@"; fi
+}
+
+need() {
+  local missing=() name
+  for name in "$@"; do
+    command -v "$name" >/dev/null || missing+=("$name")
+  done
+  ((${#missing[@]} == 0)) || { echo "This command needs: ${missing[*]}" >&2; exit 1; }
 }
 
 usage() {
   cat <<EOF
 Usage: agent-vault <command>
 
-  setup [server-url]  Configure rbw for the vault user and log in to Bitwarden
+  login [server-url]    Log in to Bitwarden (default: bitwarden.com) and unlock the vault
+  unlock                Unlock the vault (master password prompt)
+  lock                  Lock the vault and remove all approvals
+  status                Show the broker and vault state
+  sync                  Get the newest items from Bitwarden
   hark-token [--paste]  Create the broker's Hark token (browser sign-in), or paste one
-  unlock              Unlock the vault (master password prompt)
-  lock                Lock the vault and remove all approvals
-  revoke              Remove all approvals, keep the vault unlocked
-  status              Show the broker and vault state
-  logs                Follow the request log
-  history [n]         Show the last n finished requests (default 20)
-  pending             Show password changes and new logins that were not saved
-  pending show <id>   Show one of them, with its passwords
-  pending clear <id>  Delete one of them (use --all for all)
-  github-token        Save a read-only GitHub token so deploys can ship the desktop app
-  device add [name]   Show a one-time ticket to pair the desktop app
-  device list         List the paired devices
-  device remove <n>   Remove a paired device by name
+  revoke                Remove all approvals, keep the vault unlocked
+  logs                  Follow the request log
+  history [n]           Show the last n finished requests (default 20)
+  pending               Show password changes and new logins that were not saved
+  pending show <id>     Show one of them, with its passwords
+  pending clear <id>    Delete one of them (use --all for all)
+  device add [name]     Show a one-time ticket to pair the desktop app
+  device list           List the paired devices
+  device remove <name>  Remove a paired device
+  github-token          Hardened install: save a read-only GitHub token for deploys
 EOF
 }
 
-case "${1:-}" in
+hark_token() {
+  if [[ "${1:-}" == --paste ]]; then
+    vaultd hark-token
+    return
+  fi
+  need npx jq
+  local dir
+  dir="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}")"
+  trap 'rm -rf "$dir"' EXIT
+  HARK_CONFIG="$dir/config.json" npx -y harkctl@0.8.2 auth login \
+    --client-name "Agent Vault" --expires-in 90d \
+    --scope notifications:send --scope interactions:create --scope interactions:read >/dev/null
+  jq -r '.token // empty' "$dir/config.json" | vaultd hark-token --stdin
+}
+
+github_token() {
+  $system || { echo "Only the hardened install (install.sh --system) deploys. Upgrade with: git pull && ./install.sh" >&2; exit 1; }
+  local repo token status
+  repo="$(sed -n 's/^GITHUB_REPO=//p' /etc/agent-vault-deploy.conf 2>/dev/null)"
+  [[ -n "$repo" ]] || { echo "install.sh --system found no GitHub repository. Check 'git remote get-url origin'." >&2; exit 1; }
+  echo "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new"
+  echo "  Repository access: only $repo"
+  echo "  Permissions: Actions: Read-only (Metadata: Read-only is added by itself)"
+  read -rsp "Token: " token
+  echo
+  status="$(printf 'Authorization: Bearer %s\n' "$token" |
+    curl -s -o /dev/null -w '%{http_code}' -H @- "https://api.github.com/repos/$repo/actions/workflows/desktop.yml")"
+  [[ "$status" == 200 ]] || { echo "GitHub refused the token (HTTP $status). Check the repository and the Actions permission." >&2; exit 1; }
+  printf '%s\n' "$token" | sudo install -m600 -o root -g root /dev/stdin /etc/agent-vault-deploy/github-token
+  echo "Saved. Deploys now ship the desktop app."
+}
+
+history() {
+  local n="${1:-20}" dir lines
+  [[ "$n" =~ ^[0-9]+$ ]] || { echo "Usage: agent-vault history [n]" >&2; exit 2; }
+  need jq column
+  dir="$(vaultd paths | sed -nE 's/^data[ _-]*(dir|directory)?:[[:space:]]*//p' | head -1)"
+  [[ -n "$dir" ]] || { echo "'agent-vaultd paths' did not show the data directory." >&2; exit 1; }
+  if $system; then
+    lines="$(sudo -u "$VAULT_USER" tail -n "$n" -- "$dir/history.jsonl" 2>/dev/null || true)"
+  else
+    lines="$(tail -n "$n" -- "$dir/history.jsonl" 2>/dev/null || true)"
+  fi
+  [[ -n "$lines" ]] || { echo "No history yet."; return; }
+  jq -r '[(.time | strflocaltime("%Y-%m-%d %H:%M")), .status, (if .by == "" then "-" else .by end), .title, .prompt] | @tsv' <<<"$lines" |
+    column -t -s $'\t' -N TIME,RESULT,BY,TITLE,PROMPT -T PROMPT
+}
+
+command="${1:-}"
+(($#)) && shift
+case "$command" in
+  login | unlock | sync | pending | device)
+    vaultd "$command" "$@"
+    ;;
+  status)
+    systemctl_vault is-active agent-vault || true
+    vaultd status
+    ;;
   setup)
-    read -rp "Bitwarden email: " email
-    as_vault rbw config set email "$email"
-    as_vault rbw config set pinentry pinentry-tty
-    as_vault rbw config set lock_timeout 2592000
-    if [[ -n "${2:-}" ]]; then
-      as_vault rbw config set base_url "$2"
-    else
-      echo "Official Bitwarden server: enter your personal API key (Web vault > Settings > Security > Keys)."
-      as_vault rbw register
-    fi
-    as_vault rbw login
-    as_vault rbw sync
-    ;;
-  hark-token)
-    if [[ "${2:-}" == "--paste" ]]; then
-      read -rsp "Hark agent token (hark_...): " token
-      echo
-    else
-      tmp="$(mktemp -d)"
-      trap 'rm -rf "$tmp"' EXIT
-      HARK_CONFIG="$tmp/config.json" npx -y harkctl@0.8.2 auth login \
-        --client-name "Agent Vault" --expires-in 90d \
-        --scope notifications:send --scope interactions:create --scope interactions:read >/dev/null
-      token="$(jq -r '.token // empty' "$tmp/config.json")"
-      rm -rf "$tmp"
-    fi
-    [[ "$token" == hark_* ]] || { echo "The token must start with hark_" >&2; exit 1; }
-    printf '%s\n' "$token" | sudo install -m600 -o "$VAULT_USER" -g "$VAULT_USER" /dev/stdin /etc/agent-vault/hark-token
-    sudo systemctl restart agent-vault
-    echo "Saved. The broker restarted."
-    ;;
-  github-token)
-    repo="$(sed -n 's/^GITHUB_REPO=//p' /etc/agent-vault-deploy.conf 2>/dev/null)"
-    [[ -n "$repo" ]] || { echo "Run install.sh first." >&2; exit 1; }
-    echo "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new"
-    echo "  Repository access: only $repo"
-    echo "  Permissions: Actions: Read-only (Metadata: Read-only is added by itself)"
-    read -rsp "Token: " token
-    echo
-    status="$(printf 'Authorization: Bearer %s\n' "$token" |
-      curl -s -o /dev/null -w '%{http_code}' -H @- "https://api.github.com/repos/$repo/actions/workflows/desktop.yml")"
-    [[ "$status" == 200 ]] || { echo "GitHub refused the token (HTTP $status). Check the repository and the Actions permission." >&2; exit 1; }
-    printf '%s\n' "$token" | sudo install -m600 -o root -g root /dev/stdin /etc/agent-vault-deploy/github-token
-    echo "Saved. Deploys now ship the desktop app."
-    ;;
-  unlock)
-    as_vault rbw unlock
+    echo "'agent-vault setup' is now 'agent-vault login'." >&2
+    vaultd login "$@"
     ;;
   lock)
     curl -fsS -X POST "http://127.0.0.1:$PORT/revoke" >/dev/null || true
-    as_vault rbw lock
+    vaultd lock
     ;;
   revoke)
     curl -fsS -X POST "http://127.0.0.1:$PORT/revoke"
     echo
     ;;
-  status)
-    systemctl is-active agent-vault || true
-    curl -fsS "http://127.0.0.1:$PORT/health" || echo "The broker does not answer."
-    echo
+  hark-token)
+    hark_token "$@"
+    ;;
+  github-token)
+    github_token
     ;;
   history)
-    n="${2:-20}"
-    [[ "$n" =~ ^[0-9]+$ ]] || { echo "Usage: agent-vault history [n]" >&2; exit 2; }
-    sudo -u "$VAULT_USER" test -s /var/lib/agent-vault/history.jsonl || { echo "No history yet."; exit 0; }
-    sudo -u "$VAULT_USER" tail -n "$n" /var/lib/agent-vault/history.jsonl |
-      jq -r '[(.time | strflocaltime("%Y-%m-%d %H:%M")), .status, (if .by == "" then "-" else .by end), .title, .prompt] | @tsv' |
-      column -t -s $'\t' -N TIME,RESULT,BY,TITLE,PROMPT -T PROMPT
+    history "$@"
     ;;
   logs)
-    journalctl -u agent-vault -f -o cat
+    if $system; then
+      journalctl -u agent-vault -f -o cat
+    else
+      journalctl --user -u agent-vault -f -o cat
+    fi
     ;;
-  device)
-    devices=/var/lib/agent-vault/devices.json
-    case "${2:-}" in
-      add)
-        endpoint="$(sudo -u "$VAULT_USER" cat /var/lib/agent-vault/endpoint-id 2>/dev/null | tr -d '[:space:]')"
-        [[ -n "$endpoint" ]] || { echo "The broker has no device endpoint yet. Check 'agent-vault logs'." >&2; exit 1; }
-        name="${3:-}"
-        name="$(tr -cd '[:alnum:] ._-' <<<"$name" | cut -c1-60)"
-        token="$(head -c 24 /dev/urandom | basenc --base64url | tr -d '=')"
-        printf '%s\n%s\n' "$token" "$name" |
-          sudo -u "$VAULT_USER" sh -c 'umask 077; cat > /var/lib/agent-vault/device-enroll'
-        ticket="av1.$endpoint.$token"
-        echo "Paste this ticket into the agent-vault app on the new device (one device, valid for 10 minutes):"
-        echo
-        echo "  $ticket"
-        echo
-        command -v qrencode >/dev/null && qrencode -t ANSIUTF8 "$ticket"
-        ;;
-      list)
-        sudo -u "$VAULT_USER" test -s "$devices" || { echo "No devices."; exit 0; }
-        sudo -u "$VAULT_USER" cat "$devices" | jq -r '.[] | [.name, .endpoint[0:10], .created] | @tsv' |
-          column -t -s $'\t' -N NAME,ENDPOINT,ADDED
-        ;;
-      remove)
-        [[ -n "${3:-}" ]] || { echo "Usage: agent-vault device remove <name>" >&2; exit 2; }
-        # Read and check the list before the file is written: a failure here must not leave an
-        # empty file, which would remove every device.
-        current="$(sudo -u "$VAULT_USER" cat "$devices" 2>/dev/null)" || { echo "No devices."; exit 0; }
-        kept="$(jq --arg name "$3" 'map(select(.name != $name))' <<<"$current")" ||
-          { echo "The device list is damaged. Nothing was changed." >&2; exit 1; }
-        if [[ "$(jq length <<<"$kept")" == "$(jq length <<<"$current")" ]]; then
-          echo "No device has the name '$3'. See 'agent-vault device list'." >&2
-          exit 1
-        fi
-        sudo -u "$VAULT_USER" sh -c 'umask 077; cat > /var/lib/agent-vault/devices.json.tmp && mv /var/lib/agent-vault/devices.json.tmp /var/lib/agent-vault/devices.json' <<<"$kept"
-        echo "Removed."
-        ;;
-      *)
-        usage
-        ;;
-    esac
-    ;;
-  pending)
-    dir=/var/lib/agent-vault/pending
-    case "${2:-}" in
-      "")
-        files="$(sudo -u "$VAULT_USER" find "$dir" -name '*.json' -printf '%p\n' 2>/dev/null | sort)"
-        [[ -n "$files" ]] || { echo "Nothing is pending."; exit 0; }
-        while read -r file; do
-          sudo -u "$VAULT_USER" cat "$file" |
-            jq -r '[.id, .status, .op, .host, .name, (.username // "-"), .created] | @tsv'
-        done <<<"$files" | column -t -s $'\t' -N ID,STATUS,OP,SITE,ITEM,USER,CREATED
-        echo
-        echo "To see the passwords: agent-vault pending show <id>"
-        ;;
-      show)
-        [[ "${3:-}" =~ ^[0-9a-f]{24}$ ]] || { echo "Usage: agent-vault pending show <id>" >&2; exit 2; }
-        sudo -u "$VAULT_USER" cat "$dir/$3.json" |
-          jq -r '"Status:        \(.status)\nOperation:     \(.op)\nSite:          \(.url)\nItem:          \(.name)\nUser:          \(.username // "-")\nOld password:  \(.old_password // "-")\nNew password:  \(.new_password)\nCreated:       \(.created)"'
-        ;;
-      clear)
-        if [[ "${3:-}" == "--all" ]]; then
-          sudo -u "$VAULT_USER" find "$dir" -name '*.json' -delete
-        elif [[ "${3:-}" =~ ^[0-9a-f]{24}$ ]]; then
-          sudo -u "$VAULT_USER" rm -- "$dir/$3.json"
-        else
-          echo "Usage: agent-vault pending clear <id>|--all" >&2
-          exit 2
-        fi
-        echo "Deleted."
-        ;;
-      *)
-        usage
-        ;;
-    esac
+  help | --help | -h)
+    usage
     ;;
   *)
-    usage
+    usage >&2
+    exit 2
     ;;
 esac
