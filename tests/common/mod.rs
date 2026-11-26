@@ -367,8 +367,15 @@ impl Broker {
 
     /// Stops the broker with SIGTERM, as systemd does, and starts it again on the same files.
     pub async fn restart(&mut self) {
+        self.restart_after(|| {}).await;
+    }
+
+    /// Stops the broker with SIGTERM, runs `while_stopped`, and starts the broker again on the
+    /// same files. For files that an earlier version of the broker left.
+    pub async fn restart_after(&mut self, while_stopped: impl FnOnce()) {
         let _ = Command::new("kill").arg(self.child.id().to_string()).status();
         let _ = self.child.wait();
+        while_stopped();
         self.child = spawn(&self.dir, self.port, self.hark_port, &self.env);
         assert!(
             is_ready(&mut self.child, self.port).await,

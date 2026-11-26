@@ -333,7 +333,16 @@ async fn another_process_of_the_same_user_cannot_read_the_brokers_memory() {
     let mut ordinary = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     let readable = |pid: u32| std::fs::File::open(format!("/proc/{pid}/mem")).map(drop);
 
-    let control = readable(ordinary.id());
+    // The control: without it, a system that refuses all such reads would pass this test. A
+    // process that just started can refuse the read for a moment, so the control gets a second.
+    let mut control = readable(ordinary.id());
+    for _ in 0..40 {
+        if control.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        control = readable(ordinary.id());
+    }
     let broker_memory = readable(broker.pid());
     let _ = ordinary.kill();
     let _ = ordinary.wait();
@@ -395,9 +404,9 @@ async fn a_pending_file_from_an_older_broker_is_sealed_at_the_first_unlock() {
         "old_password": "old-clear-text-1", "new_password": "new-clear-text-2", "notes": "notes-clear-text-3",
         "created": "2026-01-01T00:00:00Z", "caller": null });
     let file = broker.dir.join(format!("pending/{id}.json"));
-    std::fs::write(&file, old.to_string()).unwrap();
 
-    broker.restart().await;
+    // The older broker left the file. The new broker finds it when it starts.
+    broker.restart_after(|| std::fs::write(&file, old.to_string()).unwrap()).await;
     assert!(contains(&std::fs::read(&file).unwrap(), "new-clear-text-2"), "the vault is locked: nothing to seal with");
     broker.unlock().await;
     assert_eq!(broker.wait_for_event("pending_sealed").await["count"], 1);
