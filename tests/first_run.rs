@@ -55,7 +55,8 @@ async fn a_new_person_logs_in_and_unlocks_with_the_installed_files() {
         eprintln!("skipped: set AGENT_VAULT_INSTALLED_BIN to the bin directory of 'install.sh --prefix'");
         return;
     };
-    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("first-run-{}", std::process::id()));
+    // A short name: the control socket in it must stay under 108 bytes (SUN_LEN).
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("f{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("run")).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -64,8 +65,8 @@ async fn a_new_person_logs_in_and_unlocks_with_the_installed_files() {
     let account = Account::register(&server.url).await;
     account.seed().await;
 
-    let mut broker =
-        installed.command(&installed.bin.join("agent-vaultd")).spawn().expect("the installed broker starts");
+    let broker =
+        Running(installed.command(&installed.bin.join("agent-vaultd")).spawn().expect("the installed broker starts"));
     let http = reqwest::Client::new();
     let health = async || -> serde_json::Value {
         for _ in 0..200 {
@@ -115,7 +116,16 @@ async fn a_new_person_logs_in_and_unlocks_with_the_installed_files() {
     let (ok, said) = installed.script(&["history"], "");
     assert!(ok && said.contains("No history"), "{said}");
 
-    let _ = broker.kill();
-    let _ = broker.wait();
+    drop(broker);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Stops the broker also when an assertion fails.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
