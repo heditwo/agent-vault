@@ -94,13 +94,16 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 Vault::Unknown | Vault::Unlocked => {}
             }
         }
-        if s.snap.items.is_empty() {
+        // While a card says that agents cannot get passwords, a line about new requests would
+        // say the opposite.
+        let usable = !matches!(s.snap.vault, Vault::Locked | Vault::LoggedOut) || s.snap.link != Link::Connected;
+        if s.snap.items.is_empty() && usable {
             let note = match &s.snap.link {
                 Link::Offline(reason) => reason.clone(),
                 _ => "No requests. New requests show here, in the corner of the screen, and in the tray menu.".into(),
             };
             body = body.child(text(note).key("empty").font(type_::BODY).color(t.text_secondary).wrap());
-        } else {
+        } else if !s.snap.items.is_empty() {
             for (i, item) in s.snap.items.iter().enumerate() {
                 body = body.child(request::<State>(item, &s.snap, t, dark, i == 0));
             }

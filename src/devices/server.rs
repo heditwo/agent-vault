@@ -161,14 +161,12 @@ async fn handle(app: &App, device: EndpointId, request: Request) -> Outcome {
             };
             log::event(json!({ "event": "vault_unlock", "device": paired.name, "result": result }));
             unlocked.map_err(|error| error.message())?;
-            devices.announce();
             done(json!({}))
         }
         Request::VaultLock => {
             let paired = paired_device(devices, device)?;
             app.vault.lock().await;
             log::event(json!({ "event": "vault_lock", "device": paired.name }));
-            devices.announce();
             done(json!({}))
         }
     }

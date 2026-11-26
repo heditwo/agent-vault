@@ -101,7 +101,6 @@ async fn login(app: &Arc<App>, body: &Bytes) -> Result<Reply, Reply> {
     };
     let server = server_of(app, request.server);
     app.vault.login(&server, &request.email, &request.password, two_factor).await.map_err(login_refused)?;
-    app.devices.announce();
     Ok(state(app).await)
 }
 
@@ -130,7 +129,6 @@ async fn unlock(app: &Arc<App>, body: &Bytes) -> Result<Reply, Reply> {
             UnlockError::Failed(_) => Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &message),
         }
     })?;
-    app.devices.announce();
     let sync = app.clone();
     tokio::spawn(async move { sync.vault.sync().await });
     Ok(state(app).await)
@@ -138,7 +136,6 @@ async fn unlock(app: &Arc<App>, body: &Bytes) -> Result<Reply, Reply> {
 
 async fn lock(app: &App) -> Reply {
     app.vault.lock().await;
-    app.devices.announce();
     state(app).await
 }
 

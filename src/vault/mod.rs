@@ -261,6 +261,9 @@ pub struct Vault {
     store: Store,
     http: reqwest::Client,
     state: Mutex<State>,
+    /// Goes up each time the vault's state changes: a login, an unlock, a lock, and a sync that
+    /// locks the vault. The broker shows the new state to the paired desktops at once.
+    changed: tokio::sync::watch::Sender<u64>,
     /// One login or unlock at a time, so that the limit counts each attempt.
     unlocking: tokio::sync::Mutex<()>,
     syncing: tokio::sync::Mutex<()>,
@@ -280,6 +283,7 @@ impl Vault {
             store,
             http: reqwest::Client::new(),
             state: Mutex::new(state),
+            changed: tokio::sync::watch::Sender::new(0),
             unlocking: tokio::sync::Mutex::default(),
             syncing: tokio::sync::Mutex::default(),
         }
@@ -287,6 +291,15 @@ impl Vault {
 
     fn state_now(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
+    }
+
+    fn state_changed(&self) {
+        self.changed.send_modify(|count| *count += 1);
+    }
+
+    /// Completes each time the state of the vault changes.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 
     pub async fn is_unlocked(&self) -> bool {
@@ -348,6 +361,7 @@ impl Vault {
                 state.limit.right_password();
                 state.keys = Some(Arc::new(keys));
                 log::event(json!({ "event": "unlocked" }));
+                self.state_changed();
                 Ok(())
             }
             None | Some(Err(RbwError::IncorrectPassword { .. })) => {
@@ -363,6 +377,7 @@ impl Vault {
     pub async fn lock(&self) {
         if self.state_now().keys.take().is_some() {
             log::event(json!({ "event": "locked" }));
+            self.state_changed();
         }
     }
 
@@ -456,6 +471,7 @@ impl Vault {
             access_token: Some(access_token),
             limit: Limit::default(),
         };
+        self.state_changed();
         Ok(())
     }
 
@@ -546,6 +562,7 @@ impl Vault {
             state.keys = None;
             state.session = Some(session);
             log::event(json!({ "event": "locked", "why": "The account has a new encryption key." }));
+            self.state_changed();
         }
         Ok(())
     }
@@ -695,6 +712,14 @@ impl Vault {
             added => added,
         };
         added.map_err(|e| format!("The server did not save the login: {e}"))
+    }
+}
+
+/// Tells the paired desktops each time the state of the vault changes, whatever changed it.
+pub async fn announce_changes(app: Arc<App>) {
+    let mut changes = app.vault.changes();
+    while changes.changed().await.is_ok() {
+        app.devices.announce();
     }
 }
 

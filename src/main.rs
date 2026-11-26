@@ -91,6 +91,7 @@ async fn broker() {
     tokio::spawn(deploy::serve(app.clone()));
     tokio::spawn(control::serve(app.clone(), control));
     tokio::spawn(vault::sync_loop(app.clone()));
+    tokio::spawn(vault::announce_changes(app.clone()));
     let token_watch = app.clone();
     tokio::spawn(async move { token_watch.hark.watch_token().await });
 
