@@ -4,15 +4,18 @@
 //!
 //! | Module | Contents |
 //! | --- | --- |
-//! | `http`, `mcp`, `deploy` | The ways in: the HTTP API, the MCP tools, the root-only deploy socket. |
+//! | `http`, `mcp`, `deploy` | The ways in for programs: the HTTP API, the MCP tools, the root-only deploy socket. |
 //! | `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
 //! | `approvals`, `prompt` | Who may get what, and the text the person decides from. |
-//! | `vault`, `hark`, `devices` | The outside: `rbw`, the phone, the paired desktops. |
+//! | `vault`, `hark`, `devices` | The outside: the Bitwarden vault, the phone, the paired desktops. |
+//! | `control`, `cli` | The person's way in: the control socket, and the subcommands that use it. |
 //! | `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
 mod app;
 mod approvals;
+mod cli;
 mod config;
+mod control;
 mod deploy;
 mod devices;
 mod files;
@@ -52,9 +55,21 @@ async fn stop_signal() {
     }
 }
 
+fn main() {
+    // The broker holds the vault keys and decrypted items in memory. Without this, any other
+    // process of the same user could read them through /proc/PID/mem, ptrace or a core dump.
+    // SAFETY: PR_SET_DUMPABLE takes one integer argument and changes only this process.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = cli::run(&args) {
+        std::process::exit(code);
+    }
+    broker();
+}
+
 // One thread: the work is waiting for a person. See README.md, "Performance".
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+async fn broker() {
     let config = Config::from_env();
     let hark_token = match std::fs::read_to_string(&config.hark_token_file) {
         Ok(token) if !token.trim().is_empty() => token.trim().to_owned(),
@@ -68,10 +83,14 @@ async fn main() {
         Ok(kept) => log::event(json!({ "event": "kept_changes", "count": kept, "hint": "Run 'agent-vault pending'." })),
         Err(e) => fail(format!("Cannot use {}: {e}", app.config.pending_dir.display())),
     }
+    let control = control::bind(&app.config.control_socket)
+        .unwrap_or_else(|e| fail(format!("Cannot listen on {}: {e}", app.config.control_socket.display())));
     let devices = devices::serve(app.clone()).await;
     tokio::spawn(writes::report_interrupted(app.clone()));
     tokio::spawn(writes::expire_loop(app.clone()));
     tokio::spawn(deploy::serve(app.clone()));
+    tokio::spawn(control::serve(app.clone(), control));
+    tokio::spawn(vault::sync_loop(app.clone()));
     let token_watch = app.clone();
     tokio::spawn(async move { token_watch.hark.watch_token().await });
 
