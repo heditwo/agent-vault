@@ -1,6 +1,6 @@
 # agent-vault
 
-A local password broker for AI agents. An agent asks for a password, you approve or deny on your iPhone (Hark Live Activity), and the broker gives the password only after you approve.
+A local password broker for AI agents. An agent asks for a password, you approve or deny on your iPhone (Hark Live Activity) or on a paired desktop, and the broker gives the password only after you approve.
 
 ```mermaid
 sequenceDiagram
@@ -10,7 +10,7 @@ sequenceDiagram
     participant H as Hark (iPhone)
     participant P as Browser page
     A->>B: POST /secret {url, reason}
-    B->>R: rbw get --raw url
+    B->>R: rbw get --raw -- url
     B->>H: Approval prompt (Live Activity)
     H-->>B: Approve
     B-->>A: {username, password}
@@ -41,6 +41,15 @@ The broker's modules:
 | `vault`, `hark`, `devices` | The outside: `rbw`, the phone, the paired desktops. |
 | `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
+The desktop app's modules:
+
+| Module | Contents |
+| --- | --- |
+| `net` | The connection to the broker, and the commands that it runs. |
+| `shell` | The tray, the corner card, the notifications, the hotkey. |
+| `state`, `ui` | What the window shows, and how. |
+| `install`, `settings` | The install in `%LocalAppData%`, updates, and the saved settings. |
+
 ## Why it is safe enough
 
 - The broker and the vault run as a separate system user, `agent-vault`. Your agents run as `hedi`, so they cannot read the vault files, the rbw keys in memory, or the Hark token.
@@ -50,7 +59,7 @@ The broker's modules:
 - An approval lasts:
   - Logins and identities: 15 minutes.
   - Cards: one use. You must approve each payment.
-- For logins, the broker returns an item only if one of its saved websites matches the requested site.
+- For logins, the broker returns an item only if one of its saved websites is the requested site or a parent domain of it. An item for `github.com` matches `gist.github.com`. An item for `gist.github.com` does not match `github.com`.
 - For identities, the broker gives only the name, email, phone, and address. It never gives the SSN, passport number, or license number.
 - The phone prompt shows only the last 4 digits of a card.
 - The broker can change a login's password or save a new login, after you approve. The broker makes the password, not the agent. It saves to Bitwarden only after the agent confirms that the site accepted it. The agent cannot delete items.
@@ -59,6 +68,7 @@ The broker's modules:
 - If a login has a one-time code (TOTP), the prompt says "and its one-time code": the approval also covers the code for its 15 minutes.
 - Text from an agent goes to `rbw` only as a value, never as an option, and cannot hold line breaks or control characters where it is shown or saved.
 - The service runs in a systemd sandbox: no capabilities, a read-only system, no access to `/home`, and only its own two directories to write to.
+- The files that the broker writes (history, pending changes, devices, its key) are readable only by the vault user.
 
 Limits:
 
@@ -69,13 +79,13 @@ Limits:
 
 ## Install
 
-1. Build the broker and install it with the service. This needs `cargo`:
+1. Build the broker and install it with the service. This needs Arch Linux (the script installs packages with `pacman`), systemd, and `cargo`:
 
    ```sh
    ~/Work/personal/agent-vault/install.sh
    ```
 
-   The script builds `target/release/agent-vaultd` as your user, then uses `sudo` to install it. To install a changed version, run the script again. It restarts the broker, and the vault stays unlocked.
+   The script builds `target/release/agent-vaultd` as your user, then uses `sudo` to install it. To install a changed version, run the script again. It restarts the broker, and the vault stays unlocked. If the broker does not answer after the restart, the script stops with an error.
 
 2. Log in to Bitwarden as the vault user. For a self-hosted server, add its URL:
 
@@ -92,7 +102,7 @@ Limits:
    agent-vault hark-token
    ```
 
-   This opens hark.fyi in your browser. Sign in and approve the connection "Agent Vault". It asks only for `notifications:send`, `interactions:create` and `interactions:read`, and it expires after 90 days. The token goes directly to `/etc/agent-vault/hark-token`. It is in a temporary file for some seconds only.
+   This needs `npx` (Node.js). It opens hark.fyi in your browser. Sign in and approve the connection "Agent Vault". It asks only for `notifications:send`, `interactions:create` and `interactions:read`, and it expires after 90 days. The token goes directly to `/etc/agent-vault/hark-token`. It is in a temporary file for some seconds only. If you have no browser on that machine, `agent-vault hark-token --paste` reads a token that you paste.
 
    Do not use your normal `harkctl auth login` token. It is in your home directory, where agents can read it.
 
@@ -115,27 +125,28 @@ Limits:
 - If Hark fails, for example because the token expired, the app still works.
 - Other ways to answer: the tray menu lists each open request with Approve and Deny, Windows notifications (a setting that replaces the corner card) have Approve and Deny buttons, and in the window Enter approves the first request and Esc denies it. Ctrl+Alt+V opens the window from anywhere.
 - History (in the window's title bar) lists the last 200 finished requests: the result, who answered, and when. The broker keeps the last 1000 in `/var/lib/agent-vault/history.jsonl`, with the prompt text but never a secret.
-- Settings (in the window's title bar): keep the window on top, corner card or Windows notifications (one of the two), global hotkey, start with Windows. The app saves them in `%AppData%\agent-vault\settings.json`.
+- Settings (in the window's title bar): keep the window on top, corner card or Windows notifications (one of the two), install updates automatically, global hotkey, start with Windows.
+- The app keeps three files in `%AppData%\agent-vault`: `settings.json`, `config.json` (the broker's key), and `device.key` (the app's own key). A program that can read `device.key` can approve requests as that device.
 - The broker can also pair a device with a passkey (Windows Hello or a security key), so that each approval needs a signature. The app does not use this yet.
 
 Install and pair a PC:
 
-1. Download `agent-vault.exe` from the GitHub release, and start it. It installs itself for your user in `%LocalAppData%\agent-vault`, with a Start menu entry, an entry in Settings > Apps (to uninstall), and a start at login. No administrator rights are necessary.
+1. Download `agent-vault.exe` from the newest GitHub release (`desktop-v…`), and start it. The release can be older than the repository. After you pair, the app gets the newer build from the broker. It installs itself for your user in `%LocalAppData%\agent-vault`, with a Start menu entry, an entry in Settings > Apps (to uninstall), and a start at login. No administrator rights are necessary.
 2. Over SSH, run `agent-vault device add "Windows PC"`. It shows a ticket (`av1.…`), valid for 10 minutes and one device.
 3. Paste the ticket into the app, and press Pair.
 
 Updates come from the broker, not from the internet:
 
-- GitHub Actions builds `agent-vault.exe` for each commit that changes the app. Each build starts from nothing: a cache would let the build of one commit change the build of a later commit.
-- `sudo agent-vault-deploy` gets that build for the commit it deploys (it waits for the build if necessary), and shows its hash in the INSTALL prompt with the broker change. The prompt goes to Hark and to the paired desktops, through a socket in `/run/agent-vault` that only root can reach; if the broker does not answer, it goes to Hark only. Only after you approve does the broker serve the build.
-- Paired apps check the broker 20 seconds after start, every hour, and when you click Check for updates in the tray menu. With Install updates automatically on (the default), they download the build over iroh when no request is open, check its SHA-256, replace themselves, and restart. Otherwise the window shows Update available with an Install button, and the tray menu shows Install update.
+- GitHub Actions builds `agent-vault.exe` for each commit that changes the app. Each build starts from nothing, which takes approximately 21 minutes: a cache would let the build of one commit change the build of a later commit.
+- `sudo agent-vault-deploy` gets that build for the commit it deploys, and shows its hash in the INSTALL prompt with the broker change. It waits a maximum of 5 minutes for GitHub to start the build and 60 minutes for the build to complete. Only after you approve does the broker serve the build.
+- GitHub keeps each build for 30 days.
+- The deploy uses only the build of the last commit. If the last commit did not change the app, GitHub has no build for it, and that deploy does not update the app, also when an earlier commit changed the app. Deploy when the last commit is one that changed the app.
+- The broker tells the paired apps about a new build at once. The apps also check 20 seconds after start, every hour, and when you click Check for updates in the tray menu or in Settings. With Install updates automatically on (the default), they download the build over iroh when no request is open, check its SHA-256, replace themselves, and restart. Otherwise the window shows Update available with an Install button, and the tray menu shows Install update.
 - The deploy reads the builds from GitHub with a read-only token. Save it once with `agent-vault github-token` over SSH.
 
-`agent-vault device list` and `agent-vault device remove <name>` manage the paired devices.
+`agent-vault device list` and `agent-vault device remove <name>` manage the paired devices. A device that you remove can no longer see or answer requests from that moment.
 
-The app's key is in `device.key` in that folder. A program that can read it can approve requests as that device.
-
-To render the app's screens without a display: `cargo run --manifest-path desktop/Cargo.toml -- --snap pending.png --scene pending` (scenes: `setup`, `pending`, `empty`, `offline`).
+To render the app's screens without a display: `cargo run --manifest-path desktop/Cargo.toml -- --snap pending.png --scene pending` (scenes: `setup`, `pending`, `empty`, `offline`, `settings`, `history`, `update`).
 
 The app has no code signature, so Windows SmartScreen warns the first time you start it.
 
@@ -153,10 +164,14 @@ sudo agent-vault-deploy
 2. It builds that commit as the system user `agent-vault-build`, in a sandbox. Your user cannot change the build result. The build never runs as root.
    - The build directory is new for each deploy and is removed after it. A commit that you deny cannot change what a later commit builds.
    - The crates download first, with network and without code from the commit. Then the build runs without network, so its build scripts cannot reach the internet or the broker.
-3. It sends a prompt to your phone: "INSTALL new agent-vault code?", with the commit, its message, the size of the change, and the binary hash.
+3. It sends a prompt: "INSTALL new agent-vault code?", with the commit, its message, the size of the change, and the binary hash.
+   - The prompt goes to the broker, through a socket in `/run/agent-vault` that only root and the vault user can reach. The broker shows it on your phone and on the paired desktops, for 14 minutes.
+   - If the broker does not answer, the prompt goes to Hark only, for 5 minutes.
 4. Only if you approve, it installs the broker binary and restarts the service. If the new broker does not start, it puts the previous version back.
 
 The deploy installs only the broker binary (`agent-vaultd`). Changes to `agent-vault`, `agent-vault.service`, `install.sh`, or `agent-vault-deploy` need `install.sh` over SSH. The deploy prints a list when such files changed. This keeps an agent from using a deploy to change how the service runs, or to change the command where you type your master password.
+
+A deploy with nothing to wait for takes approximately 90 seconds until the prompt: the build starts from an empty directory each time.
 
 When you approve, you approve a commit, not code you read. The commit message comes from the agent. Approve only when you expect a deploy.
 
@@ -167,24 +182,32 @@ cargo test          # the broker
 tests/deploy.sh     # the deploy script
 ```
 
-The tests do not call the code's own functions. They start the real `agent-vaultd` with a stand-in for Hark and for `rbw`, send the requests that an agent sends, and check what the phone showed and what the agent got. `tests/devices.rs` connects as a desktop app over iroh. `tests/deploy.sh` runs `agent-vault-deploy` as the root of a user namespace, against commits that attack the build.
+- `tests/behavior.rs`, `tests/security.rs` and `tests/devices.rs` (36 tests) do not call the code's own functions. They start the real `agent-vaultd` with a stand-in for Hark and for `rbw`, send the requests that an agent sends, and check what the phone showed and what the agent got. `tests/devices.rs` connects as a desktop app over iroh.
+- `src/` has 13 small tests for rules that are pure functions: which sites match, the length limits of a prompt, the check of a pairing ticket.
+- `tests/deploy.sh` (9 checks) runs `agent-vault-deploy` as the root of a user namespace, against commits that attack the build. It needs an installed agent-vault, user namespaces, and `python3`. Without an installed agent-vault it skips.
+- GitHub Actions (`broker.yml`) runs the format check, clippy, `cargo test` and shellcheck. It does not run `tests/deploy.sh`.
 
-`tests/security.rs` has the security rules of the broker. Seven of its ten tests failed on the broker before the fixes that they protect. The other three keep rules that the broker already obeyed. Four of the seven checks in `tests/deploy.sh` failed on the deploy script before its fix.
+The tests that failed before the fix that they protect:
+
+- Seven of the ten tests in `tests/security.rs`. The other three keep rules that the broker already obeyed.
+- Two more broker tests: one failed poll of Hark must not lose your answer, and a device that is removed during a wait gets no list.
+- Four of the checks in `tests/deploy.sh`.
 
 ## Performance
 
-The broker waits for a person, so its own speed does not limit anything. Measured on the installed broker (25 requests each):
+The broker waits for a person, so its own speed does not limit anything. Measured on the installed broker (median of 25 requests, 6 for `/change`):
 
-| Request | Time (median) | What the time is |
+| Request | Time | What the time is |
 | --- | --- | --- |
 | Unknown route | 0.1 ms | The broker alone. |
-| `/health` | 1.0 ms | One `rbw` process. |
-| `/secret`, no item matches | 44 ms | Two `rbw` processes: `unlocked` and `get`. |
-| `/change`, no item matches | 376 ms | `rbw sync` talks to Bitwarden. |
-| Idle | 7 s of CPU in 3.4 hours, 20 MB | One thread. |
+| `/health` | 1.1 ms | One `rbw` process. |
+| `/secret`, no login matches | 45 ms | Two `rbw` processes: `unlocked` and `get`. |
+| `/secret`, no card matches | 39 ms | Two `rbw` processes: `unlocked` and `list`. |
+| `/change`, no login matches | 363 ms | `rbw sync` talks to Bitwarden. |
+| Almost idle | 4 s of CPU in 1.9 hours, 25 MB | One thread. The time includes the start and 180 test requests. |
 | Desktop update download, 15.5 MB | 0.35 s | Read the file and send it over iroh, on one machine. |
 
-An approval takes seconds, so 44 ms is about 1 % of a request. A cache or a pool of `rbw` processes would add code that holds secrets and would save nothing that a person can see. One thread is enough for the same reason.
+An approval takes seconds, so 45 ms is about 1 % of a request. A cache or a pool of `rbw` processes would add code that holds secrets and would save nothing that a person can see. One thread is enough for the same reason.
 
 What did cost time was the build, and the build is on the path of each deploy:
 
@@ -193,25 +216,55 @@ What did cost time was the build, and the build is on the path of each deploy:
 | Broker, after a change | 153 s | 12 s |
 | Broker, clean (each deploy) | 262 s | 87 s |
 | Desktop app, after a change | 114 s | 6 s |
+| Windows app on GitHub | 411 s to 530 s | 1240 s |
 | Broker binary | 15.2 MB | 20.9 MB |
-| Broker memory at start | 15 MB | 20 MB |
+| Broker memory | 20 MB | 25 MB |
 | Desktop binary (Linux build) | 46.0 MB | 51.2 MB |
 
-"Before" used link-time optimization and one codegen unit. They made the binaries smaller. They did not make a request faster: with `rbw` out of the way, the two builds answer `/health` in 0.48 ms and 0.49 ms. A deploy now builds from an empty directory each time, for security, and still takes less time than a cached build did before.
+- The first three rows and the sizes: "Before" used link-time optimization and one codegen unit. They made the binaries smaller. They did not make a request faster: with `rbw` out of the way, the two builds answer `/health` in 0.48 ms and 0.49 ms.
+- A deploy now builds the broker from an empty directory each time, for security, and still takes less time than a cached build did before.
+- The Windows row is slower for a different reason: its build cache is gone, also for security. "Before" is five builds with the cache, and "Now" is one build without it.
 
 ## Commands
 
 | Command | Action |
 | --- | --- |
+| `agent-vault setup [server-url]` | Configure `rbw` for the vault user and log in to Bitwarden. |
+| `agent-vault hark-token [--paste]` | Create the broker's Hark token in the browser, or paste one. |
+| `agent-vault github-token` | Save a read-only GitHub token, so that deploys can get the desktop app. |
 | `agent-vault unlock` | Unlock the vault. |
 | `agent-vault lock` | Lock the vault and remove all approvals. |
 | `agent-vault revoke` | Remove all approvals. The vault stays unlocked. |
 | `agent-vault status` | Show the service and vault state. |
 | `agent-vault logs` | Follow the request log (sites and reasons, never passwords). |
-| `agent-vault history [n]` | Show the last finished requests: result, who answered (phone, a device, or an earlier approval), title, and prompt. |
+| `agent-vault history [n]` | Show the last `n` finished requests (default 20): result, who answered (phone, a device, or an earlier approval), title, and prompt. |
 | `agent-vault pending` | List password changes and new logins that were not saved to Bitwarden. |
 | `agent-vault pending show <id>` | Show one of them, with the old and new password. |
 | `agent-vault pending clear <id>` | Delete one of them after you fix it. `--all` deletes all. |
+| `agent-vault device add [name]` | Show a ticket to pair the desktop app: one device, 10 minutes. |
+| `agent-vault device list` | List the paired devices. |
+| `agent-vault device remove <name>` | Remove a paired device. |
+| `sudo agent-vault-deploy` | Build and install the last commit after your approval. |
+
+## Settings
+
+The broker reads these environment variables. The installed service sets none of them.
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `AGENT_VAULT_PORT` | `8787` | The port on 127.0.0.1. |
+| `AGENT_VAULT_GRANT_SECONDS` | `900` | How long an approval for a login or an identity lasts. |
+| `AGENT_VAULT_PROMPT_SECONDS` | `180` | How long a prompt waits for you. |
+| `AGENT_VAULT_WAIT_SECONDS` | `45` | How long one HTTP request waits before it answers 202. |
+| `AGENT_VAULT_WRITE_SECONDS` | `1800` | How long a password change waits for confirm or cancel. |
+| `AGENT_VAULT_RBW` | `rbw` | The `rbw` program. |
+| `AGENT_VAULT_HARK_API` | `https://hark.fyi/api/agent` | The Hark API. |
+| `AGENT_VAULT_HARK_TOKEN_FILE` | `/etc/agent-vault/hark-token` | The file with the Hark token. |
+| `AGENT_VAULT_DATA_DIR` | `/var/lib/agent-vault` | History, devices, the broker's key, the desktop build. |
+| `AGENT_VAULT_STATE_DIR` | `/var/lib/agent-vault/pending` | Password changes that are not saved. |
+| `AGENT_VAULT_DEPLOY_SOCKET` | `/run/agent-vault/deploy.sock` | The socket for deploy approvals. |
+
+The command `agent-vault` and the deploy script use the default port and paths.
 
 ## API
 
@@ -221,8 +274,8 @@ What did cost time was the build, and the build is on the path of each deploy:
 | --- | --- |
 | `type` | `login` (default), `card`, or `identity`. |
 | `url` | The page where the values go. Required. |
-| `reason` | A short reason. You see it on your phone. Required. |
-| `name` | Card or identity item name, not case-sensitive. Not necessary if the vault has only one item of that type. |
+| `reason` | A short reason. You see it on your phone. Required. The broker makes it one line and keeps the first 160 characters. |
+| `name` | Card or identity item name, not case-sensitive, a maximum of 200 characters. Not necessary if the vault has only one item of that type. |
 | `user` | Login only: the username, when several logins match the site. |
 | `totp` | Login only: `true` to also get the one-time code. |
 
@@ -236,9 +289,12 @@ What did cost time was the build, and the build is on the path of each deploy:
 | --- | --- |
 | 200 | Approved. Body for a login: `{name, username, password, totp?}` (`totp` only if you send `"totp": true` and the login has a code). Card: `{name, cardholder_name, brand, number, exp_month, exp_year, code}`. Identity: `{name, title, first_name, middle_name, last_name, email, phone, address1, address2, address3, city, state, postal_code, country, username}`. |
 | 202 | Waiting for you. Send the same request again. |
-| 403 | Denied, expired, or not delivered. `status: "used"`: the one-use card approval was already used. |
+| 400 | The request is not valid: no `url`, no `reason`, or a `type` that does not exist. |
+| 403 | Denied, expired, or not delivered. `status: "used"`: the one-use card approval was already used. Also: the request came from a web page. |
 | 404 | No item matches. For cards and identities, `available` lists the item names. |
 | 409 | Several items match. Send `user` (login) or `name` (card, identity). |
+| 413 | The body is larger than 4 KiB. |
+| 502 | `rbw` failed, or gave an answer that the broker cannot use. |
 | 503 | The vault is locked. |
 
 ### Change a password or save a new login
@@ -269,15 +325,17 @@ sequenceDiagram
 | `url` | The site. Required. |
 | `reason` | A short reason. Required. |
 | `user` | `/change`: the username, when several logins match. `/create`: the username or email of the new account. Required for `/create`. |
-| `name` | `/create` only: the item name. Default: the site host. |
+| `name` | `/create` only: the item name. Default: the site host. The broker keeps the first 200 characters. |
 | `length` | Password length, 12 to 128. Default: 24. |
 | `symbols` | `false` if the site does not accept symbols. Default: `true`. |
+
+For `/create`, `user` and `name` must be one line without control characters, or the answer is 400. The answer is 409 if the login exists (`/create`), if a change for the item is open, or if `rbw` would change the item's notes (`/change`).
 
 Each request needs a new approval. Then:
 
 - `/change` returns `{write_id, name, username, old_password, new_password, expires_in}`.
 - `/create` returns `{write_id, name, username, password, expires_in}`.
-- `POST /confirm {"write_id": "..."}` saves to Bitwarden.
+- `POST /confirm {"write_id": "..."}` saves to Bitwarden. If the save fails, the answer is 502 with `saved: false`, and you get a Hark notification.
 - `POST /cancel {"write_id": "..."}` does not save.
 
 Before a change, and again before it saves, the broker runs `rbw sync`. The vault also syncs by itself when Bitwarden sends a change notification.
@@ -326,7 +384,6 @@ Use the MCP server only with a client that runs tools inside scripts, such as Op
 ## Instructions for agents
 
 Use these instructions with the HTTP API. With the MCP server, the server instructions replace them.
-
 
 Add this to `~/.config/opencode/AGENTS.md`:
 
