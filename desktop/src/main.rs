@@ -3,8 +3,9 @@
 //!
 //! | Module | Contents |
 //! | --- | --- |
-//! | `net` | The connection to the broker, and the commands it runs. |
+//! | `net` | Starts the connection to the broker (`agent-vault-client`) with this app's files. |
 //! | `shell` | The tray, the corner card, the notifications, the hotkey. |
+//! | `wording` | The words for a request and for the state. |
 //! | `state`, `ui` | What the window shows, and how. |
 //! | `install`, `settings` | The install in `%LocalAppData%`, updates, and the saved settings. |
 
@@ -16,21 +17,21 @@ mod settings;
 mod shell;
 mod state;
 mod ui;
+mod wording;
 
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
 };
 
-use agent_vault_protocol::HistoryEntry;
-use net::{Command, Link, Snapshot, Vault};
+use net::{Busy, Command, Link, Notice, Snapshot, Vault};
 #[cfg(windows)]
 use rune::WindowHandle;
 use rune::{App, AppSpec, OverlayHandle, OverlaySpec, Titlebar, Tray, TrayEvent, TrayItem, TraySpec};
 use settings::Settings;
 use shell::{Shell, tray_icon};
-use state::{Card, Page, State, locked, sample};
-use ui::{TITLEBAR, card, on_key, view};
+use state::{Card, Page, State, locked, sample, sample_history};
+use ui::{CARD_HEIGHT, CARD_ROOM, CARD_WIDTH, TITLEBAR, card, on_key, view};
 
 const APP_ID: &str = "agent-vault.desktop";
 
@@ -45,6 +46,129 @@ fn set_window_icon(window: &WindowHandle) {
         install::set_window_icon(hwnd);
     }
 }
+
+fn connected(s: &mut State) {
+    s.snap.link = Link::Connected;
+    s.snap.vault = Vault::Unlocked;
+}
+
+fn offline(s: &mut State) {
+    s.snap.link = Link::Offline("The vault machine did not answer.".into());
+}
+
+/// A request with the longest values that the broker sends, and one from a broker older than
+/// the parts of a prompt.
+fn long_values(s: &mut State) {
+    sample(s);
+    let parts = s.snap.items[0].parts.as_mut().unwrap();
+    parts.host = "…ogin.accounts.identity.a-very-long-company-name.example.com".into();
+    parts.item = "A login with a long name for a work account (firstname.lastname@a-long-company.example.com) and its one-time code".into();
+    parts.caller = "a-project-with-a-very-long-directory-name …4f2a".into();
+    parts.reason = "Sign in to check the result of the nightly build, then open the page with the failed tests and read the log of each one to find the cause of the failure".into();
+    s.snap.items[1].parts = None;
+    s.snap.items[1].prompt = "shop.example: card Visa (Visa •••• 4242). Reason: Pay for order 1234".into();
+}
+
+type Scene = (&'static str, fn(&mut State));
+
+/// What the window shows in each state, for `--snap --scene NAME`.
+const SCENES: &[Scene] = &[
+    ("connecting", |_| {}),
+    ("setup", |s| s.snap.link = Link::NotPaired),
+    ("setup-error", |s| {
+        s.snap.link = Link::NotPaired;
+        s.ticket.replace_text("av1.4d3079e…");
+        s.snap.pair_error = Some("This ticket is not valid or expired. Run 'agent-vault device add' again.".into());
+    }),
+    ("empty", connected),
+    ("pending", sample),
+    ("pending-busy", |s| {
+        sample(s);
+        s.snap.busy = Some(Busy::Approve("a1".into()));
+    }),
+    ("long", long_values),
+    ("offline", offline),
+    ("offline-forget", |s| {
+        offline(s);
+        s.confirm_forget = true;
+    }),
+    ("update", |s| {
+        sample(s);
+        s.snap.update = Some("2408c73".into());
+    }),
+    ("update-installing", |s| {
+        connected(s);
+        s.snap.update = Some("2408c73".into());
+        s.snap.busy = Some(Busy::Update);
+    }),
+    ("locked", locked),
+    ("locked-typed", |s| {
+        locked(s);
+        s.password.replace_text("hunter2-secret");
+    }),
+    ("locked-error", |s| {
+        locked(s);
+        s.snap.unlock_error = Some("The master password is wrong.".into());
+    }),
+    ("locked-pending", |s| {
+        sample(s);
+        s.snap.vault = Vault::Locked;
+    }),
+    ("logged-out", |s| {
+        s.snap.link = Link::Connected;
+        s.snap.vault = Vault::LoggedOut;
+    }),
+    ("notice", |s| {
+        connected(s);
+        s.snap.notice = Some(Notice { text: "Agent Vault is up to date.".into(), error: false });
+    }),
+    ("notice-error", |s| {
+        sample(s);
+        s.snap.notice = Some(Notice { text: "This request was already answered or expired.".into(), error: true });
+    }),
+    ("history", sample_history),
+    ("history-empty", |s| {
+        connected(s);
+        s.page = Page::History;
+        s.snap.history = Some(Vec::new());
+    }),
+    ("settings", |s| {
+        connected(s);
+        s.page = Page::Settings;
+    }),
+    ("settings-locked", |s| {
+        locked(s);
+        s.page = Page::Settings;
+    }),
+    ("settings-forget", |s| {
+        connected(s);
+        s.page = Page::Settings;
+        s.confirm_forget = true;
+    }),
+    ("settings-update", |s| {
+        connected(s);
+        s.page = Page::Settings;
+        s.snap.update = Some("2408c73".into());
+    }),
+    ("settings-unpaired", |s| {
+        s.snap.link = Link::NotPaired;
+        s.page = Page::Settings;
+    }),
+    ("card", |s| {
+        sample(s);
+        s.snap.items.truncate(1);
+        s.card_preview = true;
+    }),
+    ("card-more", |s| {
+        sample(s);
+        s.card_preview = true;
+    }),
+    ("card-long", |s| {
+        long_values(s);
+        s.snap.notice = Some(Notice { text: "This request was already answered or expired.".into(), error: true });
+        s.card_preview = true;
+    }),
+];
 
 fn main() {
     let headless = std::env::args().any(|a| {
@@ -80,53 +204,7 @@ fn main() {
 
     let settings = Settings::load();
     let mut app = App::new(AppSpec::<State> {
-        scenes: &[
-            ("setup", |s| s.snap.link = Link::NotPaired),
-            ("pending", sample),
-            ("empty", |s| s.snap.link = Link::Connected),
-            ("offline", |s| s.snap.link = Link::Offline("Cannot reach the vault: timed out".into())),
-            ("settings", |s| {
-                s.snap.link = Link::Connected;
-                s.page = Page::Settings;
-            }),
-            ("history", |s| {
-                s.snap.link = Link::Connected;
-                s.page = Page::History;
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-                s.snap.history = Some(vec![
-                    HistoryEntry { time: now - 40, title: "Agent wants a password".into(), prompt: "[diamondcatz …4f2a] github.com: GitHub (hedi). Reason: Sign in to check Actions".into(), status: "approved".into(), by: "Windows PC".into() },
-                    HistoryEntry { time: now - 300, title: "Agent wants a card (one use)".into(), prompt: "[shop …9c1d] shop.example: card Visa (Visa •••• 4242). Reason: Pay for order 1234".into(), status: "denied".into(), by: "phone".into() },
-                    HistoryEntry { time: now - 3900, title: "INSTALL new agent-vault code?".into(), prompt: "Commit 4d3079e \"Give the desktop app an icon\". Broker unchanged. Desktop app fb4c7093d222.".into(), status: "approved".into(), by: "Windows PC".into() },
-                    HistoryEntry { time: now - 90000, title: "Agent wants identity info".into(), prompt: "[shop …9c1d] www.uniqlo.com: identity Me. Reason: Fill shipping address".into(), status: "expired".into(), by: "".into() },
-                ]);
-            }),
-            ("update", |s| {
-                sample(s);
-                s.snap.update = Some("2408c73".into());
-            }),
-            ("locked", locked),
-            ("locked-typed", |s| {
-                locked(s);
-                s.password.replace_text("hunter2-secret");
-            }),
-            ("locked-error", |s| {
-                locked(s);
-                s.snap.unlock_error = Some("The master password is wrong.".into());
-            }),
-            ("logged-out", |s| {
-                s.snap.link = Link::Connected;
-                s.snap.vault = Vault::LoggedOut;
-            }),
-            ("locked-pending", |s| {
-                sample(s);
-                s.snap.vault = Vault::Locked;
-            }),
-            ("settings-unlocked", |s| {
-                s.snap.link = Link::Connected;
-                s.snap.vault = Vault::Unlocked;
-                s.page = Page::Settings;
-            }),
-        ],
+        scenes: SCENES,
         on_key: Some(on_key),
         min_size: Some((520.0, 380.0)),
         ..AppSpec::new(install::NAME, (580.0, 560.0), || State { settings: Settings::load(), ..State::default() }, view)
@@ -141,11 +219,12 @@ fn main() {
     let overlay: OverlayHandle<Card> = app.overlay(
         OverlaySpec {
             name: "agent-vault-request",
-            size: (380.0, 240.0),
+            // The card has room for its shadow around it, so the window sits in the corner itself.
+            size: (CARD_WIDTH + 2.0 * CARD_ROOM, CARD_HEIGHT + 2.0 * CARD_ROOM),
             edge: rune::ScreenEdge::Bottom,
-            margin: 16.0,
+            margin: 0.0,
             align: rune::Align::End,
-            inset: 16.0,
+            inset: 0.0,
             interactive: true,
             view: card,
         },
@@ -202,11 +281,9 @@ fn main() {
 
     let menu = shell.clone();
     let tray = Tray::new(
-        TraySpec::new(APP_ID, install::NAME, tray_icon(false)).tooltip("Agent Vault: no open requests").menu(vec![
-            TrayItem::action("open", "Open Agent Vault"),
-            TrayItem::Separator,
-            TrayItem::action("quit", "Quit"),
-        ]),
+        TraySpec::new(APP_ID, install::NAME, tray_icon(false)).tooltip(shell::tooltip(&Snapshot::default())).menu(
+            vec![TrayItem::action("open", "Open Agent Vault"), TrayItem::Separator, TrayItem::action("quit", "Quit")],
+        ),
         move |event| match event {
             TrayEvent::Activate { .. } => menu.app.open(),
             TrayEvent::Menu(id) => match id.split_once(':') {
@@ -214,12 +291,19 @@ fn main() {
                 Some(("deny", item)) => menu.send(Command::Deny(item.to_owned())),
                 _ => match id.as_str() {
                     "open" => menu.app.open(),
+                    "requests" => {
+                        menu.app.update(|s, _| s.go(Page::Requests));
+                        menu.app.open();
+                    }
                     "settings" => {
-                        menu.app.update(|s, _| s.page = Page::Settings);
+                        menu.app.update(|s, _| s.go(Page::Settings));
                         menu.app.open();
                     }
                     "unlock-vault" => {
-                        menu.app.update(|s, _| s.page = Page::Requests);
+                        menu.app.update(|s, tx| {
+                            s.go(Page::Requests);
+                            tx.focus_when_shown("password", false);
+                        });
                         menu.app.open();
                     }
                     "lock-vault" => menu.send(Command::LockVault),

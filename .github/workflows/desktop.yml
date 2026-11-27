@@ -3,7 +3,7 @@ name: desktop
 on:
   push:
     branches: [main]
-    paths: ["desktop/**", "crates/protocol/**", ".github/workflows/desktop.yml"]
+    paths: ["desktop/**", "crates/protocol/**", "crates/client/**", ".github/workflows/desktop.yml"]
   workflow_dispatch:
 
 # The build needs to read the repository and nothing else. Only the release job can write.

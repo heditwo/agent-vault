@@ -10,7 +10,7 @@ use std::{
 
 use agent_vault_protocol::HistoryEntry;
 
-use crate::files;
+use crate::{files, prompt::Shown};
 
 const KEEP: usize = 1000;
 const ROTATE_ABOVE_BYTES: u64 = 600 * 1024;
@@ -26,13 +26,14 @@ impl History {
     }
 
     /// `by` is who answered: `phone`, a paired device's name, `earlier approval`, or empty.
-    pub fn record(&self, title: &str, prompt: &str, status: &str, by: &str) {
+    pub fn record(&self, title: &str, shown: &Shown, status: &str, by: &str) {
         let entry = HistoryEntry {
             time: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             title: title.to_owned(),
-            prompt: prompt.to_owned(),
+            prompt: shown.line.clone(),
             status: status.to_owned(),
             by: by.to_owned(),
+            parts: Some(shown.parts.clone()),
         };
         let Ok(line) = serde_json::to_string(&entry) else {
             return;

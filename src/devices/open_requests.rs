@@ -6,14 +6,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use agent_vault_protocol::Item;
+use agent_vault_protocol::{Item, Parts};
 use tokio::sync::oneshot;
 
-use crate::approvals::Answer;
+use crate::{approvals::Answer, prompt::Shown};
 
 struct Open {
     title: String,
     prompt: String,
+    parts: Parts,
     expires: Instant,
     /// Taken by the first answer, so a second one finds nothing to answer.
     answer: Option<oneshot::Sender<Answer>>,
@@ -29,7 +30,7 @@ impl Open {
 pub struct OpenRequests(Mutex<HashMap<String, Open>>);
 
 impl OpenRequests {
-    pub fn insert(&self, id: &str, title: &str, prompt: &str, expires_in: Duration) -> oneshot::Receiver<Answer> {
+    pub fn insert(&self, id: &str, title: &str, shown: &Shown, expires_in: Duration) -> oneshot::Receiver<Answer> {
         let (answer, receiver) = oneshot::channel();
         let now = Instant::now();
         let mut open = self.0.lock().unwrap();
@@ -38,7 +39,8 @@ impl OpenRequests {
             id.to_owned(),
             Open {
                 title: title.to_owned(),
-                prompt: prompt.to_owned(),
+                prompt: shown.line.clone(),
+                parts: shown.parts.clone(),
                 expires: now + expires_in,
                 answer: Some(answer),
             },
@@ -75,6 +77,7 @@ impl OpenRequests {
                 title: item.title.clone(),
                 prompt: item.prompt.clone(),
                 expires_in: item.expires.saturating_duration_since(now).as_secs(),
+                parts: Some(item.parts.clone()),
             })
             .collect()
     }
@@ -83,11 +86,16 @@ impl OpenRequests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt;
+
+    fn shown() -> Shown {
+        prompt::compose("password", None, "github.com", "GitHub (hedi)", "GitHub (hedi)", "Sign in")
+    }
 
     #[test]
     fn only_the_first_answer_counts() {
         let open = OpenRequests::default();
-        let mut receiver = open.insert("a", "title", "prompt", Duration::from_secs(60));
+        let mut receiver = open.insert("a", "title", &shown(), Duration::from_secs(60));
 
         assert!(open.is_waiting("a"));
         assert!(open.answer("a", "denied", "Windows PC"));
@@ -100,7 +108,7 @@ mod tests {
     #[test]
     fn an_expired_request_cannot_be_approved() {
         let open = OpenRequests::default();
-        let _receiver = open.insert("old", "title", "prompt", Duration::ZERO);
+        let _receiver = open.insert("old", "title", &shown(), Duration::ZERO);
 
         assert!(!open.is_waiting("old"));
         assert!(!open.answer("old", "approved", "Windows PC"));
@@ -110,8 +118,8 @@ mod tests {
     #[test]
     fn the_list_starts_with_the_request_that_expires_first() {
         let open = OpenRequests::default();
-        let _later = open.insert("later", "t", "p", Duration::from_secs(120));
-        let _sooner = open.insert("sooner", "t", "p", Duration::from_secs(60));
+        let _later = open.insert("later", "t", &shown(), Duration::from_secs(120));
+        let _sooner = open.insert("sooner", "t", &shown(), Duration::from_secs(60));
 
         let ids: Vec<String> = open.list().into_iter().map(|item| item.id).collect();
         assert_eq!(ids, ["sooner", "later"]);

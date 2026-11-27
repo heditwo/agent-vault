@@ -661,6 +661,96 @@ impl Desktop {
     }
 }
 
+/// The desktop app without its window: the same connection code that the app runs, with its
+/// files in a directory of the test. `snapshot` is what the window would show.
+pub struct App {
+    pub dir: PathBuf,
+    commands: tokio::sync::mpsc::UnboundedSender<agent_vault_client::Command>,
+    shown: std::sync::Arc<Mutex<agent_vault_client::Snapshot>>,
+    /// The builds that the app got to install.
+    pub installed: std::sync::Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl App {
+    pub fn send(&self, command: agent_vault_client::Command) {
+        self.commands.send(command).expect("the app runs");
+    }
+
+    pub fn snapshot(&self) -> agent_vault_client::Snapshot {
+        self.shown.lock().unwrap().clone()
+    }
+
+    /// Waits until the app shows what `wanted` describes, for at most `seconds`.
+    pub async fn wait_for_within(
+        &self,
+        seconds: u64,
+        what: &str,
+        wanted: impl Fn(&agent_vault_client::Snapshot) -> bool,
+    ) -> agent_vault_client::Snapshot {
+        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+        loop {
+            let snapshot = self.snapshot();
+            if wanted(&snapshot) {
+                return snapshot;
+            }
+            assert!(std::time::Instant::now() < deadline, "the app never showed {what}. It shows: {snapshot:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn wait_for(
+        &self,
+        what: &str,
+        wanted: impl Fn(&agent_vault_client::Snapshot) -> bool,
+    ) -> agent_vault_client::Snapshot {
+        self.wait_for_within(15, what, wanted).await
+    }
+
+    pub fn has_saved_broker(&self) -> bool {
+        self.dir.join("config.json").exists()
+    }
+}
+
+impl Broker {
+    /// A ticket as `agent-vault device add` prints it, for the app's pairing field.
+    pub fn ticket_text(&self, name: &str) -> String {
+        let token = self.add_ticket(name);
+        format!("av1.{}.{token}", self.endpoint()["endpoint"].as_str().unwrap())
+    }
+
+    fn iroh_address(&self) -> std::net::SocketAddr {
+        let port = self.endpoint()["ports"][0].as_u64().expect("the broker logs its iroh port");
+        ([127, 0, 0, 1], port as u16).into()
+    }
+
+    /// Starts the app with new files of its own: it is not paired.
+    pub fn app(&self, build: &str) -> App {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = self.root.join(format!("app{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+        start_app(dir, build, self.iroh_address())
+    }
+}
+
+/// Starts the app on the files in `dir`. `broker` is where it looks for its broker.
+pub fn start_app(dir: PathBuf, build: &str, broker: std::net::SocketAddr) -> App {
+    let shown = std::sync::Arc::new(Mutex::new(agent_vault_client::Snapshot::default()));
+    let installed = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let (publish_to, install_to) = (shown.clone(), installed.clone());
+    let commands = agent_vault_client::start(agent_vault_client::Options {
+        dir: dir.clone(),
+        build: build.to_owned(),
+        device_name: "TEST-PC".into(),
+        auto_update: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        install: Box::new(move |bytes| {
+            install_to.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }),
+        publish: Box::new(move |snapshot| *publish_to.lock().unwrap() = snapshot),
+        local_broker: Some(broker),
+    });
+    App { dir, commands, shown, installed }
+}
+
 /// A minimal MCP client over Streamable HTTP: enough to call the broker's tools.
 pub struct Mcp<'a> {
     broker: &'a Broker,

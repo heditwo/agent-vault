@@ -1,0 +1,678 @@
+//! The desktop app's connection to the broker: an iroh endpoint with the device's own key, a
+//! long poll for open requests, and the commands that the app's window, corner card and tray
+//! send. It has no window of its own, so the broker's tests run it against a real broker.
+
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use agent_vault_protocol::{ALPN, HistoryEntry, Item, NOT_PAIRED, Password, Request, Ticket, call, fetch};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, SecretKey,
+    endpoint::{Connection, presets},
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+/// What the app gives to [`start`].
+pub struct Options {
+    /// Where the device key and the saved broker are.
+    pub dir: PathBuf,
+    /// The commit of this build. A build named `dev` does not update.
+    pub build: String,
+    /// The name of this device, for a ticket that has no name.
+    pub device_name: String,
+    pub auto_update: Arc<AtomicBool>,
+    /// Replaces the app with the build in these bytes. After `Ok`, the app must end.
+    pub install: Install,
+    pub publish: Publish,
+    /// For tests: the address of the broker on this machine. The app then uses no relay and no
+    /// address lookup.
+    pub local_broker: Option<SocketAddr>,
+}
+
+pub type Install = Box<dyn Fn(&[u8]) -> Result<(), String> + Send + 'static>;
+
+pub enum Command {
+    Pair(String),
+    Unpair,
+    Approve(String),
+    Deny(String),
+    CheckUpdate,
+    InstallUpdate,
+    LoadHistory,
+    UnlockVault(Password),
+    LockVault,
+    DismissNotice,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Link {
+    #[default]
+    Connecting,
+    NotPaired,
+    Connected,
+    /// Why the vault cannot be reached. The app tries again while it shows this.
+    Offline(String),
+}
+
+/// The state of the vault on the broker, from the last `Pending` answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Vault {
+    /// Not connected, or a broker that is older than the vault state.
+    #[default]
+    Unknown,
+    /// The broker has no Bitwarden account.
+    LoggedOut,
+    Locked,
+    Unlocked,
+}
+
+impl Vault {
+    fn from_answer(state: &serde_json::Value) -> Self {
+        match state.as_str() {
+            Some("logged_out") => Vault::LoggedOut,
+            Some("locked") => Vault::Locked,
+            Some("unlocked") => Vault::Unlocked,
+            _ => Vault::Unknown,
+        }
+    }
+}
+
+/// The command that runs now. Its button shows it, and the other buttons wait.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Busy {
+    Pair,
+    Unpair,
+    Unlock,
+    Lock,
+    Update,
+    Approve(String),
+    Deny(String),
+}
+
+/// A short message at the bottom of the window: the result of a command.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub text: String,
+    pub error: bool,
+}
+
+impl Notice {
+    fn info(text: impl Into<String>) -> Self {
+        Notice { text: text.into(), error: false }
+    }
+
+    fn error(text: impl Into<String>) -> Self {
+        Notice { text: text.into(), error: true }
+    }
+}
+
+impl Notice {
+    /// How long the notice stays without a click: the time to read it, and more for an error.
+    fn shows(&self) -> Duration {
+        let reading = Duration::from_millis(3000 + 60 * self.text.chars().count() as u64);
+        reading.clamp(Duration::from_secs(if self.error { 10 } else { 4 }), Duration::from_secs(20))
+    }
+}
+
+const RETRY: Duration = Duration::from_secs(10);
+
+/// What a broker that is older than a request answers to it.
+const UNKNOWN_REQUEST: &str = "The request is not valid.";
+const NOT_CONNECTED: &str = "Not connected to the vault.";
+
+/// What the network thread shows: the window and the overlay each keep a copy.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub link: Link,
+    pub items: Vec<Item>,
+    pub busy: Option<Busy>,
+    pub notice: Option<Notice>,
+    /// A newer build the broker serves that this app did not install yet (short commit).
+    pub update: Option<String>,
+    /// Finished requests, newest first, once the History page asked for them.
+    pub history: Option<Vec<HistoryEntry>>,
+    pub vault: Vault,
+    /// Why the last unlock failed, for the unlock card.
+    pub unlock_error: Option<String>,
+    /// Why the last pairing failed, for the pairing card.
+    pub pair_error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Config {
+    broker: EndpointId,
+}
+
+fn load_config(dir: &Path) -> Option<Config> {
+    serde_json::from_str(&fs::read_to_string(dir.join("config.json")).ok()?).ok()
+}
+
+fn save_config(dir: &Path, config: &Config) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    fs::write(dir.join("config.json"), serde_json::to_string_pretty(config).unwrap()).map_err(|e| e.to_string())
+}
+
+/// Removes the saved broker. The device key stays: it is this PC, not the pairing.
+fn forget_config(dir: &Path) -> Result<(), String> {
+    match fs::remove_file(dir.join("config.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Lets only this user read the file. On Windows, `%AppData%` already gives that.
+fn make_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let _ = path;
+    Ok(())
+}
+
+/// The key that proves this device to the broker. A program that can read it can approve
+/// requests as this device.
+fn device_key(dir: &Path) -> Result<SecretKey, String> {
+    let path = dir.join("device.key");
+    if let Ok(bytes) = fs::read(&path)
+        && let Ok(bytes) = <[u8; 32]>::try_from(bytes.as_slice())
+    {
+        // An older version made this file readable for all users on Linux.
+        let _ = make_private(&path);
+        return Ok(SecretKey::from_bytes(&bytes));
+    }
+    let key = SecretKey::generate();
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // An empty file first, so the key is never in a file that other users can read.
+    fs::write(&path, []).and_then(|()| make_private(&path)).map_err(|e| e.to_string())?;
+    fs::write(&path, key.to_bytes()).map_err(|e| e.to_string())?;
+    Ok(key)
+}
+
+pub type Publish = Box<dyn Fn(Snapshot) + Send + 'static>;
+
+struct Net {
+    publish: Publish,
+    snapshot: Snapshot,
+    /// When the notice goes away without a click.
+    notice_ends: Option<tokio::time::Instant>,
+    dir: PathBuf,
+    build: String,
+    device_name: String,
+    install: Install,
+    auto_update: Arc<AtomicBool>,
+}
+
+impl Net {
+    fn show(&mut self, change: impl FnOnce(&mut Snapshot)) {
+        let before = self.snapshot.notice.clone();
+        change(&mut self.snapshot);
+        if self.snapshot.notice != before {
+            self.notice_ends = self.snapshot.notice.as_ref().map(|notice| tokio::time::Instant::now() + notice.shows());
+        }
+        (self.publish)(self.snapshot.clone());
+    }
+
+    /// Ends the running command with an error notice.
+    fn fail(&mut self, text: impl Into<String>) {
+        let notice = Notice::error(text);
+        self.show(|s| {
+            s.busy = None;
+            s.notice = Some(notice);
+        });
+    }
+
+    /// The state of an app with no broker, with one notice that says why.
+    fn unpaired(&mut self, notice: Option<Notice>) {
+        self.show(|s| *s = Snapshot { link: Link::NotPaired, notice, ..Snapshot::default() });
+    }
+}
+
+/// What a task of one connection sends to the loop, with the generation of that connection.
+enum Event {
+    Connected(Result<Connection, String>),
+    Polled(Result<Polled, String>),
+}
+
+/// The connection in use, or the try to make one. A task of an older connection can still
+/// send an event, and `generation` tells that event apart from an event of this one.
+struct Session {
+    endpoint: Endpoint,
+    local_broker: Option<SocketAddr>,
+    connection: Option<Connection>,
+    connecting: bool,
+    generation: u64,
+    events: mpsc::UnboundedSender<(u64, Event)>,
+}
+
+impl Session {
+    /// Tries to connect in a task of its own, so that the loop still runs the commands: a try
+    /// can take 20 seconds.
+    fn connect(&mut self, broker: EndpointId) {
+        self.close();
+        self.connecting = true;
+        let (endpoint, events, generation) = (self.endpoint.clone(), self.events.clone(), self.generation);
+        let local = self.local_broker;
+        tokio::spawn(async move {
+            let _ = events.send((generation, Event::Connected(connect(&endpoint, broker, local).await)));
+        });
+    }
+
+    fn open(&mut self, connection: Connection) {
+        self.close();
+        tokio::spawn(poll(connection.clone(), self.generation, self.events.clone()));
+        self.connection = Some(connection);
+    }
+
+    fn close(&mut self) {
+        self.generation += 1;
+        self.connecting = false;
+        if let Some(old) = self.connection.take() {
+            old.close(0u32.into(), b"closed");
+        }
+    }
+}
+
+/// Starts the connection on a thread of its own. It ends when the sender is dropped.
+pub fn start(options: Options) -> mpsc::UnboundedSender<Command> {
+    let (commands, receiver) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let net = Net {
+            publish: options.publish,
+            snapshot: Snapshot::default(),
+            notice_ends: None,
+            dir: options.dir,
+            build: options.build,
+            device_name: options.device_name,
+            install: options.install,
+            auto_update: options.auto_update,
+        };
+        runtime.block_on(run(net, receiver, options.local_broker));
+    });
+    commands
+}
+
+async fn bind(dir: &Path, local: bool) -> Result<Endpoint, String> {
+    let key = device_key(dir)?;
+    let builder = if local { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) };
+    builder.secret_key(key).bind().await.map_err(|e| e.to_string())
+}
+
+async fn connect(endpoint: &Endpoint, broker: EndpointId, local: Option<SocketAddr>) -> Result<Connection, String> {
+    let address = match local {
+        Some(local) => EndpointAddr::new(broker).with_ip_addr(local),
+        None => EndpointAddr::new(broker),
+    };
+    tokio::time::timeout(Duration::from_secs(20), endpoint.connect(address, ALPN))
+        .await
+        .map_err(|_| "The vault machine did not answer.".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
+fn short(commit: &str) -> String {
+    commit.chars().take(7).collect()
+}
+
+async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local_broker: Option<SocketAddr>) {
+    let endpoint = loop {
+        match bind(&net.dir, local_broker.is_some()).await {
+            Ok(endpoint) => break endpoint,
+            Err(e) => {
+                net.show(|s| s.link = Link::Offline(format!("The network did not start: {e}")));
+                tokio::time::sleep(RETRY).await;
+            }
+        }
+    };
+    let auto_update = net.auto_update.clone();
+
+    let (events, mut event_rx) = mpsc::unbounded_channel();
+    let mut session =
+        Session { endpoint, local_broker, connection: None, connecting: false, generation: 0, events };
+    let mut retry = tokio::time::Instant::now();
+    let mut update_check = tokio::time::Instant::now() + Duration::from_secs(20);
+    // The History page asked for its list while there was no connection.
+    let mut history_wanted = false;
+
+    loop {
+        if session.connection.is_none() && !session.connecting && tokio::time::Instant::now() >= retry {
+            match load_config(&net.dir) {
+                None => {
+                    if net.snapshot.link != Link::NotPaired {
+                        net.show(|s| s.link = Link::NotPaired);
+                    }
+                    retry = tokio::time::Instant::now() + Duration::from_secs(2);
+                }
+                Some(config) => {
+                    // A new try keeps the reason of the last failure on screen: the window
+                    // does not change at each try while the vault machine is off.
+                    if !matches!(net.snapshot.link, Link::Offline(_)) {
+                        net.show(|s| s.link = Link::Connecting);
+                    }
+                    session.connect(config.broker);
+                }
+            }
+        }
+
+        let wake = retry.max(tokio::time::Instant::now() + Duration::from_millis(50));
+        let notice_ends = net.notice_ends;
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { return };
+                match command {
+                    Command::Pair(ticket) => {
+                        net.show(|s| { s.busy = Some(Busy::Pair); s.pair_error = None; s.notice = None; });
+                        match pair(&net, &session, &ticket).await {
+                            Ok(conn) => {
+                                session.open(conn);
+                                net.show(|s| {
+                                    *s = Snapshot {
+                                        link: Link::Connected,
+                                        notice: Some(Notice::info("Paired with the vault.")),
+                                        ..Snapshot::default()
+                                    };
+                                });
+                            }
+                            Err(e) => net.show(|s| { s.busy = None; s.pair_error = Some(e); }),
+                        }
+                    }
+                    Command::Unpair => {
+                        net.show(|s| { s.busy = Some(Busy::Unpair); s.notice = None; });
+                        // The broker removes this PC from its list. Without that, the PC stays
+                        // there until the person removes it on the vault machine.
+                        let told = match session.connection.as_ref() {
+                            Some(conn) => tokio::time::timeout(Duration::from_secs(5), call(conn, &Request::Unpair))
+                                .await
+                                .is_ok_and(|answer| answer.is_ok()),
+                            None => false,
+                        };
+                        match forget_config(&net.dir) {
+                            Ok(()) => {
+                                session.close();
+                                retry = tokio::time::Instant::now();
+                                net.unpaired((!told).then(|| {
+                                    Notice::info("The vault still lists this PC. To remove it there, run: agent-vault device remove")
+                                }));
+                            }
+                            Err(e) => net.fail(format!("The pairing was not removed: {e}")),
+                        }
+                    }
+                    Command::DismissNotice => net.show(|s| s.notice = None),
+                    Command::LoadHistory => {
+                        history_wanted = session.connection.is_none();
+                        load_history_into(&mut net, &session).await;
+                    }
+                    command => match session.connection.clone() {
+                        None => net.fail(NOT_CONNECTED),
+                        Some(conn) => {
+                            let check_now = run_command(&mut net, &conn, command).await;
+                            if check_now && auto_update.load(Ordering::Relaxed) {
+                                update_check = tokio::time::Instant::now();
+                            }
+                        }
+                    },
+                }
+            }
+            event = event_rx.recv() => match event {
+                Some((from, _)) if from != session.generation => {}
+                Some((_, Event::Connected(Ok(conn)))) => {
+                    session.open(conn);
+                    net.show(|s| s.link = Link::Connected);
+                    if std::mem::take(&mut history_wanted) {
+                        load_history_into(&mut net, &session).await;
+                    }
+                }
+                Some((_, Event::Connected(Err(e)))) => {
+                    session.close();
+                    retry = tokio::time::Instant::now() + RETRY;
+                    net.show(|s| s.link = Link::Offline(e));
+                }
+                Some((_, Event::Polled(Ok(Polled { items, served, vault })))) => {
+                    let newer = served.filter(|commit| net.build != "dev" && *commit != net.build);
+                    let newer = newer.as_deref().map(short);
+                    if newer.is_some() && net.snapshot.update != newer && auto_update.load(Ordering::Relaxed) {
+                        update_check = tokio::time::Instant::now() + Duration::from_secs(3);
+                    }
+                    let changed = net.snapshot.items != items;
+                    // The update waited for the open requests. They are answered now.
+                    if changed && items.is_empty() && newer.is_some() && auto_update.load(Ordering::Relaxed) {
+                        update_check = tokio::time::Instant::now() + Duration::from_secs(3);
+                    }
+                    net.show(|s| {
+                        s.items = items;
+                        s.update = newer;
+                        if s.vault != vault {
+                            s.unlock_error = None;
+                        }
+                        s.vault = vault;
+                    });
+                    if changed && net.snapshot.history.is_some() {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        load_history_into(&mut net, &session).await;
+                    }
+                }
+                // The person removed this PC on the vault machine. A new try gets the same
+                // answer, so the app goes back to the pairing card.
+                Some((_, Event::Polled(Err(e)))) if e == NOT_PAIRED => {
+                    session.close();
+                    let _ = forget_config(&net.dir);
+                    retry = tokio::time::Instant::now();
+                    net.unpaired(Some(Notice::info("This PC was removed from the vault.")));
+                }
+                Some((_, Event::Polled(Err(e)))) => {
+                    session.close();
+                    retry = tokio::time::Instant::now() + Duration::from_secs(3);
+                    net.show(|s| { s.items.clear(); s.busy = None; s.vault = Vault::Unknown; s.link = Link::Offline(e); });
+                }
+                None => return,
+            },
+            _ = tokio::time::sleep_until(wake), if session.connection.is_none() && !session.connecting => {}
+            _ = tokio::time::sleep_until(notice_ends.unwrap_or(wake)), if notice_ends.is_some() => {
+                net.show(|s| s.notice = None);
+            }
+            _ = tokio::time::sleep_until(update_check), if session.connection.is_some() => {
+                update_check = tokio::time::Instant::now() + Duration::from_secs(3600);
+                let Some(conn) = session.connection.clone() else { continue };
+                // This check runs with no click, so a failure shows nothing. The next check
+                // tries again.
+                match available(&conn, &net.build).await {
+                    Ok(None) => net.show(|s| s.update = None),
+                    Ok(Some((commit, sha256))) => {
+                        let idle = net.snapshot.items.is_empty() && net.snapshot.busy.is_none();
+                        if auto_update.load(Ordering::Relaxed) && idle {
+                            net.show(|s| { s.update = Some(short(&commit)); s.busy = Some(Busy::Update); });
+                            install(&mut net, &conn, &sha256).await;
+                        } else {
+                            if auto_update.load(Ordering::Relaxed) {
+                                update_check = tokio::time::Instant::now() + Duration::from_secs(60);
+                            }
+                            net.show(|s| s.update = Some(short(&commit)));
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Runs a command that needs the broker. True when the app must look for an update now.
+async fn run_command(net: &mut Net, conn: &Connection, command: Command) -> bool {
+    // The message of an earlier command is about that command.
+    if net.snapshot.notice.is_some() {
+        net.show(|s| s.notice = None);
+    }
+    match command {
+        Command::CheckUpdate if net.build == "dev" => {
+            net.show(|s| s.notice = Some(Notice::info("Development builds do not update.")));
+        }
+        Command::CheckUpdate => match available(conn, &net.build).await {
+            Ok(None) => net.show(|s| {
+                s.update = None;
+                s.notice = Some(Notice::info("Agent Vault is up to date."));
+            }),
+            Ok(Some((commit, _))) => {
+                net.show(|s| s.update = Some(short(&commit)));
+                return true;
+            }
+            Err(e) => net.fail(format!("The update check failed: {e}")),
+        },
+        Command::InstallUpdate => match available(conn, &net.build).await {
+            Ok(Some((_, sha256))) => {
+                net.show(|s| s.busy = Some(Busy::Update));
+                install(net, conn, &sha256).await;
+            }
+            Ok(None) => net.show(|s| {
+                s.update = None;
+                s.notice = Some(Notice::info("Agent Vault is up to date."));
+            }),
+            Err(e) => net.fail(format!("The update check failed: {e}")),
+        },
+        Command::UnlockVault(password) => {
+            net.show(|s| {
+                s.busy = Some(Busy::Unlock);
+                s.unlock_error = None;
+            });
+            let result = call(conn, &Request::VaultUnlock { password }).await;
+            net.show(|s| {
+                s.busy = None;
+                match result {
+                    Ok(_) => s.vault = Vault::Unlocked,
+                    Err(e) => s.unlock_error = Some(too_old(e, "unlock")),
+                }
+            });
+        }
+        Command::LockVault => {
+            net.show(|s| s.busy = Some(Busy::Lock));
+            match call(conn, &Request::VaultLock).await {
+                Ok(_) => net.show(|s| {
+                    s.busy = None;
+                    s.vault = Vault::Locked;
+                }),
+                Err(e) => net.fail(too_old(e, "lock")),
+            }
+        }
+        Command::Approve(id) => {
+            net.show(|s| s.busy = Some(Busy::Approve(id.clone())));
+            answer(net, call(conn, &Request::Approve { id }).await);
+        }
+        Command::Deny(id) => {
+            net.show(|s| s.busy = Some(Busy::Deny(id.clone())));
+            answer(net, call(conn, &Request::Deny { id }).await);
+        }
+        Command::Pair(_) | Command::Unpair | Command::LoadHistory | Command::DismissNotice => {}
+    }
+    false
+}
+
+/// Ends an Approve or a Deny. The request leaves the list with the next answer of the poll.
+fn answer(net: &mut Net, result: Result<serde_json::Value, String>) {
+    match result {
+        Ok(_) => net.show(|s| s.busy = None),
+        Err(e) => net.fail(e),
+    }
+}
+
+/// The broker's refusal of a request that it does not know, in words for the person.
+fn too_old(error: String, action: &str) -> String {
+    if error == UNKNOWN_REQUEST {
+        format!("Update agent-vault on the vault machine to {action} from here.")
+    } else {
+        error
+    }
+}
+
+/// Installs the build. After that the app ends, so the window keeps "Installing" until then.
+async fn install(net: &mut Net, conn: &Connection, sha256: &str) {
+    if let Err(e) = install_update(conn, sha256, &net.install).await {
+        net.fail(format!("The update did not install. {e}"));
+    }
+}
+
+async fn load_history_into(net: &mut Net, session: &Session) {
+    let Some(conn) = session.connection.as_ref() else { return };
+    match load_history(conn).await {
+        Ok(entries) => net.show(|s| s.history = Some(entries)),
+        Err(e) => net.fail(format!("The history did not load: {e}")),
+    }
+}
+
+/// One answer of the long poll.
+struct Polled {
+    items: Vec<Item>,
+    /// The commit of the build that the broker serves.
+    served: Option<String>,
+    vault: Vault,
+}
+
+async fn poll(connection: Connection, generation: u64, events: mpsc::UnboundedSender<(u64, Event)>) {
+    let mut since = 0u64;
+    loop {
+        let answer = match tokio::time::timeout(
+            Duration::from_secs(35),
+            call(&connection, &Request::Pending { since, wait: 25 }),
+        )
+        .await
+        {
+            Ok(answer) => answer,
+            Err(_) => Err("The vault stopped answering.".into()),
+        };
+        let result = answer.and_then(|answer| {
+            since = answer["version"].as_u64().unwrap_or(since);
+            let items = serde_json::from_value::<Vec<Item>>(answer["items"].clone()).map_err(|e| e.to_string())?;
+            Ok(Polled {
+                items,
+                served: answer["update"].as_str().map(str::to_owned),
+                vault: Vault::from_answer(&answer["vault"]),
+            })
+        });
+        let failed = result.is_err();
+        if events.send((generation, Event::Polled(result))).is_err() || failed {
+            return;
+        }
+    }
+}
+
+async fn pair(net: &Net, session: &Session, ticket: &str) -> Result<Connection, String> {
+    let ticket: Ticket = ticket.parse()?;
+    let conn = connect(&session.endpoint, ticket.broker, session.local_broker).await?;
+    call(&conn, &Request::PairStart { token: ticket.token, name: net.device_name.clone(), passkey: false }).await?;
+    save_config(&net.dir, &Config { broker: ticket.broker })?;
+    Ok(conn)
+}
+
+/// The build the broker serves, when it differs from this one: (commit, sha256).
+async fn available(connection: &Connection, build: &str) -> Result<Option<(String, String)>, String> {
+    if build == "dev" {
+        return Ok(None);
+    }
+    let info = call(connection, &Request::UpdateInfo).await?;
+    let update = &info["update"];
+    let (Some(commit), Some(sha256)) = (update["commit"].as_str(), update["sha256"].as_str()) else {
+        return Ok(None);
+    };
+    Ok((commit != build).then(|| (commit.to_owned(), sha256.to_owned())))
+}
+
+/// Downloads the build, checks it, and gives it to the app to install.
+async fn install_update(connection: &Connection, sha256: &str, install: &Install) -> Result<(), String> {
+    let bytes = fetch(connection, &Request::UpdateDownload).await?;
+    use sha2::Digest as _;
+    let digest: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if !digest.eq_ignore_ascii_case(sha256) {
+        return Err("The download does not match its checksum.".into());
+    }
+    install(&bytes)
+}
+
+async fn load_history(connection: &Connection) -> Result<Vec<HistoryEntry>, String> {
+    let answer = call(connection, &Request::History { limit: 200 }).await?;
+    serde_json::from_value(answer["entries"].clone()).map_err(|e| e.to_string())
+}

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use agent_vault_protocol::{Item, Password};
+use agent_vault_protocol::{Item, Parts, Password};
 use rune::TextEdit;
 
 use crate::{
@@ -26,8 +26,12 @@ pub(crate) struct State {
     /// overlay and is compared on each change.
     pub(crate) password: TextEdit,
     pub(crate) page: Page,
+    /// The person pressed "Forget this vault", and the app asks if they are sure.
+    pub(crate) confirm_forget: bool,
     pub(crate) settings: Settings,
     pub(crate) shell: Option<Arc<Shell>>,
+    /// For the headless scenes: the window shows the corner card, which is a window of its own.
+    pub(crate) card_preview: bool,
 }
 
 impl Default for State {
@@ -37,8 +41,10 @@ impl Default for State {
             ticket: TextEdit::default(),
             password: TextEdit::default().secure(),
             page: Page::default(),
+            confirm_forget: false,
             settings: Settings::default(),
             shell: None,
+            card_preview: false,
         }
     }
 }
@@ -53,6 +59,22 @@ impl State {
         let password = Password::new(std::mem::take(&mut self.password.text));
         self.password.clear();
         self.send(Command::UnlockVault(password));
+    }
+
+    pub(crate) fn pair(&mut self) {
+        let ticket = self.ticket.text.trim();
+        if ticket.is_empty() || self.snap.busy.is_some() {
+            return;
+        }
+        self.send(Command::Pair(ticket.to_owned()));
+    }
+
+    pub(crate) fn go(&mut self, page: Page) {
+        self.page = page;
+        self.confirm_forget = false;
+        if page == Page::History {
+            self.send(Command::LoadHistory);
+        }
     }
 }
 
@@ -83,23 +105,85 @@ impl Sends for Card {
     }
 }
 
+fn parts(kind: &str, caller: &str, host: &str, item: &str, reason: &str) -> Option<Parts> {
+    Some(Parts {
+        kind: kind.into(),
+        caller: caller.into(),
+        host: host.into(),
+        item: item.into(),
+        reason: reason.into(),
+    })
+}
+
 /// Two open requests, for the headless scenes.
 pub(crate) fn sample(s: &mut State) {
     s.snap.link = Link::Connected;
+    s.snap.vault = Vault::Unlocked;
     s.snap.items = vec![
         Item {
             id: "a1".into(),
             title: "Agent wants a password".into(),
             prompt: "[diamondcatz …4f2a] github.com: GitHub (hedi). Reason: Sign in to check Actions".into(),
             expires_in: 170,
+            parts: parts("password", "diamondcatz …4f2a", "github.com", "GitHub (hedi)", "Sign in to check Actions"),
         },
         Item {
             id: "b2".into(),
             title: "Agent wants a card (one use)".into(),
             prompt: "[shop …9c1d] shop.example: card Visa (Visa •••• 4242). Reason: Pay for order 1234".into(),
             expires_in: 140,
+            parts: parts("card", "shop …9c1d", "shop.example", "Visa (Visa •••• 4242)", "Pay for order 1234"),
         },
     ];
+}
+
+/// Finished requests, for the headless scenes. The last one is from a broker older than
+/// `parts`.
+pub(crate) fn sample_history(s: &mut State) {
+    use agent_vault_protocol::HistoryEntry;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let entry = |ago: u64, title: &str, status: &str, by: &str, parts: Option<Parts>| HistoryEntry {
+        time: now - ago,
+        title: title.into(),
+        prompt: "www.uniqlo.com: identity Me. Reason: Fill the shipping address".into(),
+        status: status.into(),
+        by: by.into(),
+        parts,
+    };
+    s.snap.link = Link::Connected;
+    s.snap.vault = Vault::Unlocked;
+    s.page = Page::History;
+    s.snap.history = Some(vec![
+        entry(
+            40,
+            "Agent wants a password",
+            "approved",
+            "Windows PC",
+            parts("password", "diamondcatz …4f2a", "github.com", "GitHub (hedi)", "Sign in to check Actions"),
+        ),
+        entry(
+            300,
+            "Agent wants a card (one use)",
+            "denied",
+            "phone",
+            parts("card", "shop …9c1d", "shop.example", "Visa (Visa •••• 4242)", "Pay for order 1234"),
+        ),
+        entry(
+            3900,
+            "Agent wants to CHANGE a password",
+            "approved",
+            "earlier approval",
+            parts("change", "diamondcatz …4f2a", "github.com", "GitHub (hedi)", "Rotate the password after the leak"),
+        ),
+        entry(
+            9000,
+            "Agent wants to SAVE a new login",
+            "expired",
+            "",
+            parts("create", "", "accounts.example.org", "Example (hedi@example.org)", "Sign up for the newsletter"),
+        ),
+        entry(90000, "Agent wants identity info", "undelivered", "", None),
+    ]);
 }
 
 /// Connected to a broker with a locked vault, for the headless scenes.

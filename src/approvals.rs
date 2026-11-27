@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
-use crate::{app::App, files, hark::PhoneAnswer, log, reply::Reply};
+use crate::{app::App, files, hark::PhoneAnswer, log, prompt::Shown, reply::Reply};
 
 /// A single-use approval must wait a little: the agent may be in its 202 retry loop when the
 /// person approves.
@@ -60,7 +60,7 @@ impl Subject {
 
 pub struct Ask {
     pub title: String,
-    pub prompt: String,
+    pub shown: Shown,
     pub single_use: bool,
     pub log: Value,
 }
@@ -157,7 +157,7 @@ pub async fn request(app: &Arc<App>, subject: Subject, ask: Ask) -> Approval {
     let mut answered = {
         let mut state = app.approvals.state.lock().unwrap();
         if state.take(&subject) {
-            app.history.record(&ask.title, &ask.prompt, APPROVED, "earlier approval");
+            app.history.record(&ask.title, &ask.shown, APPROVED, "earlier approval");
             return Approval::Granted;
         }
         if nobody_to_ask {
@@ -186,7 +186,7 @@ pub async fn request(app: &Arc<App>, subject: Subject, ask: Ask) -> Approval {
 
 async fn run_prompt(app: Arc<App>, subject: Subject, answered: watch::Sender<Option<String>>, ask: Ask) {
     let (status, by) = ask_person(&app, &ask).await;
-    app.history.record(&ask.title, &ask.prompt, &status, &by);
+    app.history.record(&ask.title, &ask.shown, &status, &by);
     {
         let mut state = app.approvals.state.lock().unwrap();
         if status == APPROVED {
@@ -226,9 +226,9 @@ async fn ask_person(app: &App, ask: &Ask) -> Answer {
     let wait = app.config.prompt;
     let deadline = tokio::time::Instant::now() + wait;
     let item = files::random_id();
-    let mut on_desktop = Some(app.devices.open(&item, &ask.title, &ask.prompt, wait));
+    let mut on_desktop = Some(app.devices.open(&item, &ask.title, &ask.shown, wait));
     let interaction = Mutex::new(None);
-    let on_phone = app.hark.ask(&ask.title, &ask.prompt, wait, &interaction);
+    let on_phone = app.hark.ask(&ask.title, &ask.shown.line, wait, &interaction);
     tokio::pin!(on_phone);
 
     let answer = tokio::select! {

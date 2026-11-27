@@ -24,6 +24,7 @@ sequenceDiagram
 | --- | --- |
 | `src/` | The broker (`agent-vaultd`): Rust, axum, one thread. It also has the subcommands of `agent-vault`. |
 | `crates/protocol` | The protocol between the broker and the desktop app. |
+| `crates/client` | The desktop app's connection to the broker, without a window. The app uses it, and the tests run it against a real broker. |
 | `desktop/` | The desktop app (Rune). |
 | `tests/` | Tests that run the real broker against a real Vaultwarden server. See "Tests". |
 | `agent-vault` | The command that you use: a short script that runs the `agent-vaultd` that is next to it. |
@@ -47,8 +48,9 @@ The desktop app's modules:
 
 | Module | Contents |
 | --- | --- |
-| `net` | The connection to the broker, and the commands that it runs. |
+| `net` | Starts `crates/client` with the app's files, its name and its updater. |
 | `shell` | The tray, the corner card, the notifications, the hotkey. |
+| `wording` | The words for a request and for the state, the same in each place that shows them. |
 | `state`, `ui` | What the window shows, and how. |
 | `install`, `settings` | The install in `%LocalAppData%`, updates, and the saved settings. |
 
@@ -106,7 +108,7 @@ Such an agent can also read your SSH keys, your cloud credentials and your brows
 
 ## Limits
 
-- The broker is tested against Vaultwarden. It is not tested yet against Bitwarden's own cloud (bitwarden.com, bitwarden.eu).
+- The automatic tests run against Vaultwarden, and against a stand-in for the parts in which Bitwarden's cloud differs. On bitwarden.com itself, one login with an emailed code worked by hand on one account. No test repeats that. bitwarden.eu is not tried.
 - Two-step login works with an authenticator app or with email codes. Other methods (security keys, Duo, YubiKey OTP) do not work. Turn on an authenticator app or email codes for the account.
 - The vault locks each time the broker stops: after an upgrade, a crash, or a reboot. Run `agent-vault unlock` again.
 - The session ID comes from the agent. It keeps different sessions apart, but a hostile local process can send the ID of another session. Through the HTTP API, all requests share one scope.
@@ -144,9 +146,12 @@ Such an agent can also read your SSH keys, your cloud credentials and your brows
 
    It asks for your email address and master password, and for a two-step login code if the account has one. Then the vault is unlocked.
 
-   On bitwarden.com, the server must know the device before the first login. Then `agent-vault login` asks one time for your personal API key (web vault: Settings > Security > Keys > View API key), and registers the device. The broker does not save the key. After the login, you can rotate the key in the web vault. The registered device continues to work.
+   On bitwarden.com, the first login from a new broker needs one more step, because the server does not know the device:
 
-   This step is tested against a stand-in for bitwarden.com, not against bitwarden.com itself. If `agent-vault login` fails and does not ask for the API key, it shows what the server said. Then run `agent-vault register` to give the API key by itself, and `agent-vault login` again.
+   - Usually, Bitwarden sends a verification code to your email address. `agent-vault login` says so and asks for the code. Type the code from the newest email.
+   - If the server asks for it, `agent-vault login` asks one time for your personal API key (web vault: Settings > Security > Keys > View API key), and registers the device. The broker does not save the key. After the login, you can rotate the key in the web vault.
+
+   The emailed code worked by hand on one bitwarden.com account. The API key step ran only against a stand-in. If `agent-vault login` fails, it shows what the server said. If the server wants the API key and the command does not ask for it, run `agent-vault register`, and then `agent-vault login` again.
 
 3. Create the Hark token for the broker:
 
@@ -195,19 +200,22 @@ This stops and removes the service, `agent-vaultd` and `agent-vault`. It keeps y
 `desktop/` is a tray app for Windows, made with [Rune](https://github.com/anomalyco/rune). It connects to the broker with [iroh](https://www.iroh.computer): an encrypted QUIC connection to the broker's public key, direct when possible, through n0's relays if not. It needs no open port, certificate, or Tailscale.
 
 - When an agent asks for something, a card shows in the corner of the screen, with Approve and Deny. The request also goes to Hark. The first answer wins, and the broker closes the other one.
+- A request shows what the agent gets and for which site ("Password for github.com"), the vault item, and, in a frame of its own, the agent's name and its reason. The frame holds the only text that the agent wrote. The broker sends these parts one by one, so the app does not find them in the prompt's text.
 - A click on Approve is enough, like a tap in Hark. The broker accepts it only from a paired device: the app proves it with its own iroh key, which it made when you paired. Any program that runs as you on that PC can use that key, so pair only a PC that you trust.
 - If Hark fails, for example because the token expired, the app still works.
-- The window shows the state of the vault. When the vault is locked, it shows "Vault locked" and a master password field. Type the master password and unlock. Only a paired device can unlock. The limit on wrong passwords is the same one that the terminal uses. The password goes to the broker over the encrypted iroh connection.
-- Other ways to answer: the tray menu lists each open request with Approve and Deny, Windows notifications (a setting that replaces the corner card) have Approve and Deny buttons, and in the window Enter approves the first request and Esc denies it. Ctrl+Alt+V opens the window from anywhere.
-- History (in the window's title bar) lists the last 200 finished requests: the result, who answered, and when. The broker keeps the last 1000 in `history.jsonl` in its data directory, with the prompt text but never a secret.
-- Settings (in the window's title bar): keep the window on top, corner card or Windows notifications (one of the two), install updates automatically, global hotkey, start with Windows.
+- The title bar shows the state in one or two words: Unlocked, Locked, Signed out, Offline, Not paired. When the vault is locked, the window shows "Vault locked" and a master password field. Type the master password and unlock. Only a paired device can unlock. The limit on wrong passwords is the same one that the terminal uses. The password goes to the broker over the encrypted iroh connection.
+- Other ways to answer: the tray menu lists the first three open requests with Approve and Deny, Windows notifications have Approve and Deny buttons, and in the window Enter approves the first request and Esc denies it. Ctrl+Alt+V opens the window from anywhere. While the vault is locked, Enter belongs to the password field and answers no request.
+- History lists the last 200 finished requests: the request, the result, who answered, and when. The broker keeps the last 1000 in `history.jsonl` in its data directory, with the prompt text but never a secret.
+- Settings: lock the vault, forget the vault, where new requests show (corner card, Windows notification, or the tray only), the global hotkey, keep the window on top, start with Windows, install updates automatically.
+- "Forget this vault" removes the pairing on the PC and tells the broker to remove the PC from its list. The same button is on the card that shows when the vault cannot be reached, so a vault that no longer exists cannot trap the app. If you remove the PC with `agent-vault device remove`, the app goes back to the pairing card by itself.
+- The result of a command shows for some seconds at the bottom of the window, and a click removes it. A wrong master password and a refused ticket show on their own card.
 - The app keeps three files in `%AppData%\agent-vault`: `settings.json`, `config.json` (the broker's key), and `device.key` (the app's own key). A program that can read `device.key` can approve requests and unlock the vault as that device, if it also knows the master password.
 - The broker can also pair a device with a passkey (Windows Hello or a security key), so that each approval needs a signature. The app does not use this yet.
 
 Install and pair a PC:
 
 1. Download `agent-vault.exe` from the newest GitHub release (`desktop-v…`), and start it. It installs itself for your user in `%LocalAppData%\agent-vault`, with a Start menu entry, an entry in Settings > Apps (to uninstall), and a start at login. No administrator rights are necessary.
-2. On the vault machine, run `agent-vault device add "Windows PC"`. It shows a ticket (`av1.…`), valid for 10 minutes and one device.
+2. On the vault machine, run `agent-vault device add "Windows PC"`. It asks for the master password and shows a ticket (`av1.…`), valid for 10 minutes and one device.
 3. Paste the ticket into the app, and press Pair.
 
 Updates come from the broker, not from the internet. The apps have no GitHub token:
@@ -216,7 +224,7 @@ Updates come from the broker, not from the internet. The apps have no GitHub tok
 - Each build has its own release, tagged `desktop-v<version>-<commit>`, and the newest is marked "Latest". The tag holds the full commit, so the broker sees which build a release is without a download. Old releases stay, so that you can install an older build by hand. Delete them on GitHub when you do not need them.
 - The broker reads the newest release with the GitHub token: at start, every 6 hours, and when you run `agent-vault desktop-update`. When the release has another commit than the build that the broker serves, the broker downloads `agent-vault.exe` (a maximum of 200 MB) and `agent-vault.exe.sha256`, checks the SHA-256, and only then serves the new build. If something fails, the broker writes one line to its log and keeps the earlier build.
 - Without a GitHub token, the broker gets no builds. It says so in its log at start and in `agent-vault status`.
-- The broker tells the paired apps about a new build at once. The apps also check 20 seconds after start, every hour, and when you click Check for updates in the tray menu or in Settings. With Install updates automatically on (the default), they download the build over iroh when no request is open, check its SHA-256, replace themselves, and restart. Otherwise the window shows Update available with an Install button, and the tray menu shows Install update.
+- The broker tells the paired apps about a new build at once. The apps also check 20 seconds after start, every hour, and when you click Check for updates in the tray menu or in Settings. With Install updates automatically on (the default), they download the build over iroh when no request is open, check its SHA-256, replace themselves, and restart. Otherwise the window shows that the update is ready, with an "Install now" button, and the tray menu shows "Install update".
 - Releases from before this design (`desktop-v0.1.0` to `desktop-v0.3.0`) have no commit in their tag. The broker does not serve them.
 
 Read "What it does not protect" for what this trusts.
@@ -227,15 +235,21 @@ To render the app's screens without a display: `cargo run --manifest-path deskto
 
 | Scene | What it shows |
 | --- | --- |
-| `setup` | Not paired: the ticket field. |
-| `pending`, `empty` | Two open requests, or none. |
-| `offline` | The broker does not answer. |
-| `settings`, `settings-unlocked` | Settings, the second one with an unlocked vault. |
-| `history` | The last finished requests. |
-| `update` | An update is available. |
+| `connecting` | The first try to reach the broker. |
+| `setup`, `setup-error` | Not paired: the ticket field, and a ticket that the broker refused. |
+| `empty`, `pending`, `pending-busy` | No open request, two, and two with an approval under way. |
+| `long` | The longest values that the broker sends, and a request from an older broker. |
+| `offline`, `offline-forget` | The broker does not answer, and the question before the pairing is removed. |
+| `update`, `update-installing` | An update is ready, and an update installs. |
 | `locked`, `locked-typed`, `locked-error` | The vault is locked: the password field empty, with text, and after a wrong password. |
 | `locked-pending` | The vault is locked and requests wait. |
 | `logged-out` | The broker has no Bitwarden account. |
+| `notice`, `notice-error` | The result of a command at the bottom of the window. |
+| `history`, `history-empty` | The finished requests, and none. |
+| `settings`, `settings-locked`, `settings-forget`, `settings-update`, `settings-unpaired` | Settings in each state of the vault and the pairing. |
+| `card`, `card-more`, `card-long` | The corner card, drawn in the window: one request, two, and the longest values with a failure. |
+
+Add `--theme light` for the light appearance, and `--script FILE.json --tree out.json` to press buttons and read the result.
 
 The app has no code signature, so Windows SmartScreen warns the first time you start it.
 
@@ -248,6 +262,19 @@ cargo test
 ```
 
 - `tests/behavior.rs`, `tests/security.rs` and `tests/devices.rs` do not call the code's own functions. They start the real `agent-vaultd` with a stand-in for Hark and a real Vaultwarden server, register an account on it, send the requests that an agent sends, and check what the phone showed and what the agent got. `tests/devices.rs` connects as a desktop app over iroh. `tests/updates.rs` runs the broker against a stand-in for GitHub's releases API, which needs the token and sends each download through a redirect, as GitHub does.
+- `tests/app.rs` runs the desktop app's own connection code (`crates/client`) against the real broker: pairing with a ticket, a refused ticket, a request and its parts, an approval, unlock and lock, "Forget this vault", a PC that was removed, a vault that is gone, and an update with a good and a bad checksum. It reads the same snapshot that the window draws.
+
+What is real and what is a stand-in:
+
+| Part | In the tests |
+| --- | --- |
+| The broker | Real: the `agent-vaultd` binary. |
+| The Bitwarden server | Real: Vaultwarden. |
+| Bitwarden's cloud (new-device check) | A stand-in in front of Vaultwarden, written from Bitwarden's server source. |
+| Hark | A stand-in. No test calls Hark itself. |
+| GitHub's releases API | A stand-in. |
+| The desktop app's connection | Real code, with no relay and no address lookup: it connects on this machine. |
+| The desktop app's window, tray, corner card, notifications and installer | Not tested. The window is rendered and read by hand, and Windows code is only compiled, on GitHub. |
 - The tests need a Vaultwarden binary. They use `VAULTWARDEN_BIN`, or `vaultwarden` from `PATH`. On Arch Linux: `pacman -S vaultwarden`. On other systems, copy `/vaultwarden` out of the Docker image `vaultwarden/server:1.37.2-alpine`: it is a static binary that runs on any x86-64 Linux. `broker.yml` does this, with the image pinned by its digest.
 - `src/` has small tests for rules that are pure functions: which sites match, the length limits of a prompt, the check of a pairing ticket, the limit on wrong passwords.
 - `install.sh --prefix DIR` installs the files under `DIR`, starts nothing, and shows the `systemctl` commands. Use it with `HOME` set to a test directory to test the install without your real home.

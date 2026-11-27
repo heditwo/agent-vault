@@ -2,7 +2,7 @@
 
 [package]
 name = "agent-vault-desktop"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 publish = false
 
@@ -11,15 +11,14 @@ name = "agent-vault"
 path = "src/main.rs"
 
 [dependencies]
+agent-vault-client = { path = "../crates/client" }
 agent-vault-protocol = { path = "../crates/protocol" }
-iroh = "1.5.0"
 # Rune is pre-release: pinned to one rev of its dev branch, bumped together with the patches below.
 rune = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "a538f2c7466d0dd1529a8011cad56461e07d9112" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-sha2 = "0.11.2"
-tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["sync"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

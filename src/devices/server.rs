@@ -3,7 +3,7 @@
 
 use std::{fmt, fs, io, path::Path, sync::Arc, time::Duration};
 
-use agent_vault_protocol::{ALPN, Request, wipe};
+use agent_vault_protocol::{ALPN, NOT_PAIRED, Request, wipe};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
     endpoint::{Connection, presets},
@@ -27,7 +27,6 @@ const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// with its certificates, some kilobytes.
 const MAX_REQUEST: usize = 64 * 1024;
 
-const NOT_PAIRED: &str = "This device is not paired. Run 'agent-vault device add' and pair again.";
 const ANSWERED: &str = "This request was already answered or expired.";
 
 enum Body {
@@ -167,6 +166,11 @@ async fn handle(app: &App, device: EndpointId, request: Request) -> Outcome {
             let paired = paired_device(devices, device)?;
             app.vault.lock().await;
             log::event(json!({ "event": "vault_lock", "device": paired.name }));
+            done(json!({}))
+        }
+        Request::Unpair => {
+            paired_device(devices, device)?;
+            devices.unpair(device).await?;
             done(json!({}))
         }
     }

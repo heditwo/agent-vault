@@ -138,6 +138,11 @@ impl PairedDevices {
 
     /// Removes each device with this name. Returns how many it removed.
     pub async fn remove(&self, name: &str) -> Result<usize, String> {
+        self.remove_where(|device| device.name == name).await
+    }
+
+    /// Removes each device that `gone` names. Returns how many it removed.
+    pub async fn remove_where(&self, gone: impl Fn(&Device) -> bool) -> Result<usize, String> {
         let _guard = self.change.lock().await;
         let text = match fs::read_to_string(&self.file) {
             Ok(text) => text,
@@ -148,9 +153,10 @@ impl PairedDevices {
         let mut devices: Vec<Device> =
             serde_json::from_str(&text).map_err(|_| "The device list is damaged. Nothing was changed.".to_owned())?;
         let before = devices.len();
-        devices.retain(|device| device.name != name);
+        let name = devices.iter().find(|device| gone(device)).map(|device| device.name.clone());
+        devices.retain(|device| !gone(device));
         let removed = before - devices.len();
-        if removed > 0 {
+        if let Some(name) = name {
             self.save(&devices).map_err(|e| format!("Cannot save the device list: {e}"))?;
             log::event(json!({ "event": "device_removed", "name": name, "count": removed }));
         }

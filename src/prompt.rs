@@ -2,6 +2,8 @@
 //! its own length limit: a long value from the agent can shorten only itself, never push the
 //! site or the item out of the prompt.
 
+use agent_vault_protocol::Parts;
+
 /// The longest prompt that the phone and the desktop app show in full.
 const MAX_PROMPT: usize = 240;
 pub const MAX_REASON: usize = 160;
@@ -51,17 +53,35 @@ fn keep_end(text: &str, max: usize) -> String {
     format!("…{kept}")
 }
 
-/// `[caller] host: summary. Reason: reason`, at most `MAX_PROMPT` characters. `summary` is made
-/// by the broker from bounded parts. Only the reason is cut to fit.
-pub fn compose(caller: Option<&str>, host: &str, summary: &str, reason: &str) -> String {
-    let mut prompt = String::new();
-    if let Some(caller) = caller {
-        prompt.push_str(&format!("[{}] ", keep_start(&clean(caller, usize::MAX), MAX_LABEL)));
+/// The request as the broker shows it: `parts` for an app that shows each part in its own
+/// place, and `line` for the phone, `[caller] host: summary. Reason: reason` in at most
+/// `MAX_PROMPT` characters. The broker makes `summary` and `item` from bounded parts. Only the
+/// reason is cut to fit the line.
+pub struct Shown {
+    pub line: String,
+    pub parts: Parts,
+}
+
+pub fn compose(kind: &str, caller: Option<&str>, host: &str, summary: &str, item: &str, reason: &str) -> Shown {
+    let caller = caller.map(|caller| keep_start(&clean(caller, usize::MAX), MAX_LABEL));
+    let host = keep_end(host, MAX_HOST);
+    let mut line = String::new();
+    if let Some(caller) = &caller {
+        line.push_str(&format!("[{caller}] "));
     }
-    prompt.push_str(&format!("{}: {summary}. Reason: ", keep_end(host, MAX_HOST)));
-    let room = MAX_PROMPT.saturating_sub(prompt.chars().count());
-    prompt.push_str(&keep_start(reason, room.max(1)));
-    prompt.chars().take(MAX_PROMPT).collect()
+    line.push_str(&format!("{host}: {summary}. Reason: "));
+    let room = MAX_PROMPT.saturating_sub(line.chars().count());
+    line.push_str(&keep_start(reason, room.max(1)));
+    Shown {
+        line: line.chars().take(MAX_PROMPT).collect(),
+        parts: Parts {
+            kind: kind.to_owned(),
+            caller: caller.unwrap_or_default(),
+            host,
+            item: item.to_owned(),
+            reason: reason.to_owned(),
+        },
+    }
 }
 
 pub fn last4(number: &str) -> String {
@@ -75,9 +95,24 @@ mod tests {
 
     #[test]
     fn a_normal_prompt_is_not_changed() {
+        let shown = compose(
+            "password",
+            Some("diamondcatz …4f2a"),
+            "github.com",
+            "GitHub (hedi)",
+            "GitHub (hedi)",
+            "Sign in to check Actions",
+        );
+        assert_eq!(shown.line, "[diamondcatz …4f2a] github.com: GitHub (hedi). Reason: Sign in to check Actions");
         assert_eq!(
-            compose(Some("diamondcatz …4f2a"), "github.com", "GitHub (hedi)", "Sign in to check Actions"),
-            "[diamondcatz …4f2a] github.com: GitHub (hedi). Reason: Sign in to check Actions"
+            shown.parts,
+            Parts {
+                kind: "password".into(),
+                caller: "diamondcatz …4f2a".into(),
+                host: "github.com".into(),
+                item: "GitHub (hedi)".into(),
+                reason: "Sign in to check Actions".into(),
+            }
         );
     }
 
@@ -85,13 +120,18 @@ mod tests {
     fn the_longest_values_still_show_the_site_owner_the_item_and_a_reason() {
         let host = format!("github.com.{}.mybank.com", "a".repeat(200));
         let summary = format!("new login {} ({})", name(&"n".repeat(300)), name(&"u".repeat(300)));
-        let prompt = compose(Some(&"p".repeat(300)), &host, &summary, &"r".repeat(MAX_REASON));
+        let shown = compose("create", Some(&"p".repeat(300)), &host, &summary, &summary, &"r".repeat(MAX_REASON));
+        let prompt = shown.line;
 
         assert_eq!(prompt.chars().count(), MAX_PROMPT);
         assert!(prompt.contains("a.mybank.com: new login nnn"), "{prompt}");
         assert!(!prompt.contains("github.com"), "{prompt}");
         assert!(prompt.contains("). Reason: rrrrrrrrrr"), "{prompt}");
         assert!(prompt.ends_with('…'));
+        // The parts hold the same bounded values, and the reason in full.
+        assert!(shown.parts.host.ends_with("a.mybank.com") && !shown.parts.host.contains("github.com"));
+        assert_eq!(shown.parts.caller.chars().count(), MAX_LABEL);
+        assert_eq!(shown.parts.reason.chars().count(), MAX_REASON);
     }
 
     #[test]

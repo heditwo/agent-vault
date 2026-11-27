@@ -14,6 +14,8 @@ pub const MAX_DOWNLOAD: usize = 256 * 1024 * 1024;
 /// The WebAuthn relying party for device passkeys. Apps are native, so no web page serves it.
 pub const RP_ID: &str = "agent-vault.local";
 pub const ORIGIN: &str = "https://agent-vault.local";
+/// What the broker answers to a device that is not in its list of paired devices.
+pub const NOT_PAIRED: &str = "This device is not paired. Run 'agent-vault device add' and pair again.";
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -54,6 +56,9 @@ pub enum Request {
     VaultUnlock { password: Password },
     /// Removes the vault's keys from memory: `{}`. Only a paired device may send it.
     VaultLock,
+    /// Removes the device that sends it from the paired devices: `{}`. A broker older than this
+    /// request answers "The request is not valid.".
+    Unpair,
 }
 
 /// A master password. `Debug` does not show it, so a log line that prints a [Request] cannot
@@ -93,12 +98,31 @@ pub fn wipe(mut bytes: Vec<u8>) {
     std::hint::black_box(&bytes);
 }
 
+/// The parts of a prompt, for an app that shows each one in its own place. The broker makes
+/// them, so an app does not find them in `prompt`: there, text from an agent could look like
+/// a site or an item.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Parts {
+    /// `password`, `card`, `identity`, `change` or `create`.
+    pub kind: String,
+    /// Who asks, for example `diamondcatz …4f2a`. Empty when the caller gave no name.
+    pub caller: String,
+    pub host: String,
+    /// The vault item, for example `GitHub (hedi)`.
+    pub item: String,
+    pub reason: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Item {
     pub id: String,
     pub title: String,
+    /// All of the request in one line, as the phone shows it.
     pub prompt: String,
     pub expires_in: u64,
+    /// A broker older than this field does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Parts>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -111,6 +135,9 @@ pub struct HistoryEntry {
     pub status: String,
     /// Who answered: `phone`, a paired device's name, `earlier approval`, or empty.
     pub by: String,
+    /// An entry that an older broker wrote does not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Parts>,
 }
 
 /// What `agent-vault device add` shows: the broker's endpoint and a one-time token.

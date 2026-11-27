@@ -12,7 +12,7 @@ use std::{path::PathBuf, sync::OnceLock, time::Duration};
 use iroh::EndpointId;
 use tokio::sync::{oneshot, watch};
 
-use crate::approvals::Answer;
+use crate::{approvals::Answer, prompt::Shown};
 
 pub use paired::PairedInfo;
 pub use server::serve;
@@ -39,8 +39,8 @@ impl Devices {
     }
 
     /// Shows a request on the paired desktops. The receiver gets the first answer.
-    pub fn open(&self, id: &str, title: &str, prompt: &str, expires_in: Duration) -> oneshot::Receiver<Answer> {
-        let answer = self.open.insert(id, title, prompt, expires_in);
+    pub fn open(&self, id: &str, title: &str, shown: &Shown, expires_in: Duration) -> oneshot::Receiver<Answer> {
+        let answer = self.open.insert(id, title, shown, expires_in);
         self.announce();
         answer
     }
@@ -74,6 +74,13 @@ impl Devices {
             self.announce();
         }
         Ok(removed)
+    }
+
+    /// Removes the device with this key, when the device itself asks for it.
+    pub async fn unpair(&self, endpoint: EndpointId) -> Result<(), String> {
+        self.paired.remove_where(|device| device.endpoint == endpoint).await?;
+        self.announce();
+        Ok(())
     }
 
     /// Tells the desktop apps to read the broker's state again: the open requests, the served

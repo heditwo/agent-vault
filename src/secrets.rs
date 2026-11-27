@@ -33,24 +33,41 @@ pub fn given(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|value| !value.is_empty())
 }
 
-fn title_and_summary(kind: Kind, entry: &Entry) -> (&'static str, String) {
+/// What the prompt says about the vault item.
+struct Wanted {
+    title: &'static str,
+    /// The name of the kind for the desktop app: `password`, `card` or `identity`.
+    kind: &'static str,
+    /// The item as the one-line prompt names it, with its kind in front where the title does
+    /// not say it.
+    summary: String,
+    item: String,
+}
+
+fn wanted(kind: Kind, entry: &Entry) -> Wanted {
     let name = prompt::name(entry.name());
     match kind {
         Kind::Login => {
             let user = prompt::name(entry.field("username").unwrap_or("no username"));
             // The approval lasts for some minutes and also covers the code, so the prompt says so.
             let code = if entry.has_one_time_code() { " and its one-time code" } else { "" };
-            ("Agent wants a password", format!("{name} ({user}){code}"))
+            let item = format!("{name} ({user}){code}");
+            Wanted { title: "Agent wants a password", kind: "password", summary: item.clone(), item }
         }
-        Kind::Card => (
-            "Agent wants a card (one use)",
-            format!(
-                "card {name} ({} •••• {})",
+        Kind::Card => {
+            let item = format!(
+                "{name} ({} •••• {})",
                 prompt::name(entry.field("brand").unwrap_or("card")),
                 prompt::last4(entry.field("number").unwrap_or(""))
-            ),
-        ),
-        Kind::Identity => ("Agent wants identity info", format!("identity {name}")),
+            );
+            Wanted { title: "Agent wants a card (one use)", kind: "card", summary: format!("card {item}"), item }
+        }
+        Kind::Identity => Wanted {
+            title: "Agent wants identity info",
+            kind: "identity",
+            summary: format!("identity {name}"),
+            item: name,
+        },
     }
 }
 
@@ -80,10 +97,17 @@ pub async fn release(app: &Arc<App>, caller: &Caller, request: SecretRequest) ->
     requested["reason"] = reason.clone().into();
     log::event(requested);
 
-    let (title, summary) = title_and_summary(kind, &entry);
+    let wanted = wanted(kind, &entry);
     let ask = Ask {
-        title: title.into(),
-        prompt: prompt::compose(caller.label.as_deref(), &site.host, &summary, &reason),
+        title: wanted.title.into(),
+        shown: prompt::compose(
+            wanted.kind,
+            caller.label.as_deref(),
+            &site.host,
+            &wanted.summary,
+            &wanted.item,
+            &reason,
+        ),
         single_use: kind == Kind::Card,
         log: caller.tag(item.clone()),
     };

@@ -2,35 +2,49 @@
 
 use agent_vault_protocol::HistoryEntry;
 use rune::{
-    El, col, el, row, spacer, text,
-    tok::{Theme, radius, space, type_},
+    El, col, row, text,
+    tok::{radius, space, type_},
 };
 
-use crate::state::State;
+use super::widgets::{Ui, quiet, separator};
+use crate::{net::Link, state::State, wording::Words};
 
 fn ago(time: u64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(time);
     match now.saturating_sub(time) {
-        0..60 => "just now".into(),
-        s @ 60..3600 => format!("{} min ago", s / 60),
-        s @ 3600..86400 => format!("{} h ago", s / 3600),
-        s => format!("{} d ago", s / 86400),
+        0..60 => "Now".into(),
+        s @ 60..3600 => format!("{} min", s / 60),
+        s @ 3600..86400 => format!("{} h", s / 3600),
+        s => format!("{} d", s / 86400),
     }
 }
 
-fn history_row(entry: &HistoryEntry, i: usize, t: Theme) -> El {
+/// The result and who gave it, for example `Approved on Windows PC`.
+fn outcome(entry: &HistoryEntry, ui: Ui) -> (String, rune::Color) {
     let (label, color) = match entry.status.as_str() {
-        "approved" => ("Approved", rune::oklch(0.7, 0.17, 150.0)),
-        "denied" => ("Denied", rune::oklch(0.65, 0.2, 25.0)),
-        "expired" => ("Expired", t.text_secondary),
-        "undelivered" => ("Not delivered", t.text_secondary),
-        _ => ("Error", rune::oklch(0.65, 0.2, 25.0)),
+        "approved" => ("Approved", ui.good()),
+        "denied" => ("Denied", ui.danger()),
+        "expired" => ("Not answered", ui.t.text_secondary),
+        "undelivered" => ("Not delivered", ui.t.text_secondary),
+        _ => ("Failed", ui.danger()),
     };
-    let by = match entry.by.as_str() {
-        "" => String::new(),
-        "phone" => " · on phone".into(),
-        "earlier approval" => " · earlier approval".into(),
-        device => format!(" · on {device}"),
+    let label = match entry.by.as_str() {
+        "" => label.to_owned(),
+        "phone" => format!("{label} on the phone"),
+        "earlier approval" => "Approved earlier".to_owned(),
+        device => format!("{label} on {device}"),
+    };
+    (label, color)
+}
+
+fn history_row(entry: &HistoryEntry, i: usize, ui: Ui) -> El {
+    let t = ui.t;
+    let words = Words::of(&entry.title, &entry.prompt, entry.parts.as_ref());
+    let (result, color) = outcome(entry, ui);
+    let detail = match (words.item.is_empty(), words.reason.is_empty()) {
+        (false, false) => format!("{} · {}", words.item, words.reason),
+        (false, true) => words.item,
+        (true, _) => words.reason,
     };
     col()
         .key(format!("history-{i}"))
@@ -40,38 +54,32 @@ fn history_row(entry: &HistoryEntry, i: usize, t: Theme) -> El {
         .child(
             row()
                 .w_full()
-                .gap(space::S2)
-                .center_y()
-                .child(
-                    row()
-                        .px(6.0)
-                        .h(18.0)
-                        .center()
-                        .radius(9.0)
-                        .fill(color.alpha(0.16))
-                        .child(text(label).font(type_::LABEL).color(color)),
-                )
-                .child(text(entry.title.clone()).font(type_::LABEL).color(t.text).truncate())
-                .child(spacer())
-                .child(text(format!("{}{by}", ago(entry.time))).font(type_::LABEL).color(t.text_secondary)),
+                .gap(space::S3)
+                .child(text(words.title).font(type_::TITLE).color(t.text).truncate().grow(1.0).shrink().min_w(0.0))
+                .child(text(ago(entry.time)).font(type_::LABEL).color(t.text_secondary)),
         )
-        .child(text(entry.prompt.clone()).font(type_::LABEL).color(t.text_secondary).wrap().max_lines(2))
+        .children(
+            (!detail.is_empty()).then(|| text(detail).font(type_::BODY).color(t.text_secondary).wrap().max_lines(2)),
+        )
+        .child(text(result).key(format!("history-result-{i}")).font(type_::LABEL).color(color))
 }
 
-pub(crate) fn history_page(s: &State, t: Theme) -> El {
+pub(crate) fn history_page(s: &State, ui: Ui) -> El {
     let Some(entries) = &s.snap.history else {
-        return text("Loading…").key("history-loading").font(type_::BODY).color(t.text_secondary);
+        let line =
+            if s.snap.link == Link::Connected { "Loading…" } else { "History shows when the vault is connected." };
+        return quiet("history-loading", line, ui);
     };
     if entries.is_empty() {
-        return text("No finished requests yet.").key("history-empty").font(type_::BODY).color(t.text_secondary);
+        return quiet("history-empty", "No requests yet", ui);
     }
     let mut list =
-        col().key("history").w_full().px(space::S3).radius(radius::LG).fill(t.card).border(1.0, t.card_border);
+        col().key("history").w_full().px(space::S3).radius(radius::LG).fill(ui.t.card).border(1.0, ui.t.card_border);
     for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
-            list = list.child(el().w_full().h(1.0).fill(t.separator));
+            list = list.child(separator(ui));
         }
-        list = list.child(history_row(entry, i, t));
+        list = list.child(history_row(entry, i, ui));
     }
     col().key("history-scroll").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).child(list)
 }

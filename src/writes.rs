@@ -247,14 +247,10 @@ pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     log::event(json!({ "event": "request", "type": "change", "host": host, "entry": name, "reason": checked.reason }));
 
     let shown_user = prompt::name(entry.field("username").unwrap_or("no username"));
+    let item = format!("{} ({shown_user})", prompt::name(&name));
     let ask = Ask {
         title: "Agent wants to CHANGE a password".into(),
-        prompt: prompt::compose(
-            caller.label.as_deref(),
-            host,
-            &format!("{} ({shown_user})", prompt::name(&name)),
-            &checked.reason,
-        ),
+        shown: prompt::compose("change", caller.label.as_deref(), host, &item, &item, &checked.reason),
         single_use: true,
         log: caller.tag(json!({ "type": "change", "host": host, "entry": name })),
     };
@@ -325,12 +321,15 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     }
     log::event(json!({ "event": "request", "type": "create", "host": host, "entry": name, "reason": checked.reason }));
 
+    let item = format!("{} ({})", prompt::name(&name), prompt::name(&user));
     let ask = Ask {
         title: "Agent wants to SAVE a new login".into(),
-        prompt: prompt::compose(
+        shown: prompt::compose(
+            "create",
             caller.label.as_deref(),
             host,
-            &format!("new login {} ({})", prompt::name(&name), prompt::name(&user)),
+            &format!("new login {item}"),
+            &item,
             &checked.reason,
         ),
         single_use: true,

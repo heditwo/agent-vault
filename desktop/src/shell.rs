@@ -16,8 +16,12 @@ use crate::{
     install,
     net::{Command, Link, Snapshot, Vault},
     settings::{self, Settings},
-    state::{Card, State},
+    state::{Card, Page, State},
+    wording::{self, Words},
 };
+
+/// The most requests that the tray menu lists. The window shows all of them.
+const MENU_REQUESTS: usize = 3;
 
 /// The handles that the network thread, the tray, the notifications and the settings switches
 /// reach.
@@ -99,9 +103,10 @@ impl Shell {
         }
         for item in &snap.items {
             if notified.insert(item.id.clone()) {
+                let words = Words::of(&item.title, &item.prompt, item.parts.as_ref());
                 rune_notify::post(
-                    &rune_notify::Notification::new(item.id.clone(), item.title.clone())
-                        .body(item.prompt.clone())
+                    &rune_notify::Notification::new(item.id.clone(), words.title.clone())
+                        .body(words.body())
                         .info("id", item.id.clone())
                         .action("approve", "Approve")
                         .action("deny", "Deny"),
@@ -116,63 +121,49 @@ impl Shell {
         let enabled = snap.busy.is_none() && snap.link == Link::Connected;
         let mut menu = Vec::new();
         let vault = if snap.link == Link::Connected { snap.vault } else { Vault::Unknown };
-        let (line, action) = match vault {
-            Vault::Unknown => (None, None),
-            Vault::LoggedOut => (Some("No vault account"), None),
-            Vault::Locked => (Some("Vault locked"), Some(TrayItem::action("unlock-vault", "Unlock vault…"))),
-            Vault::Unlocked => (
-                Some("Vault unlocked"),
-                Some(TrayItem::Action { id: "lock-vault".into(), label: "Lock vault".into(), enabled }),
-            ),
-        };
-        if let Some(line) = line {
-            menu.push(TrayItem::Action { id: "vault".into(), label: line.into(), enabled: false });
-            menu.extend(action);
+        // Each request is a line that names it, with its two answers below.
+        for item in snap.items.iter().take(MENU_REQUESTS) {
+            let words = Words::of(&item.title, &item.prompt, item.parts.as_ref());
+            menu.push(TrayItem::Action { id: format!("name:{}", item.id), label: words.line(64), enabled: false });
+            menu.push(TrayItem::Action { id: format!("approve:{}", item.id), label: "Approve".into(), enabled });
+            menu.push(TrayItem::Action { id: format!("deny:{}", item.id), label: "Deny".into(), enabled });
             menu.push(TrayItem::Separator);
         }
-        for item in snap.items.iter().take(5) {
-            let what = short(&item.prompt, 52);
-            menu.push(TrayItem::Action {
-                id: format!("approve:{}", item.id),
-                label: format!("Approve  {what}"),
-                enabled,
-            });
-            menu.push(TrayItem::Action { id: format!("deny:{}", item.id), label: format!("Deny  {what}"), enabled });
+        if snap.items.len() > MENU_REQUESTS {
+            let more = wording::count(snap.items.len() - MENU_REQUESTS, "more request", "more requests");
+            menu.push(TrayItem::action("requests", format!("{more}…")));
             menu.push(TrayItem::Separator);
         }
-        if snap.items.is_empty() {
-            menu.push(TrayItem::Action { id: "none".into(), label: "No open requests".into(), enabled: false });
-            menu.push(TrayItem::Separator);
+        match vault {
+            Vault::Locked => menu.push(TrayItem::action("unlock-vault", "Unlock vault…")),
+            Vault::Unlocked => {
+                menu.push(TrayItem::Action { id: "lock-vault".into(), label: "Lock vault".into(), enabled });
+            }
+            Vault::Unknown | Vault::LoggedOut => {}
         }
         menu.push(TrayItem::action("open", "Open Agent Vault"));
         menu.push(TrayItem::action("settings", "Settings"));
         match &snap.update {
-            Some(version) => menu.push(TrayItem::action("install-update", format!("Install update ({version})"))),
-            None => menu.push(TrayItem::action("update", "Check for updates")),
+            Some(version) => menu.push(TrayItem::action("install-update", format!("Install update {version}"))),
+            None => menu.push(TrayItem::Action { id: "update".into(), label: "Check for updates".into(), enabled }),
         }
         menu.push(TrayItem::Separator);
         menu.push(TrayItem::action("quit", "Quit"));
         tray.set_menu(menu);
         let _ = tray.set_icon(tray_icon(!snap.items.is_empty()));
-        let requests = match snap.items.len() {
-            0 => "Agent Vault: no open requests".to_owned(),
-            1 => "Agent Vault: 1 open request".to_owned(),
-            n => format!("Agent Vault: {n} open requests"),
-        };
-        tray.set_tooltip(&match line {
-            Some(line) => format!("{requests} · {line}"),
-            None => requests,
-        });
+        tray.set_tooltip(tooltip(snap));
     }
 
     pub(crate) fn publish(&self, snap: Snapshot) {
-        let (new_items, became_unpaired) = {
+        let (new_items, became_unpaired, became_paired, became_locked) = {
             let mut last = self.snap.lock().unwrap();
             let known: HashSet<&String> = last.items.iter().map(|i| &i.id).collect();
             let new = snap.items.iter().any(|i| !known.contains(&i.id));
             let unpaired = snap.link == Link::NotPaired && last.link != Link::NotPaired;
+            let paired = snap.link == Link::Connected && last.link == Link::NotPaired;
+            let locked = snap.vault == Vault::Locked && last.vault != Vault::Locked;
             *last = snap.clone();
-            (new, unpaired)
+            (new, unpaired, paired, locked)
         };
         if became_unpaired {
             self.app.open();
@@ -194,19 +185,29 @@ impl Shell {
             if snap.vault != Vault::Locked {
                 s.password.clear();
             }
+            if became_unpaired {
+                s.confirm_forget = false;
+                s.go(Page::Requests);
+                tx.focus_when_shown("ticket", false);
+            }
+            if became_paired {
+                s.ticket.clear();
+            }
+            if became_locked && s.page == Page::Requests {
+                tx.focus_when_shown("password", false);
+            }
             s.snap = snap;
         });
     }
 }
 
-/// The text of a request without its caller label and reason, for menus.
-fn short(prompt: &str, max: usize) -> String {
-    let body = prompt.split_once("] ").map_or(prompt, |(_, rest)| rest);
-    let body = body.split(". Reason:").next().unwrap_or(body);
-    if body.chars().count() > max {
-        format!("{}…", body.chars().take(max - 1).collect::<String>())
-    } else {
-        body.to_owned()
+/// What the tray icon says under the pointer: the state, and the open requests if there are any.
+pub(crate) fn tooltip(snap: &Snapshot) -> String {
+    let (state, _) = wording::status(snap);
+    let state = state.trim_end_matches('…');
+    match snap.items.len() {
+        0 => format!("{} · {state}", install::NAME),
+        n => format!("{} · {state} · {}", install::NAME, wording::count(n, "request", "requests")),
     }
 }
 
