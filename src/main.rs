@@ -67,7 +67,7 @@ fn main() {
     broker();
 }
 
-// One thread: the work is waiting for a person. See README.md, "Performance".
+// One thread: the work is waiting for a person. See docs/development.md, "Performance".
 #[tokio::main(flavor = "current_thread")]
 async fn broker() {
     let config = Config::from_env().unwrap_or_else(|e| fail(e));
