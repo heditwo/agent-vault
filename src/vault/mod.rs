@@ -29,7 +29,7 @@ pub use self::items::Entry;
 use self::{
     items::Unlocked,
     limit::Limit,
-    server::{RequestError, Server},
+    server::{LoginRefusal, RequestError, Server},
     store::{Account, Cache, Session, Store},
 };
 use crate::{app::App, log, reply::Reply, site::Site};
@@ -207,6 +207,10 @@ pub enum LoginError {
     TwoFactorRequired(TwoFactor),
     WrongCode,
     TwoFactorUnsupported,
+    /// Bitwarden's cloud does not know this device, and sent a code by email to the person. Send
+    /// the login again with that code.
+    NewDeviceCodeRequired,
+    WrongNewDeviceCode,
     /// Bitwarden's cloud does not know this device. A personal API key registers it.
     RegistrationRequired,
     WrongApiKey,
@@ -223,6 +227,8 @@ impl LoginError {
             }
             LoginError::TwoFactorRequired(TwoFactor::Email) => "Send the code that the server sent by email.".into(),
             LoginError::WrongCode => "The server refused the two-step login code.".into(),
+            LoginError::NewDeviceCodeRequired => "The server does not know this device. It sent a verification code to your email address. Send that code.".into(),
+            LoginError::WrongNewDeviceCode => "The server refused the verification code from the email.".into(),
             LoginError::TwoFactorUnsupported => "This account uses a two-step login method that agent-vault cannot use. Turn on an authenticator app or email codes for the account.".into(),
             LoginError::RegistrationRequired => "The server does not know this device yet. Register it with the account's personal API key (web vault: Settings, Security, Keys, View API key), then log in again.".into(),
             LoginError::WrongApiKey => "The server refused the API key.".into(),
@@ -453,6 +459,7 @@ impl Vault {
         email: &str,
         master_password: &str,
         two_factor: Option<(TwoFactor, &str)>,
+        new_device_code: Option<&str>,
     ) -> Result<(), LoginError> {
         let server = server::normalize(server).map_err(LoginError::BadRequest)?;
         let email = email.trim().to_owned();
@@ -476,37 +483,40 @@ impl Vault {
                 .map_err(LoginError::Failed)?
                 .map_err(|e| LoginError::Failed(format!("The key derivation failed: {e}")))?
         };
-        let (code, provider) = two_factor.map(|(method, code)| (code, method.provider())).unzip();
-        let tokens = client.login(&email, None, &device_id, &identity.master_password_hash, code, provider).await;
+        let endpoint = Server::new(&server);
+        let request = server::Login {
+            email: &email,
+            device_id: &device_id,
+            password_hash: identity.master_password_hash.hash(),
+            two_factor: two_factor.map(|(method, code)| (method.provider() as u32, code)),
+            new_device_code,
+        };
+        let tokens = endpoint.login(&self.http, &request).await;
         drop(identity);
-        let (access_token, refresh_token, protected_key) = match tokens {
+        let server::Tokens { access_token, refresh_token, protected_key } = match tokens {
             Ok(tokens) => tokens,
-            Err(RbwError::TwoFactorRequired { .. }) if two_factor.is_some() => return Err(LoginError::WrongCode),
-            Err(RbwError::TwoFactorRequired { providers, sso_email_2fa_session_token }) => {
-                if providers.contains(&TwoFactorProviderType::Authenticator) {
+            Err(LoginRefusal::TwoFactor { .. }) if two_factor.is_some() => return Err(LoginError::WrongCode),
+            Err(LoginRefusal::TwoFactor { providers, email_token }) => {
+                if providers.contains(&(TwoFactorProviderType::Authenticator as u32)) {
                     return Err(LoginError::TwoFactorRequired(TwoFactor::Authenticator));
                 }
-                if !providers.contains(&TwoFactorProviderType::Email) {
+                if !providers.contains(&(TwoFactorProviderType::Email as u32)) {
                     return Err(LoginError::TwoFactorUnsupported);
                 }
                 // Without this token the server sends the email itself, as rbw expects.
-                if let Some(token) = sso_email_2fa_session_token {
+                if let Some(token) = email_token {
                     client.send_email_login(&email, &device_id, &token).await.map_err(unreachable)?;
                 }
                 return Err(LoginError::TwoFactorRequired(TwoFactor::Email));
             }
-            Err(RbwError::RegistrationRequired) => return Err(LoginError::RegistrationRequired),
-            Err(RbwError::IncorrectPassword { message }) => return Err(LoginError::WrongPassword(message)),
-            // The library knows only some of the server's refusals, and gives no text for the
-            // others. The server's own words tell the person what the server wants.
-            Err(RbwError::RequestFailed { status }) => {
-                let said = Server::new(&server).why_no_device_login(&self.http, &email, &device_id).await;
-                return Err(LoginError::Failed(match said {
-                    Some(said) => format!("The server refused the login (HTTP {status}). It said: {said}"),
-                    None => format!("The server refused the login (HTTP {status}), and gave no reason."),
-                }));
+            Err(LoginRefusal::NewDeviceCode) => return Err(LoginError::NewDeviceCodeRequired),
+            Err(LoginRefusal::WrongNewDeviceCode) => return Err(LoginError::WrongNewDeviceCode),
+            Err(LoginRefusal::Registration) => return Err(LoginError::RegistrationRequired),
+            Err(LoginRefusal::WrongPassword(message)) if two_factor.is_some() && message.contains("TOTP") => {
+                return Err(LoginError::WrongCode);
             }
-            Err(e) => return Err(unreachable(e)),
+            Err(LoginRefusal::WrongPassword(message)) => return Err(LoginError::WrongPassword(message)),
+            Err(LoginRefusal::Other(message)) => return Err(LoginError::Failed(message)),
         };
 
         let (_, protected_private_key, org_keys, entries) = client.sync(&access_token).await.map_err(unreachable)?;

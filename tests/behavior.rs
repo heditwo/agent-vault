@@ -623,8 +623,55 @@ async fn a_refusal_that_the_broker_does_not_know_is_shown_in_the_servers_words()
     let run = broker.run(&args, &format!("{}\n", broker.account.password)).await;
 
     assert!(!run.success);
-    assert!(run.stderr.contains("New device verification required"), "the person sees why: {}", run.stderr);
-    assert!(run.stderr.contains("Check your email for a verification code."), "{}", run.stderr);
+    assert!(run.stderr.contains("This organization needs single sign-on"), "the person sees why: {}", run.stderr);
+    assert!(run.stderr.contains("Log in with single sign-on."), "{}", run.stderr);
     assert!(!run.stderr.contains(&broker.account.password));
     assert_eq!(broker.health().await["state"], "logged_out");
+}
+
+#[tokio::test]
+async fn a_new_device_logs_in_to_the_cloud_with_the_code_from_the_email() {
+    let broker = Broker::start_logged_out().await;
+    let cloud = cloud::start(&broker.account.server, cloud::Refusal::EmailCode).await;
+    let args = ["login", &cloud.url, "--email", &broker.account.email, "--password-stdin"];
+
+    let run = broker.run(&args, &format!("{}\n{}\n", broker.account.password, cloud::EMAIL_CODE)).await;
+
+    assert!(run.success, "the login asks for the code and then works: {}", run.stderr);
+    assert!(run.stderr.contains("verification code to your email"), "the person is told to look: {}", run.stderr);
+    assert_eq!(*cloud.emails_sent.lock().unwrap(), 1, "one login attempt, so one email");
+    assert_eq!(broker.health().await["state"], "unlocked");
+    let (status, body) = broker.post("/secret", github()).await;
+    assert_eq!((status, &body["password"]), (200, &json!("github-password")), "{body}");
+
+    // The server knows the device now: the next login needs no code.
+    broker.lock().await;
+    let again = broker.run(&args, &format!("{}\n", broker.account.password)).await;
+    assert!(again.success, "{}", again.stderr);
+    assert_eq!(*cloud.emails_sent.lock().unwrap(), 1, "no second email");
+}
+
+#[tokio::test]
+async fn a_wrong_code_from_the_email_does_not_log_in() {
+    let broker = Broker::start_logged_out().await;
+    let cloud = cloud::start(&broker.account.server, cloud::Refusal::EmailCode).await;
+    let args = ["login", &cloud.url, "--email", &broker.account.email, "--password-stdin"];
+
+    let run = broker.run(&args, &format!("{}\n000000\n", broker.account.password)).await;
+
+    assert!(!run.success && run.stderr.contains("refused the verification code"), "{}", run.stderr);
+    assert_eq!(broker.health().await["state"], "logged_out");
+    assert!(broker.read("session.json").is_empty(), "no login is saved");
+}
+
+#[tokio::test]
+async fn a_wrong_master_password_at_the_cloud_is_called_a_wrong_password() {
+    let broker = Broker::start_logged_out().await;
+    let cloud = cloud::start(&broker.account.server, cloud::Refusal::EmailCode).await;
+    let args = ["login", &cloud.url, "--email", &broker.account.email, "--password-stdin"];
+
+    let run = broker.run(&args, "not the master password\n").await;
+
+    assert!(!run.success && run.stderr.contains("Username or password is incorrect"), "{}", run.stderr);
+    assert_eq!(*cloud.emails_sent.lock().unwrap(), 0, "a wrong password gets no email");
 }

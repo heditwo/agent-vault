@@ -19,6 +19,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_NAME: &str = "cli";
 const CLIENT_VERSION: &str = "2024.12.0";
 const DEVICE_TYPE: &str = "8";
+/// The name that rbw gives, so the device list of the account shows one kind of client.
+const DEVICE_NAME: &str = "rbw";
 pub const RBW_VERSION: &str = "1.15.0";
 
 /// Reads a server URL as the person types it. Plain `http` is accepted only for this machine:
@@ -91,28 +93,51 @@ impl Server {
             .ok_or_else(|| RequestError::Failed("The server sent no access token.".into()))
     }
 
-    /// Asks the server why this device cannot log in, and returns its words. The request has no
-    /// password: a login with an empty password fails for the same device reasons, and the
-    /// answer to it holds no secret.
-    pub async fn why_no_device_login(&self, http: &reqwest::Client, email: &str, device_id: &str) -> Option<String> {
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "password")
-            .append_pair("scope", "api offline_access")
-            .append_pair("client_id", CLIENT_NAME)
-            .append_pair("deviceType", DEVICE_TYPE)
-            .append_pair("deviceIdentifier", device_id)
-            .append_pair("deviceName", "rbw")
-            .append_pair("username", email)
-            .append_pair("password", "")
-            .finish();
+    /// Logs in with the hash of the master password. This is the broker's own request, not
+    /// rbw's: rbw does not know the code that Bitwarden's cloud sends by email to check a new
+    /// device, and it gives no text for an answer that it does not know.
+    pub async fn login(&self, http: &reqwest::Client, login: &Login<'_>) -> Result<Tokens, LoginRefusal> {
+        // In a block: the form writer cannot stay alive while the request waits.
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("grant_type", "password")
+                .append_pair("scope", "api offline_access")
+                .append_pair("client_id", CLIENT_NAME)
+                .append_pair("deviceType", DEVICE_TYPE)
+                .append_pair("deviceIdentifier", login.device_id)
+                .append_pair("deviceName", DEVICE_NAME)
+                .append_pair("username", login.email)
+                .append_pair("password", &rbw::base64::encode(login.password_hash));
+            if let Some((provider, code)) = login.two_factor {
+                form.append_pair("twoFactorProvider", &provider.to_string()).append_pair("twoFactorToken", code);
+            }
+            if let Some(code) = login.new_device_code {
+                form.append_pair("newDeviceOtp", code);
+            }
+            form.finish()
+        };
         let response = headers(http.post(format!("{}/connect/token", self.identity)))
             .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("auth-email", rbw::base64::encode_url_safe_no_pad(login.email))
             .body(body)
             .send()
             .await
-            .ok()?;
-        let answer: Value = response.json().await.ok()?;
-        refusal_text(&answer)
+            .map_err(|e| LoginRefusal::Other(format!("The server did not answer: {e}")))?;
+        let status = response.status();
+        let answer: Value = response
+            .json()
+            .await
+            .map_err(|_| LoginRefusal::Other(format!("The server answered HTTP {} without JSON.", status.as_u16())))?;
+        if status == StatusCode::OK {
+            let text = |name: &str| answer[name].as_str().map(str::to_owned);
+            return match (text("access_token"), text("refresh_token"), text("Key").or(text("key"))) {
+                (Some(access_token), Some(refresh_token), Some(protected_key)) => {
+                    Ok(Tokens { access_token, refresh_token, protected_key })
+                }
+                _ => Err(LoginRefusal::Other("The server sent a login without its tokens or its key.".into())),
+            };
+        }
+        Err(refusal(&answer, status.as_u16()))
     }
 
     pub fn client(&self) -> rbw::api::Client {
@@ -150,6 +175,77 @@ pub enum RequestError {
 }
 
 /// The HTTP client for the broker's own requests, with the user agent of rbw's client.
+pub struct Login<'a> {
+    pub email: &'a str,
+    pub device_id: &'a str,
+    pub password_hash: &'a [u8],
+    /// The provider number and the code of a two-step login.
+    pub two_factor: Option<(u32, &'a str)>,
+    /// The code that the server sent by email to check a new device.
+    pub new_device_code: Option<&'a str>,
+}
+
+pub struct Tokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    /// The vault key, encrypted with a key that the master password gives.
+    pub protected_key: String,
+}
+
+pub enum LoginRefusal {
+    /// The text is the server's.
+    WrongPassword(String),
+    /// The numbers of the two-step login providers that the account has, and the token that
+    /// asks the server to send the code by email.
+    TwoFactor {
+        providers: Vec<u32>,
+        email_token: Option<String>,
+    },
+    /// The server does not know this device and sent a code by email.
+    NewDeviceCode,
+    WrongNewDeviceCode,
+    /// The server wants the device registered with the person's API key.
+    Registration,
+    /// A refusal that the broker does not know, in the server's words.
+    Other(String),
+}
+
+/// Reads a refused login. The servers use these texts to steer their clients: Bitwarden's
+/// server source says so, and that they must not change.
+fn refusal(answer: &Value, status: u16) -> LoginRefusal {
+    let text = |name: &str| answer[name].as_str().unwrap_or_default();
+    let message =
+        answer["ErrorModel"]["Message"].as_str().or(answer["errorModel"]["message"].as_str()).unwrap_or_default();
+    let providers = answer["TwoFactorProviders"].as_array().or(answer["twoFactorProviders"].as_array());
+    match (text("error"), text("error_description")) {
+        ("invalid_grant", "invalid_username_or_password") => LoginRefusal::WrongPassword(message.to_owned()),
+        ("invalid_grant", "Captcha required.") => LoginRefusal::Registration,
+        ("device_error", "New device verification required") => LoginRefusal::NewDeviceCode,
+        ("device_error", "Invalid New Device OTP") => LoginRefusal::WrongNewDeviceCode,
+        (_, _) if providers.is_some() => LoginRefusal::TwoFactor {
+            // The servers send the numbers as numbers or as text.
+            providers: providers
+                .into_iter()
+                .flatten()
+                .filter_map(|provider| provider.as_u64().or_else(|| provider.as_str()?.parse().ok()))
+                .map(|provider| provider as u32)
+                .collect(),
+            email_token: answer["SsoEmail2faSessionToken"]
+                .as_str()
+                .or(answer["ssoEmail2faSessionToken"].as_str())
+                .map(str::to_owned),
+        },
+        // Vaultwarden sends no error name for a wrong password or a wrong code.
+        ("", "") if message.starts_with("Username or password is incorrect") => {
+            LoginRefusal::WrongPassword(message.to_owned())
+        }
+        _ => LoginRefusal::Other(match refusal_text(answer) {
+            Some(said) => format!("The server refused the login (HTTP {status}). It said: {said}"),
+            None => format!("The server refused the login (HTTP {status}), and gave no reason."),
+        }),
+    }
+}
+
 /// The parts of a refused login that say why, in the server's words. Only these parts: the
 /// answer can also hold tokens for a two-step login.
 fn refusal_text(answer: &Value) -> Option<String> {

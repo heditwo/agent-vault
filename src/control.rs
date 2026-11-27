@@ -41,6 +41,7 @@ struct LoginRequest {
     password: String,
     two_factor_method: Option<String>,
     two_factor_code: Option<String>,
+    new_device_code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -113,8 +114,12 @@ fn login_refused(error: LoginError) -> Reply {
     let message = error.message();
     match error {
         LoginError::BadRequest(_) => Reply::bad_request(&message),
-        LoginError::WrongPassword(_) | LoginError::WrongCode | LoginError::WrongApiKey => {
-            Reply::error(StatusCode::UNAUTHORIZED, &message)
+        LoginError::WrongPassword(_)
+        | LoginError::WrongCode
+        | LoginError::WrongNewDeviceCode
+        | LoginError::WrongApiKey => Reply::error(StatusCode::UNAUTHORIZED, &message),
+        LoginError::NewDeviceCodeRequired => {
+            Reply::new(StatusCode::UNAUTHORIZED, json!({ "error": message, "new_device_code": true }))
         }
         LoginError::TwoFactorRequired(method) => {
             Reply::new(StatusCode::UNAUTHORIZED, json!({ "error": message, "two_factor": method.as_str() }))
@@ -138,7 +143,11 @@ async fn login(app: &Arc<App>, body: &Bytes) -> Result<Reply, Reply> {
         _ => return Err(Reply::bad_request("Send 'two_factor_method' and 'two_factor_code' together.")),
     };
     let server = server_of(app, request.server);
-    app.vault.login(&server, &request.email, &request.password, two_factor).await.map_err(login_refused)?;
+    let new_device_code = request.new_device_code.as_deref().map(str::trim).filter(|code| !code.is_empty());
+    app.vault
+        .login(&server, &request.email, &request.password, two_factor, new_device_code)
+        .await
+        .map_err(login_refused)?;
     Ok(state(app).await)
 }
 

@@ -283,6 +283,9 @@ fn login(rest: &[String]) -> Outcome {
             eprintln!("{}", answer["error"].as_str().unwrap_or_default());
             request["two_factor_method"] = method.into();
             request["two_factor_code"] = input.line("Two-step login code: ")?.into();
+        } else if answer["new_device_code"] == true && request.get("new_device_code").is_none() {
+            eprintln!("{}", answer["error"].as_str().unwrap_or_default());
+            request["new_device_code"] = input.line("Verification code from the email: ")?.into();
         } else if answer["register"] == true && !registered {
             eprintln!("{}", answer["error"].as_str().unwrap_or_default());
             register_device(&input, &request["server"], &request["email"])?;
