@@ -64,8 +64,9 @@ health() {
   curl -fsS --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null
 }
 
+# Empty when no broker answers. That is not a failure: at a first install there is none yet.
 vault_state() {
-  health | sed -nE 's/.*"state":"([a-z_]+)".*/\1/p'
+  { health || true; } | sed -nE 's/.*"state":"([a-z_]+)".*/\1/p'
 }
 
 # The broker answers on its control socket only when it is the one that this install started,
