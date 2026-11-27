@@ -290,10 +290,13 @@ fn list_devices(app: &App) -> Reply {
 }
 
 /// Makes the directory for the socket if it is missing, and replaces a socket that an earlier
-/// run left.
+/// run left. A socket that answers belongs to a broker that runs: that one stays.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
         files::create_private_dir(dir)?;
+    }
+    if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, "another broker uses this socket"));
     }
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path)?;

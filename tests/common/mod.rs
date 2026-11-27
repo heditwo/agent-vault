@@ -255,18 +255,21 @@ fn spawn(dir: &Path, port: u16, hark_port: u16, env: &[(String, String)]) -> Chi
         .expect("the broker starts")
 }
 
-/// True when this broker process answers on the port. False when the process ended, which
-/// also covers an answer that came from another broker on the same port.
-async fn is_ready(child: &mut Child, port: u16) -> bool {
-    let http = reqwest::Client::new();
-    let ended = |child: &mut Child| child.try_wait().ok().flatten().is_some();
-    for _ in 0..200 {
-        if ended(child) {
+/// How many times the broker in `dir` wrote that it listens.
+fn times_listening(dir: &Path) -> usize {
+    let log = std::fs::read_to_string(dir.join("broker.log")).unwrap_or_default();
+    log.lines().filter(|line| line.contains(r#""event":"listening""#)).count()
+}
+
+/// True when this broker process listens: its own log says so once more than `before`. An
+/// answer on the port proves nothing, because the broker of another test can have the port.
+async fn is_ready(child: &mut Child, dir: &Path, before: usize) -> bool {
+    for _ in 0..400 {
+        if child.try_wait().ok().flatten().is_some() {
             return false;
         }
-        if http.get(format!("http://127.0.0.1:{port}/health")).send().await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            return !ended(child);
+        if times_listening(dir) > before {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -349,8 +352,9 @@ impl Broker {
         // cannot listen exits, and this tries the next port.
         for _ in 0..10 {
             let port = free_port();
+            let before = times_listening(&dir);
             let mut child = spawn(&dir, port, hark_port, &env);
-            if is_ready(&mut child, port).await {
+            if is_ready(&mut child, &dir, before).await {
                 env.push(("AGENT_VAULT_PORT".into(), port.to_string()));
                 return Broker {
                     child,
@@ -385,9 +389,10 @@ impl Broker {
         let _ = Command::new("kill").arg(self.child.id().to_string()).status();
         let _ = self.child.wait();
         while_stopped();
+        let before = times_listening(&self.dir);
         self.child = spawn(&self.dir, self.port, self.hark_port, &self.env);
         assert!(
-            is_ready(&mut self.child, self.port).await,
+            is_ready(&mut self.child, &self.dir, before).await,
             "the broker did not start again: {}",
             self.read("broker.err")
         );
@@ -399,10 +404,18 @@ impl Broker {
 
     /// Runs `agent-vaultd` with `args`, as the person does in a terminal, with `stdin` as input.
     pub async fn run(&self, args: &[&str], stdin: &str) -> Run {
+        self.run_with(&[], args, stdin).await
+    }
+
+    /// `run` with more settings in the environment. A command that does not end in 20 seconds
+    /// is stopped, and counts as failed.
+    pub async fn run_with(&self, env: &[(&str, &str)], args: &[&str], stdin: &str) -> Run {
         use tokio::io::AsyncWriteExt as _;
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-vaultd"))
             .env_clear()
-            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .envs(self.env.iter().map(|(name, value)| (name.as_str(), value.as_str())))
+            .envs(env.iter().copied())
+            .kill_on_drop(true)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -410,7 +423,10 @@ impl Broker {
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(stdin.as_bytes()).await.unwrap();
-        let output = child.wait_with_output().await.unwrap();
+        let Ok(output) = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await else {
+            return Run { success: false, stdout: String::new(), stderr: "The command did not end.".into() };
+        };
+        let output = output.unwrap();
         Run {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

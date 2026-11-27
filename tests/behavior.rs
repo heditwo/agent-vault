@@ -675,3 +675,32 @@ async fn a_wrong_master_password_at_the_cloud_is_called_a_wrong_password() {
     assert!(!run.success && run.stderr.contains("Username or password is incorrect"), "{}", run.stderr);
     assert_eq!(*cloud.emails_sent.lock().unwrap(), 0, "a wrong password gets no email");
 }
+
+#[tokio::test]
+async fn a_second_broker_that_cannot_start_does_not_break_the_one_that_runs() {
+    let broker = Broker::start().await;
+
+    // The same command as the service runs, with the same settings: the port is taken.
+    let second = broker.run(&[], "").await;
+
+    assert!(!second.success, "a second broker on the same port must stop");
+    assert!(second.stderr.contains("Cannot listen on 127.0.0.1"), "{}", second.stderr);
+    let status = broker.run(&["status"], "").await;
+    assert!(status.success, "the commands of the running broker stopped working: {}", status.stderr);
+    assert!(status.stdout.contains("The vault is unlocked"), "{}", status.stdout);
+    assert_eq!(broker.health().await["state"], "unlocked");
+}
+
+#[tokio::test]
+async fn a_second_broker_on_another_port_does_not_take_the_files_of_the_one_that_runs() {
+    let broker = Broker::start().await;
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+
+    // The port is free, so only the control socket shows that a broker already uses these files.
+    let second = broker.run_with(&[("AGENT_VAULT_PORT", &free)], &[], "").await;
+
+    assert!(!second.success, "a second broker on the same files must stop: {}", second.stderr);
+    assert!(second.stderr.contains("another broker uses this socket"), "{}", second.stderr);
+    let status = broker.run(&["status"], "").await;
+    assert!(status.success && status.stdout.contains("The vault is unlocked"), "{} {}", status.stdout, status.stderr);
+}

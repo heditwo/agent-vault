@@ -74,6 +74,12 @@ async fn broker() {
     files::create_private_dir(&config.data_dir)
         .and_then(|()| files::make_private_dir(&config.data_dir))
         .unwrap_or_else(|e| fail(format!("Cannot use {}: {e}", config.data_dir.display())));
+    // The port first: it is free only when no other broker runs with these settings. A broker
+    // that cannot start must change nothing that the running broker uses.
+    let port = config.port;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap_or_else(|e| fail(format!("Cannot listen on 127.0.0.1:{port}: {e}")));
     let app = Arc::new(App::new(config).unwrap_or_else(|e| fail(format!("Cannot start device approvals: {e}"))));
     if !app.hark.has_token() {
         log::event(json!({
@@ -111,10 +117,6 @@ async fn broker() {
 
     let stop = CancellationToken::new();
     let router = http::router(app.clone(), &stop);
-    let port = app.config.port;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap_or_else(|e| fail(format!("Cannot listen on 127.0.0.1:{port}: {e}")));
     log::event(json!({ "event": "listening", "port": port, "grant_seconds": app.config.grant.as_secs() }));
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
