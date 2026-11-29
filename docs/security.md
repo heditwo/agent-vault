@@ -15,9 +15,10 @@ The vault:
 
 Approvals:
 
-- Only a person can answer a Hark prompt. On a desktop, only a paired device can approve. The HTTP API and the MCP tools have no way to approve.
+- Only a paired device can approve: the iPhone app or the desktop app. The HTTP API and the MCP tools have no way to approve.
+- The iPhone app asks for Face ID before each approval. The broker does not check this.
 - An approval is for one agent session, one site and one vault item. It lasts 15 minutes for a login or an identity, and one use for a card.
-- A password change can be confirmed only by the session that started it.
+- A password change or a TOTP key can be confirmed only by the session that started it.
 - The broker does not accept requests from web pages (`Origin` header) or requests with a foreign `Host` header.
 
 What the broker gives:
@@ -34,6 +35,8 @@ Prompts:
 - Text from an agent cannot hold line breaks or control characters.
 - A card shows only its last 4 digits.
 - If a login has a one-time code, the prompt says so: the approval also covers the code.
+- A TOTP key that replaces a saved key has its own prompt title. The old key stays in the pending file until the change is saved.
+- `one_time_code` needs no approval, because it uses only the key that the agent sends. It does not read the vault.
 
 ## What it does not protect
 
@@ -45,8 +48,7 @@ The broker's files and program belong to you, so every program that runs as you 
 - Read the Bitwarden refresh token in `session.json`, and with it change or delete vault items. It cannot read them.
 - Guess your master password with no limit. `session.json` has the vault key, encrypted with a key that the master password gives. An agent can copy the file and try passwords on its own. A long master password that is not a known phrase is the only protection.
 - Start the broker again to remove the limit on wrong passwords.
-- Read the Hark token and send prompts to your phone. It cannot answer them.
-- Replace the Hark token with the token of another Hark account. The prompts then go to that account's phone, and that person can approve.
+- Edit `devices.json` to point a phone's push address to another phone. The prompts then show on that phone, but only a paired device's key can answer them.
 - Read the GitHub token, and with it read the private repository.
 
 Such an agent can also read your SSH keys, your cloud credentials and your browser profiles, with or without agent-vault.
@@ -74,4 +76,5 @@ The Windows build keeps the compiled dependencies in a cache. A build on `main` 
 - The session ID comes from the agent. It keeps different sessions apart, but a hostile local process can send the ID of another session. Through the HTTP API, all requests share one scope.
 - Cards and identities have no saved website. The broker cannot make sure that the agent uses the card on the site that it names.
 - After the agent has the password, the agent controls where it goes.
-- Agents that run as you can read the Hark token and the GitHub token. Give the GitHub token one repository and Contents: Read-only. The Hark token from `agent-vault hark-token` has only `notifications:send`, `interactions:create` and `interactions:read`.
+- Agents that run as you can read the GitHub token. Give it one repository and Contents: Read-only.
+- The push relay ([relay/README.md](../relay/README.md)) sees each phone's push token, the broker's IP address and the time of each request. The broker encrypts each request for the phone's own key, so the relay and Apple do not see the site, the item or the reason.

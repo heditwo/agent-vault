@@ -6,11 +6,11 @@
 //! | --- | --- | --- |
 //! | Data directory | `AGENT_VAULT_DATA_DIR` | `$XDG_STATE_HOME/agent-vault`, else `~/.local/state/agent-vault` |
 //! | Pending changes | `AGENT_VAULT_STATE_DIR` | `<data>/pending` |
-//! | Hark token | `AGENT_VAULT_HARK_TOKEN_FILE` | `$XDG_CONFIG_HOME/agent-vault/hark-token`, else `~/.config/agent-vault/hark-token` |
 //! | Control socket | `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock`, else `<data>/control.sock` |
 //! | GitHub token | `AGENT_VAULT_GITHUB_TOKEN_FILE` | `$XDG_CONFIG_HOME/agent-vault/github-token`, else `~/.config/agent-vault/github-token` |
 //! | GitHub repository | `AGENT_VAULT_GITHUB_REPO` | `heditwo/agent-vault` |
 //! | GitHub API | `AGENT_VAULT_GITHUB_API` | `https://api.github.com` |
+//! | Push relay | `AGENT_VAULT_RELAY` | The relay of the published iPhone app. `off` sends no pushes. |
 //!
 //! # What the files give to a program that runs as you
 //!
@@ -39,7 +39,6 @@
 //! | `vault-cache.json` | The encrypted items. Names, usernames, URLs, passwords and notes are encrypted. Item IDs, types, organization IDs, URI match types and the re-prompt flag are not. | The broker reads this file at start, and a sync replaces it. Each value is encrypted alone, so a program can move encrypted values from one item to another: a prompt can then show "GitHub" and release the password of another item that has no key of its own. A program can also remove items, or clear the re-prompt flag (see below). It cannot make new values: that needs the vault key. |
 //! | `pending/*.json` | The site, item name, username, status and time of each password change that was not saved. The passwords and notes are encrypted with the vault key. | A program can delete a change, and with it the only copy of a new password. |
 //! | `history.jsonl` | The prompts of the finished requests: sites, item names, reasons, who answered. Never a secret. | A false history, for the person and for the paired apps. |
-//! | `hark-token` (in the config directory) | A program can send prompts and notifications as the broker. It cannot answer a prompt: only a person on the phone can. | The broker reads the token at start. A token of another Hark account sends the prompts after the next start to the phones of that account. Who has that phone approves the requests. |
 //! | `github-token` (in the config directory) | A program can read the private repository: the code, its history, and the releases. The token needs only Contents: Read-only for one repository. | The broker reads the file at each check. A token that cannot read the releases stops the updates, with one log line for each check. The repository is a setting, not in the file, so the file alone cannot send the broker to other builds. |
 //! | `control.sock` | — | A program can see the state and the paired device names, lock, sync, remove the approvals, get the newest desktop build, list and delete pending changes, remove devices, and try master passwords. After five wrong passwords it must wait, but a restart of the broker clears that count. `pending show` and `device add` need the master password in the request. |
 //! | The HTTP port | — | Any local program can ask for a secret. A person approves each one. |
@@ -74,11 +73,11 @@ pub struct Config {
     pub wait: Duration,
     /// How long a password change waits for confirm or cancel.
     pub write_timeout: Duration,
-    pub hark_api: String,
-    pub hark_token_file: PathBuf,
     /// The repository whose releases have the desktop builds, as `owner/name`.
     pub github_repo: String,
     pub github_api: String,
+    /// The push relay for the iPhone app. `None` sends no pushes.
+    pub relay: Option<String>,
     pub github_token_file: PathBuf,
     pub data_dir: PathBuf,
     pub pending_dir: PathBuf,
@@ -86,7 +85,10 @@ pub struct Config {
     pub control_socket: PathBuf,
 }
 
-const NO_HOME: &str = "Cannot find the home directory: HOME is not set. Set HOME, or set AGENT_VAULT_DATA_DIR and AGENT_VAULT_HARK_TOKEN_FILE.";
+/// The relay for the published app build. Its owner sees only push tokens and encrypted blobs.
+const DEFAULT_RELAY: &str = "https://agent-vault-relay.itshediog.workers.dev";
+
+const NO_HOME: &str = "Cannot find the home directory: HOME is not set. Set HOME, or set AGENT_VAULT_DATA_DIR and AGENT_VAULT_GITHUB_TOKEN_FILE.";
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
@@ -123,10 +125,13 @@ impl Config {
             prompt: seconds("AGENT_VAULT_PROMPT_SECONDS", 180),
             wait: seconds("AGENT_VAULT_WAIT_SECONDS", 45),
             write_timeout: seconds("AGENT_VAULT_WRITE_SECONDS", 1800),
-            hark_api: var("AGENT_VAULT_HARK_API").unwrap_or_else(|| "https://hark.fyi/api/agent".to_owned()),
-            hark_token_file: path("AGENT_VAULT_HARK_TOKEN_FILE", &|| config_file("hark-token"))?,
             github_repo: var("AGENT_VAULT_GITHUB_REPO").unwrap_or_else(|| "heditwo/agent-vault".to_owned()),
             github_api: var("AGENT_VAULT_GITHUB_API").unwrap_or_else(|| "https://api.github.com".to_owned()),
+            relay: match var("AGENT_VAULT_RELAY").as_deref() {
+                Some("off") => None,
+                Some(url) => Some(url.to_owned()),
+                None => Some(DEFAULT_RELAY.to_owned()),
+            },
             github_token_file: path("AGENT_VAULT_GITHUB_TOKEN_FILE", &|| config_file("github-token"))?,
             pending_dir: path("AGENT_VAULT_STATE_DIR", &|| Ok(data_dir.join("pending")))?,
             control_socket: path("AGENT_VAULT_CONTROL_SOCKET", &|| runtime("control.sock"))?,
@@ -154,7 +159,6 @@ mod tests {
         let config = config(&[("HOME", "/home/me")]).unwrap();
         assert_eq!(config.data_dir, Path::new("/home/me/.local/state/agent-vault"));
         assert_eq!(config.pending_dir, Path::new("/home/me/.local/state/agent-vault/pending"));
-        assert_eq!(config.hark_token_file, Path::new("/home/me/.config/agent-vault/hark-token"));
         assert_eq!(config.github_token_file, Path::new("/home/me/.config/agent-vault/github-token"));
         assert_eq!(
             (config.github_repo.as_str(), config.github_api.as_str()),
@@ -175,7 +179,6 @@ mod tests {
         .unwrap();
         assert_eq!(config.data_dir, Path::new("/state/agent-vault"));
         assert_eq!(config.pending_dir, Path::new("/state/agent-vault/pending"));
-        assert_eq!(config.hark_token_file, Path::new("/config/agent-vault/hark-token"));
         assert_eq!(config.github_token_file, Path::new("/config/agent-vault/github-token"));
         assert_eq!(config.control_socket, Path::new("/run/user/1000/agent-vault/control.sock"));
     }
@@ -190,7 +193,6 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(config.data_dir, Path::new("/home/me/.local/state/agent-vault"));
-        assert_eq!(config.hark_token_file, Path::new("/home/me/.config/agent-vault/hark-token"));
         assert_eq!(config.port, 8787);
     }
 
@@ -206,7 +208,6 @@ mod tests {
         let config = config(&[
             ("AGENT_VAULT_DATA_DIR", "/var/lib/agent-vault"),
             ("AGENT_VAULT_STATE_DIR", "/var/lib/agent-vault/changes"),
-            ("AGENT_VAULT_HARK_TOKEN_FILE", "/etc/agent-vault/hark-token"),
             ("AGENT_VAULT_CONTROL_SOCKET", "/run/agent-vault/control.sock"),
             ("AGENT_VAULT_GITHUB_TOKEN_FILE", "/etc/agent-vault/github-token"),
             ("AGENT_VAULT_GITHUB_REPO", "someone/fork"),
@@ -217,7 +218,6 @@ mod tests {
         assert_eq!(config.github_token_file, Path::new("/etc/agent-vault/github-token"));
         assert_eq!((config.github_repo.as_str(), config.github_api.as_str()), ("someone/fork", "http://127.0.0.1:9"));
         assert_eq!(config.pending_dir, Path::new("/var/lib/agent-vault/changes"));
-        assert_eq!(config.hark_token_file, Path::new("/etc/agent-vault/hark-token"));
         assert_eq!(config.control_socket, Path::new("/run/agent-vault/control.sock"));
         assert_eq!(config.port, 9000);
     }

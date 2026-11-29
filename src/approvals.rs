@@ -9,16 +9,15 @@ use std::{
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
-use crate::{app::App, files, hark::PhoneAnswer, log, prompt::Shown, reply::Reply};
+use crate::{app::App, files, log, prompt::Shown, reply::Reply};
 
 /// A single-use approval must wait a little: the agent may be in its 202 retry loop when the
 /// person approves.
 const CLAIM_WINDOW: Duration = Duration::from_secs(120);
 
 const APPROVED: &str = "approved";
-const DENIED: &str = "denied";
 const EXPIRED: &str = "expired";
 
 /// Who asks. Approvals of one scope are not valid for another.
@@ -73,7 +72,7 @@ pub enum Approval {
     AlreadyUsed,
     /// Denied, expired, or not delivered: the status that the history shows.
     Refused(String),
-    /// The broker has no Hark token and no paired device, so no person can see the prompt.
+    /// No device is paired, so no person can see the prompt.
     NobodyToAsk,
 }
 
@@ -96,13 +95,13 @@ impl Approval {
             )),
             Approval::NobodyToAsk => Err(Reply::error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Nobody can approve this request: the broker has no Hark token and no paired device. Ask the user to run 'agent-vault hark-token' and restart the broker.",
+                "Nobody can approve this request: no device is paired. Ask the user to pair the iPhone app or the desktop app with 'agent-vault device add'.",
             )),
         }
     }
 }
 
-/// The final status of a prompt and who gave it (`phone`, a device name, or empty).
+/// The final status of a prompt and the name of the device that gave it, or empty.
 pub type Answer = (String, String);
 
 struct Grant {
@@ -153,7 +152,7 @@ impl Approvals {
 /// opens one, and waits for the answer for at most the configured request time.
 pub async fn request(app: &Arc<App>, subject: Subject, ask: Ask) -> Approval {
     // Without this, the prompt waits for its full time and then expires.
-    let nobody_to_ask = !app.hark.has_token() && app.devices.paired().is_empty();
+    let nobody_to_ask = app.devices.paired().is_empty();
     let mut answered = {
         let mut state = app.approvals.state.lock().unwrap();
         if state.take(&subject) {
@@ -161,7 +160,7 @@ pub async fn request(app: &Arc<App>, subject: Subject, ask: Ask) -> Approval {
             return Approval::Granted;
         }
         if nobody_to_ask {
-            log::event(json!({ "event": "nobody_to_ask", "hint": "Run 'agent-vault hark-token'." }));
+            log::event(json!({ "event": "nobody_to_ask", "hint": "Run 'agent-vault device add'." }));
             return Approval::NobodyToAsk;
         }
         match state.open.get(&subject).cloned() {
@@ -208,56 +207,16 @@ async fn run_prompt(app: Arc<App>, subject: Subject, answered: watch::Sender<Opt
     answered.send_replace(Some(status));
 }
 
-/// Waits for a paired desktop. Never completes without an answer, so it is safe to wait on it
-/// again after the request closed on the desktop side.
-async fn desktop_answer(waiting: &mut Option<oneshot::Receiver<Answer>>) -> Answer {
-    if let Some(receiver) = waiting.as_mut() {
-        if let Ok(answer) = receiver.await {
-            return answer;
-        }
-        *waiting = None;
-    }
-    std::future::pending().await
-}
-
-/// Sends the prompt to the phone and to the paired desktops. The first answer wins, and the
-/// prompt closes on the other side.
+/// Sends the prompt to the paired devices: the iPhone app gets it as a push, the desktop app
+/// in its list. The first answer wins.
 async fn ask_person(app: &App, ask: &Ask) -> Answer {
     let wait = app.config.prompt;
-    let deadline = tokio::time::Instant::now() + wait;
     let item = files::random_id();
-    let mut on_desktop = Some(app.devices.open(&item, &ask.title, &ask.shown, wait));
-    let interaction = Mutex::new(None);
-    let on_phone = app.hark.ask(&ask.title, &ask.shown.line, wait, &interaction);
-    tokio::pin!(on_phone);
-
-    let answer = tokio::select! {
-        phone = &mut on_phone => match phone {
-            Ok(PhoneAnswer::Status(status)) => {
-                let by = if matches!(status.as_str(), APPROVED | DENIED) { "phone" } else { "" };
-                (status, by.to_owned())
-            }
-            not_on_phone => {
-                if let Err(message) = not_on_phone {
-                    let mut line = ask.log.clone();
-                    line["event"] = "hark_error".into();
-                    line["error"] = message.into();
-                    log::event(line);
-                }
-                // Hark failed or no phone has the prompt. A paired desktop can still answer.
-                tokio::time::timeout_at(deadline, desktop_answer(&mut on_desktop))
-                    .await
-                    .unwrap_or_else(|_| (EXPIRED.to_owned(), String::new()))
-            }
-        },
-        answer = desktop_answer(&mut on_desktop) => {
-            let interaction = interaction.lock().unwrap().clone();
-            if let Some(interaction) = interaction {
-                app.hark.cancel(&interaction).await;
-            }
-            answer
-        }
+    let answer = app.devices.open(&item, &ask.title, &ask.shown, wait);
+    let answer = match tokio::time::timeout(wait, answer).await {
+        Ok(Ok(answer)) => answer,
+        _ => (EXPIRED.to_owned(), String::new()),
     };
-    app.devices.close(&item);
+    app.devices.close(&item, &answer.0, &answer.1);
     answer
 }

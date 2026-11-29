@@ -10,9 +10,10 @@ pub mod updates;
 use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
 use iroh::EndpointId;
+use serde_json::json;
 use tokio::sync::{oneshot, watch};
 
-use crate::{approvals::Answer, prompt::Shown};
+use crate::{approvals::Answer, log, prompt::Shown, push::Push};
 
 pub use paired::PairedInfo;
 pub use server::serve;
@@ -25,30 +26,46 @@ pub struct Devices {
     version: watch::Sender<u64>,
     /// The broker's own iroh key, which each ticket names. Set when the server is bound.
     endpoint: OnceLock<EndpointId>,
+    push: Push,
 }
 
 impl Devices {
-    pub fn new(data_dir: PathBuf) -> Result<Self, String> {
+    pub fn new(data_dir: PathBuf, push: Push) -> Result<Self, String> {
         Ok(Devices {
             open: open_requests::OpenRequests::default(),
             paired: paired::PairedDevices::load(data_dir.join("devices.json")),
             passkeys: passkeys::Passkeys::new()?,
             version: watch::Sender::new(1),
             endpoint: OnceLock::new(),
+            push,
         })
     }
 
-    /// Shows a request on the paired desktops. The receiver gets the first answer.
+    /// Shows a request on the paired devices, and sends it to the phones that gave a push
+    /// address. The receiver gets the first answer.
     pub fn open(&self, id: &str, title: &str, shown: &Shown, expires_in: Duration) -> oneshot::Receiver<Answer> {
         let answer = self.open.insert(id, title, shown, expires_in);
         self.announce();
+        self.push.opened(id, title, &shown.parts, expires_in, self.phones());
         answer
     }
 
-    pub fn close(&self, id: &str) {
+    /// Tells the person something on each phone that gave a push address.
+    pub fn notify(&self, text: &str) {
+        log::event(json!({ "event": "notice", "text": text }));
+        self.push.notice(text, self.phones());
+    }
+
+    fn phones(&self) -> Vec<agent_vault_protocol::PushRegistration> {
+        self.paired.all().into_iter().filter_map(|device| device.push).collect()
+    }
+
+    /// Closes a request with its answer, also on the phones' Live Activities.
+    pub fn close(&self, id: &str, status: &str, by: &str) {
         if self.open.remove(id) {
             self.announce();
         }
+        self.push.closed(id, status, by);
     }
 
     pub fn paired(&self) -> Vec<PairedInfo> {

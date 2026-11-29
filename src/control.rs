@@ -97,7 +97,6 @@ async fn state(app: &App) -> Reply {
         "server": server,
         "email": email,
         "login_refused": app.vault.login_refused(),
-        "hark": app.hark.has_token(),
         "github": app.github.has_token(),
         "devices": app.devices.paired().into_iter().map(|device| device.name).collect::<Vec<_>>(),
     }))
@@ -212,13 +211,6 @@ async fn desktop_update(app: &App) -> Reply {
     }
 }
 
-/// Makes the broker use the Hark token that `agent-vault hark-token` saved, without a restart.
-async fn reload_hark(app: &App) -> Reply {
-    let loaded = app.hark.reload();
-    log::event(json!({ "event": "hark_token_loaded", "token": loaded }));
-    state(app).await
-}
-
 async fn show_pending(app: &App, body: &Bytes) -> Result<Reply, Reply> {
     let request: ShowRequest = parse(body, "Send 'id' and 'password'.")?;
     if app.vault.state().await != VaultState::Unlocked {
@@ -323,7 +315,6 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
         .route("/sync", post(|State(app): State<Arc<App>>| async move { sync(&app).await }))
         .route("/revoke", post(|State(app): State<Arc<App>>| async move { http::revoke_all(&app) }))
         .route("/desktop-update", post(|State(app): State<Arc<App>>| async move { desktop_update(&app).await }))
-        .route("/hark", post(|State(app): State<Arc<App>>| async move { reload_hark(&app).await }))
         .route("/pending", get(|State(app): State<Arc<App>>| async move { Reply::ok(app.writes.list().into()) }))
         .route(
             "/pending/show",

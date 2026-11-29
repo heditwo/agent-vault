@@ -61,6 +61,7 @@ impl Words {
             "identity" => format!("Identity for {host}"),
             "change" => format!("Change the password for {host}"),
             "create" => format!("Save a new login for {host}"),
+            "totp" => format!("Save a TOTP key for {host}"),
             _ => format!("{title}: {host}"),
         };
         Words {
@@ -115,6 +116,7 @@ mod tests {
         assert_eq!(title("identity"), "Identity for github.com");
         assert_eq!(title("change"), "Change the password for github.com");
         assert_eq!(title("create"), "Save a new login for github.com");
+        assert_eq!(title("totp"), "Save a TOTP key for github.com");
         assert_eq!(title("a kind from a newer broker"), "Agent wants a password: github.com");
     }
 

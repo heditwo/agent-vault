@@ -59,6 +59,28 @@ pub enum Request {
     /// Removes the device that sends it from the paired devices: `{}`. A broker older than this
     /// request answers "The request is not valid.".
     Unpair,
+    /// Where the broker sends push notifications for this device, through the push relay: `{}`.
+    /// A new registration replaces the old one.
+    RegisterPush { push: PushRegistration },
+    /// The token of a Live Activity that the device shows for the open request `id`, so the
+    /// broker can show the answer on it and end it: `{}`.
+    RegisterActivity { id: String, token: String },
+}
+
+/// How the broker reaches a phone through the push relay. The relay sees the tokens and an
+/// encrypted blob. Only the phone has the private key for `public_key`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PushRegistration {
+    /// `sandbox` for a development build, `production` for TestFlight and the App Store.
+    pub environment: String,
+    /// The phone's X25519 public key, base64.
+    pub public_key: String,
+    /// The APNs token for notifications, hexadecimal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// The APNs token that starts a Live Activity, hexadecimal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_token: Option<String>,
 }
 
 /// A master password. `Debug` does not show it, so a log line that prints a [Request] cannot

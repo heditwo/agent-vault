@@ -1,5 +1,5 @@
 //! `agent-vaultd`: a broker between AI agents and a Bitwarden vault. An agent asks for a secret,
-//! the person approves or denies on the phone or a paired desktop, and only then does the
+//! the person approves or denies on a paired iPhone or desktop, and only then does the
 //! broker give the secret.
 //!
 //! | Module | Contents |
@@ -7,24 +7,25 @@
 //! | `http`, `mcp` | The ways in for programs: the HTTP API and the MCP tools. |
 //! | `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
 //! | `approvals`, `prompt` | Who may get what, and the text the person decides from. |
-//! | `vault`, `hark`, `devices`, `github` | The outside: the Bitwarden vault, the phone, the paired desktops, the desktop builds on GitHub. |
+//! | `vault`, `devices`, `push`, `github` | The outside: the Bitwarden vault, the paired devices, the iPhone's pushes, the desktop builds on GitHub. |
 //! | `control`, `cli` | The person's way in: the control socket and the subcommands that use it. |
 //! | `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
 mod app;
 mod approvals;
 mod cli;
+mod codes;
 mod config;
 mod control;
 mod devices;
 mod files;
 mod github;
-mod hark;
 mod history;
 mod http;
 mod log;
 mod mcp;
 mod prompt;
+mod push;
 mod reply;
 mod secrets;
 mod site;
@@ -81,13 +82,6 @@ async fn broker() {
         .await
         .unwrap_or_else(|e| fail(format!("Cannot listen on 127.0.0.1:{port}: {e}")));
     let app = Arc::new(App::new(config).unwrap_or_else(|e| fail(format!("Cannot start device approvals: {e}"))));
-    if !app.hark.has_token() {
-        log::event(json!({
-            "event": "no_hark_token",
-            "file": app.config.hark_token_file.display().to_string(),
-            "hint": "Only paired devices can approve. Run 'agent-vault hark-token'.",
-        }));
-    }
     if !app.github.has_token() {
         log::event(json!({
             "event": "no_github_token",
@@ -112,8 +106,6 @@ async fn broker() {
     tokio::spawn(vault::sync_loop(app.clone()));
     tokio::spawn(vault::announce_changes(app.clone()));
     tokio::spawn(github::check_loop(app.clone()));
-    let token_watch = app.clone();
-    tokio::spawn(async move { token_watch.hark.watch_token().await });
 
     let stop = CancellationToken::new();
     let router = http::router(app.clone(), &stop);

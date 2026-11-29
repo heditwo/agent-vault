@@ -173,7 +173,43 @@ async fn handle(app: &App, device: EndpointId, request: Request) -> Outcome {
             devices.unpair(device).await?;
             done(json!({}))
         }
+        Request::RegisterPush { push } => {
+            let paired = paired_device(devices, device)?;
+            check_push(&push)?;
+            devices.paired.set_push(device, push.clone()).await?;
+            let kinds = [push.token.as_ref().map(|_| "alert"), push.start_token.as_ref().map(|_| "live_activity")];
+            log::event(
+                json!({ "event": "push_registered", "device": paired.name, "environment": push.environment, "kinds": kinds.iter().flatten().collect::<Vec<_>>() }),
+            );
+            done(json!({}))
+        }
+        Request::RegisterActivity { id, token } => {
+            let paired = paired_device(devices, device)?;
+            let push = paired.push.ok_or("Register the push address first.")?;
+            if !is_token(&token) {
+                return Err("The Live Activity token is not valid.".into());
+            }
+            devices.push.activity(&id, push, token);
+            done(json!({}))
+        }
     }
+}
+
+fn is_token(token: &str) -> bool {
+    (64..=200).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn check_push(push: &agent_vault_protocol::PushRegistration) -> Result<(), String> {
+    if !matches!(push.environment.as_str(), "sandbox" | "production") {
+        return Err("The push environment is sandbox or production.".into());
+    }
+    if crate::push::public_key(&push.public_key).is_none() {
+        return Err("The push key is not 32 bytes of base64.".into());
+    }
+    if [&push.token, &push.start_token].into_iter().flatten().any(|token| !is_token(token)) {
+        return Err("A push token is not valid.".into());
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

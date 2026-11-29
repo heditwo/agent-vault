@@ -144,7 +144,7 @@ uninstall() {
   run systemctl --user daemon-reload
   echo "Removed the service, agent-vaultd and agent-vault."
   echo "Your data stays: the vault account, history, devices and pending changes in $state_home/agent-vault,"
-  echo "and the Hark and GitHub tokens in $config_home/agent-vault. To delete them:"
+  echo "and the GitHub token in $config_home/agent-vault. To delete them:"
   echo "  rm -rf $(printf '%q' "$state_home/agent-vault") $(printf '%q' "$config_home/agent-vault")"
 }
 
@@ -154,7 +154,7 @@ next_steps() { # state before, state now
     logged_out)
       echo "The broker runs. Next steps:"
       echo "  agent-vault login               # bitwarden.com; add the URL of a server of your own"
-      echo "  agent-vault hark-token          # approvals on your iPhone"
+      echo "  agent-vault device add iPhone   # pair the iPhone app (or a PC) that approves"
       echo "Then add the MCP server to OpenCode, in ~/.config/opencode/opencode.json:"
       echo '  "mcp": { "servers": { "vault": { "type": "remote", "url": "http://127.0.0.1:8787/mcp", "oauth": false, "codemode": true } } }'
       ;;

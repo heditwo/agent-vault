@@ -16,13 +16,13 @@ fn github() -> Value {
 
 /// Starts a request that stays open on the phone, so a desktop can answer it.
 async fn open_request(broker: &Broker) -> tokio::task::JoinHandle<(u16, Value)> {
-    broker.hark.set_phone(Phone::Waits);
+    broker.phone.set_phone(Phone::Waits);
     let (url, body) = (broker.url("/secret"), github());
     let agent = tokio::spawn(async move {
         let response = reqwest::Client::new().post(url).json(&body).send().await.unwrap();
         (response.status().as_u16(), response.json().await.unwrap())
     });
-    broker.hark.wait_for_prompts(1).await;
+    broker.phone.wait_for_prompts(1).await;
     agent
 }
 
@@ -55,7 +55,7 @@ async fn a_device_that_is_not_paired_gets_nothing() {
     assert!(stranger.pair("a-token-that-nobody-issued-0123456789").await.is_err(), "no ticket, no pairing");
     assert!(stranger.pair("").await.is_err());
 
-    broker.hark.answer("denied");
+    broker.phone.answer("denied");
     assert_eq!(agent.await.unwrap().0, 403);
 }
 
@@ -76,7 +76,7 @@ async fn a_paired_device_approves_and_the_phone_prompt_closes() {
 
     let (status, body) = agent.await.unwrap();
     assert_eq!((status, &body["password"]), (200, &json!("github-password")));
-    assert_eq!(broker.hark.last_prompt().status, "cancelled", "the phone no longer shows the prompt");
+    broker.phone.wait_for_closed().await;
     let history = broker.history();
     assert_eq!((&history[0]["status"], &history[0]["by"]), (&json!("approved"), &json!("Windows PC")));
     assert!(desktop.call(Request::Approve { id: item.id }).await.is_err(), "a request is answered one time");
@@ -86,7 +86,7 @@ async fn a_paired_device_approves_and_the_phone_prompt_closes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ticket_pairs_one_device_only() {
-    let broker = Broker::start().await;
+    let broker = Broker::start_with_options(Options { phone: false, ..Options::default() }).await;
     let token = broker.add_ticket("Windows PC");
     let (first, second) = (broker.desktop().await, broker.desktop().await);
 
@@ -114,7 +114,7 @@ async fn a_removed_device_loses_access_at_once() {
 
     assert!(desktop.call(Request::Approve { id: item.id }).await.is_err_and(|error| error.contains("not paired")));
     assert!(desktop.open_requests().await.is_err());
-    broker.hark.answer("denied");
+    broker.phone.answer("denied");
     assert_eq!(agent.await.unwrap().0, 403);
 }
 
@@ -162,13 +162,15 @@ async fn a_device_that_is_removed_during_a_long_poll_gets_no_list() {
     let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut poll).await;
     assert!(early.is_err(), "the long poll waits while nothing changes");
 
-    std::fs::write(broker.dir.join("devices.json"), "[]").unwrap();
+    let devices: Vec<Value> = serde_json::from_str(&broker.read("devices.json")).unwrap();
+    let others: Vec<&Value> = devices.iter().filter(|device| device["name"] != "Windows PC").collect();
+    std::fs::write(broker.dir.join("devices.json"), serde_json::to_string(&others).unwrap()).unwrap();
     // A new request ends the wait.
     let agent = open_request(&broker).await;
     let polled = poll.await;
 
     assert!(polled.is_err_and(|error| error.contains("not paired")), "the removed device got the open requests");
-    broker.hark.answer("denied");
+    broker.phone.answer("denied");
     assert_eq!(agent.await.unwrap().0, 403);
 }
 
@@ -326,7 +328,7 @@ async fn a_lock_and_an_unlock_from_the_terminal_reach_the_devices_at_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ticket_from_device_add_pairs_a_desktop_and_the_person_sees_each_paired_device() {
-    let mut broker = Broker::start().await;
+    let mut broker = Broker::start_with_options(Options { phone: false, ..Options::default() }).await;
     let added =
         broker.run(&["device", "add", "Laptop", "--password-stdin"], &format!("{}\n", broker.account.password)).await;
     assert!(added.success, "{}", added.stderr);
@@ -353,8 +355,8 @@ async fn a_ticket_from_device_add_pairs_a_desktop_and_the_person_sees_each_paire
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn without_a_hark_token_a_paired_device_still_approves() {
-    let broker = Broker::start_with_options(Options { hark_token: false, ..Options::default() }).await;
+async fn a_desktop_alone_approves() {
+    let broker = Broker::start_with_options(Options { phone: false, ..Options::default() }).await;
     let desktop = broker.desktop().await;
     desktop.pair(&broker.add_ticket("Windows PC")).await.unwrap();
 
@@ -370,6 +372,50 @@ async fn without_a_hark_token_a_paired_device_still_approves() {
 
     let (status, body) = agent.await.unwrap();
     assert_eq!((status, &body["password"]), (200, &json!("github-password")), "{body}");
-    assert!(broker.hark.prompts().is_empty(), "nothing went to Hark");
-    assert!(broker.events("hark_error").is_empty());
+    assert!(broker.phone.pushes.lock().unwrap().is_empty(), "no phone, no push");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_gets_each_request_as_one_push_that_only_it_can_read() {
+    use common::phone::{open, public_key};
+    let broker = Broker::start_with_options(Options { phone: false, ..Options::default() }).await;
+    let phone = broker.desktop().await;
+    phone.pair(&broker.add_ticket("iPhone")).await.unwrap();
+    let secret = [9u8; 32];
+    let push = agent_vault_protocol::PushRegistration {
+        environment: "sandbox".into(),
+        public_key: rbw::base64::encode(public_key(secret)),
+        token: Some("ab".repeat(32)),
+        start_token: Some("cd".repeat(32)),
+    };
+    let mut bad = push.clone();
+    bad.public_key = "short".into();
+    assert!(phone.call(Request::RegisterPush { push: bad }).await.is_err());
+    phone.call(Request::RegisterPush { push }).await.expect("the phone registers");
+
+    let agent = {
+        let (url, body) = (broker.url("/secret"), github());
+        tokio::spawn(async move {
+            let response = reqwest::Client::new().post(url).json(&body).send().await.unwrap();
+            response.status().as_u16()
+        })
+    };
+    let pushes = broker.phone.wait_for_pushes(1).await;
+    assert_eq!(pushes.len(), 1, "a Live Activity and no notification that repeats it: {pushes:?}");
+    let start = &pushes[0];
+    assert_eq!((&start["token"], &start["event"]), (&json!("cd".repeat(32)), &json!("start")));
+    let text = start.to_string();
+    assert!(!text.contains("github.com") && !text.contains("Sign in"), "the relay sees no request details");
+    let message = open(secret, start["data"].as_str().unwrap());
+    assert_eq!((&message["parts"]["host"], &message["status"]), (&json!("github.com"), &json!("open")));
+    let id = message["id"].as_str().unwrap().to_owned();
+
+    phone.call(Request::RegisterActivity { id: id.clone(), token: "ef".repeat(32) }).await.unwrap();
+    phone.call(Request::Deny { id }).await.unwrap();
+    assert_eq!(agent.await.unwrap(), 403);
+    let pushes = broker.phone.wait_for_pushes(2).await;
+    let end = pushes.iter().find(|p| p["event"] == "end").expect("the Live Activity ends");
+    assert_eq!(end["token"], "ef".repeat(32));
+    let message = open(secret, end["data"].as_str().unwrap());
+    assert_eq!((&message["status"], &message["by"]), (&json!("denied"), &json!("iPhone")));
 }

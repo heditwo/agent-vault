@@ -79,7 +79,7 @@ async fn a_new_person_logs_in_and_unlocks_with_the_installed_files() {
     };
 
     let fresh = health().await;
-    assert_eq!((&fresh["state"], &fresh["hark"]), (&"logged_out".into(), &false.into()), "{fresh}");
+    assert_eq!(fresh["state"], "logged_out", "{fresh}");
     let (_, status) = installed.script(&["status"], "");
     assert!(status.contains("agent-vault login"), "the status says what to do next: {status}");
 
@@ -103,11 +103,7 @@ async fn a_new_person_logs_in_and_unlocks_with_the_installed_files() {
     let (ok, said) = installed.script(&["unlock", "--password-stdin"], &format!("{}\n", account.password));
     assert!(ok, "{said}");
 
-    // `--paste` reads the token at the terminal. Without a terminal, it reads this line.
-    let (ok, said) = installed.script(&["hark-token", "--paste"], "hark_first_run\n");
-    assert!(ok, "the Hark token is saved: {said}");
-    assert_eq!(health().await["hark"], true, "the broker took the token without a restart");
-    assert_eq!(health().await["state"], "unlocked", "and the vault stayed unlocked");
+    assert_eq!(health().await["state"], "unlocked");
 
     let (ok, said) = installed.script(&["pending"], "");
     assert!(ok, "{said}");

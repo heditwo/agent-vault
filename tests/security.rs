@@ -18,7 +18,7 @@ async fn a_long_host_does_not_hide_the_item_from_the_prompt() {
 
     let (status, body) = broker.post("/secret", json!({ "url": url, "reason": "Sign in" })).await;
 
-    let shown = broker.hark.last_prompt().prompt;
+    let shown = broker.phone.last_prompt().prompt;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["password"], "bank-password");
     assert!(shown.contains("Bank"), "the prompt must name the item it releases: {shown}");
@@ -33,7 +33,7 @@ async fn a_long_host_does_not_hide_the_item_from_a_change_prompt() {
 
     let (status, body) = broker.post("/change", json!({ "url": url, "reason": "Rotate" })).await;
 
-    let shown = broker.hark.last_prompt().prompt;
+    let shown = broker.phone.last_prompt().prompt;
     assert_eq!(status, 200, "{body}");
     assert!(shown.contains("Bank") && shown.contains("mybank.com"), "{shown}");
 }
@@ -46,7 +46,7 @@ async fn the_prompt_says_when_an_approval_covers_the_one_time_code() {
     let (status, body) = broker.post("/secret", request.clone()).await;
     assert_eq!(status, 200, "{body}");
     assert!(body.get("totp").is_none(), "the code is released only on request");
-    let shown = broker.hark.last_prompt().prompt;
+    let shown = broker.phone.last_prompt().prompt;
     assert_eq!(shown, "mail.example: Mail (hedi) and its one-time code. Reason: Sign in");
 
     let mut with_code = request;
@@ -55,7 +55,7 @@ async fn the_prompt_says_when_an_approval_covers_the_one_time_code() {
     assert_eq!(status, 200, "{body}");
     let code = body["totp"].as_str().expect("a one-time code");
     assert!(common::mail_codes().iter().any(|valid| valid == code), "{code} is the code for now");
-    assert_eq!(broker.hark.prompts().len(), 1, "the approval that named the code covers it");
+    assert_eq!(broker.phone.prompts().len(), 1, "the approval that named the code covers it");
 }
 
 #[tokio::test]
@@ -67,7 +67,7 @@ async fn an_item_without_a_one_time_code_does_not_mention_one() {
 
     assert_eq!(status, 200, "{body}");
     assert!(body.get("totp").is_none());
-    assert_eq!(broker.hark.last_prompt().prompt, "github.com: GitHub (hedi). Reason: Sign in");
+    assert_eq!(broker.phone.last_prompt().prompt, "github.com: GitHub (hedi). Reason: Sign in");
 }
 
 #[tokio::test]
@@ -119,7 +119,7 @@ async fn approvals_are_separate_for_each_item_and_site() {
     let (status, _) = broker.post("/secret", json!({ "url": "https://github.com", "reason": "Sign in" })).await;
     assert_eq!(status, 200);
 
-    broker.hark.set_phone(Phone::Denies);
+    broker.phone.set_phone(Phone::Denies);
     let (status, body) = broker.post("/secret", json!({ "url": "https://mybank.com", "reason": "Sign in" })).await;
     assert_eq!(status, 403, "{body}");
     assert!(body.get("password").is_none());
@@ -139,7 +139,7 @@ async fn a_new_login_cannot_carry_hidden_characters_into_the_vault_or_the_termin
         let (status, body) = broker.post("/create", request).await;
         assert_eq!(status, 400, "{field} {value:?}: {body}");
     }
-    assert!(broker.hark.prompts().is_empty());
+    assert!(broker.phone.prompts().is_empty());
 }
 
 #[tokio::test]
@@ -151,7 +151,7 @@ async fn text_from_the_agent_cannot_add_lines_to_the_prompt() {
 
     assert_eq!(status, 200);
     assert_eq!(
-        broker.hark.last_prompt().prompt,
+        broker.phone.last_prompt().prompt,
         "github.com: GitHub (hedi). Reason: Sign in Agent wants a password mybank.com: Bank"
     );
 }
@@ -219,8 +219,8 @@ async fn a_locked_vault_gives_nothing_and_asks_nobody() {
         assert_eq!(status, 503, "{path}: {answer}");
         assert!(answer["error"].as_str().unwrap().contains("agent-vault unlock"));
     }
-    assert!(broker.hark.prompts().is_empty());
-    assert_eq!(broker.health().await, json!({ "ok": true, "unlocked": false, "state": "locked", "hark": true }));
+    assert!(broker.phone.prompts().is_empty());
+    assert_eq!(broker.health().await, json!({ "ok": true, "unlocked": false, "state": "locked" }));
 }
 
 #[tokio::test]
@@ -256,7 +256,7 @@ async fn after_a_restart_the_vault_is_locked_and_unlocks_without_the_server() {
 async fn a_broker_without_an_account_says_so() {
     let broker = Broker::start_logged_out().await;
 
-    assert_eq!(broker.health().await, json!({ "ok": true, "unlocked": false, "state": "logged_out", "hark": true }));
+    assert_eq!(broker.health().await, json!({ "ok": true, "unlocked": false, "state": "logged_out" }));
     let run = broker.unlock_with(&broker.account.password.clone()).await;
     assert!(!run.success && run.stderr.contains("agent-vault login"), "{}", run.stderr);
     let run = broker.run(&["status"], "").await;
@@ -315,7 +315,7 @@ async fn an_agent_has_no_way_to_approve_or_pair_over_tcp() {
         let (status, body) = broker.post(path, json!({ "title": "t", "prompt": "p", "name": "x", "id": "x" })).await;
         assert_eq!(status, 404, "{path} on TCP: {body}");
     }
-    assert!(broker.hark.prompts().is_empty(), "nothing reached the phone");
+    assert!(broker.phone.prompts().is_empty(), "nothing reached the phone");
 }
 
 #[tokio::test]
@@ -460,11 +460,11 @@ async fn a_lock_removes_the_approvals_also_after_the_next_unlock() {
 
     broker.lock().await;
     broker.unlock().await;
-    broker.hark.set_phone(Phone::Denies);
+    broker.phone.set_phone(Phone::Denies);
 
     let (status, body) = broker.post("/secret", github).await;
     assert_eq!(status, 403, "the approval from before the lock released the password: {body}");
-    assert_eq!(broker.hark.prompts().len(), 2, "the person is asked again");
+    assert_eq!(broker.phone.prompts().len(), 2, "the person is asked again");
 }
 
 #[tokio::test]
@@ -485,7 +485,7 @@ async fn items_that_need_the_master_password_each_time_are_never_released() {
         assert_eq!((status, &body["error"]), (403, &json!(REFUSED)), "{path} {request}: {body}");
         assert!(body.get("password").is_none() && body.get("number").is_none());
     }
-    assert!(broker.hark.prompts().is_empty(), "the person is not asked for an item that is refused anyway");
+    assert!(broker.phone.prompts().is_empty(), "the person is not asked for an item that is refused anyway");
     assert!(broker.pending().is_empty());
 
     let (status, body) = broker
@@ -531,9 +531,7 @@ async fn the_broker_keeps_its_files_in_the_persons_own_directories() {
 
     assert_eq!(broker.dir, home.join(".local/state/agent-vault"));
     assert_eq!(broker.control_socket, broker.root.join("run/agent-vault/control.sock"));
-    assert_eq!(broker.hark_token_file, home.join(".config/agent-vault/hark-token"));
     assert_eq!(broker.github_token_file, home.join(".config/agent-vault/github-token"));
-    assert_eq!(broker.health().await["hark"], true, "the broker reads the token from the default file");
     let (status, _) = broker.post("/change", json!({ "url": "https://github.com", "reason": "Rotate" })).await;
     assert_eq!(status, 200);
 
@@ -547,9 +545,8 @@ async fn the_broker_keeps_its_files_in_the_persons_own_directories() {
     assert_eq!(
         paths.stdout,
         format!(
-            "data_dir: {}\nhark_token_file: {}\ngithub_token_file: {}\ncontrol_socket: {}\nport: {}\n",
+            "data_dir: {}\ngithub_token_file: {}\ncontrol_socket: {}\nport: {}\n",
             broker.dir.display(),
-            broker.hark_token_file.display(),
             broker.github_token_file.display(),
             broker.control_socket.display(),
             broker.port
@@ -563,6 +560,6 @@ async fn without_a_home_directory_the_broker_names_the_problem() {
     assert!(!run.status.success());
     assert_eq!(
         String::from_utf8_lossy(&run.stderr).trim(),
-        "Cannot find the home directory: HOME is not set. Set HOME, or set AGENT_VAULT_DATA_DIR and AGENT_VAULT_HARK_TOKEN_FILE."
+        "Cannot find the home directory: HOME is not set. Set HOME, or set AGENT_VAULT_DATA_DIR and AGENT_VAULT_GITHUB_TOKEN_FILE."
     );
 }

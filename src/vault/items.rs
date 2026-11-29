@@ -223,6 +223,11 @@ impl Entry {
         self.field("totp").is_some()
     }
 
+    /// The saved TOTP key, as Bitwarden has it.
+    pub fn one_time_key(&self) -> Option<&str> {
+        self.value("totp")
+    }
+
     pub fn released(&self, kind: Kind) -> Value {
         let mut released = Map::new();
         released.insert("name".into(), self.name.clone().into());
@@ -233,9 +238,14 @@ impl Entry {
     }
 }
 
-/// The current one-time code for a TOTP secret, read as rbw reads it: an `otpauth://totp/`
-/// URL, a `steam://` URL, or a bare base32 secret.
+/// The current one-time code for a TOTP secret.
 pub fn one_time_code(secret: &str) -> Result<String, String> {
+    totp(secret)?.generate_current().map_err(|_| "The system clock is wrong.".into())
+}
+
+/// A TOTP secret, read as rbw reads it: an `otpauth://totp/` URL, a `steam://` URL, or a bare
+/// base32 secret.
+pub fn totp(secret: &str) -> Result<totp_rs::TOTP, String> {
     use totp_rs::{Algorithm, TOTP};
 
     const STEP: u64 = 30;
@@ -270,7 +280,7 @@ pub fn one_time_code(secret: &str) -> Result<String, String> {
         Ok(_) => return Err("A one-time code URL must start with otpauth:// or steam://.".into()),
         Err(_) => TOTP::new_unchecked(Algorithm::SHA1, 6, 1, STEP, decode(secret)?),
     };
-    totp.generate_current().map_err(|_| "The system clock is wrong.".into())
+    Ok(totp)
 }
 
 #[cfg(test)]

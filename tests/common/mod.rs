@@ -1,11 +1,12 @@
-//! Starts the real broker binary against a fake Hark server, a fake GitHub API and a real
-//! Vaultwarden server, so tests see what a person would see on the phone and what an agent gets
-//! back.
+//! Starts the real broker binary with a fake paired iPhone, a fake push relay, a fake GitHub
+//! API and a real Vaultwarden server, so tests see what a person would see on the phone and what
+//! an agent gets back.
 
 #![allow(dead_code)]
 
 pub mod cloud;
 pub mod github;
+pub mod phone;
 pub mod vaultwarden;
 
 use std::{
@@ -19,11 +20,8 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    Json, Router,
-    extract::{Path as UrlPath, State},
-    routing::{get, post},
-};
+#[allow(unused_imports)]
+pub use phone::{FakePhone, Phone};
 use serde_json::{Value, json};
 pub use vaultwarden::{Account, Kdf, Server};
 
@@ -43,138 +41,6 @@ pub fn mail_codes() -> Vec<String> {
     [now - 30, now, now + 30].iter().map(|time| totp.generate(*time)).collect()
 }
 
-/// What the person does with a phone prompt.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Phone {
-    Approves,
-    Denies,
-    /// The prompt stays open until the test answers it.
-    Waits,
-    /// Hark accepts the prompt but no phone receives it.
-    Unreachable,
-}
-
-#[derive(Clone, Debug)]
-pub struct Prompt {
-    pub id: String,
-    pub title: String,
-    pub prompt: String,
-    pub status: String,
-}
-
-pub struct FakeHark {
-    phone: Mutex<Phone>,
-    /// How many of the next polls for an answer fail, as they do when the network drops.
-    pub failing_polls: AtomicUsize,
-    pub prompts: Mutex<Vec<Prompt>>,
-    pub notifications: Mutex<Vec<String>>,
-}
-
-impl FakeHark {
-    pub fn set_phone(&self, phone: Phone) {
-        *self.phone.lock().unwrap() = phone;
-    }
-
-    pub fn prompts(&self) -> Vec<Prompt> {
-        self.prompts.lock().unwrap().clone()
-    }
-
-    pub fn last_prompt(&self) -> Prompt {
-        self.prompts().last().cloned().expect("a prompt reached the phone")
-    }
-
-    /// Waits until the phone shows `count` prompts.
-    pub async fn wait_for_prompts(&self, count: usize) {
-        for _ in 0..200 {
-            if self.prompts.lock().unwrap().len() >= count {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("the phone did not get {count} prompt(s)");
-    }
-
-    /// Answers the open prompts, as a tap on the phone does.
-    pub fn answer(&self, status: &str) {
-        for prompt in self.prompts.lock().unwrap().iter_mut().filter(|p| p.status == "pending") {
-            prompt.status = status.to_owned();
-        }
-    }
-}
-
-async fn create_interaction(State(hark): State<Arc<FakeHark>>, Json(body): Json<Value>) -> Json<Value> {
-    let phone = *hark.phone.lock().unwrap();
-    let mut prompts = hark.prompts.lock().unwrap();
-    let id = format!("int_{}", prompts.len() + 1);
-    prompts.push(Prompt {
-        id: id.clone(),
-        title: body["title"].as_str().unwrap_or_default().to_owned(),
-        prompt: body["prompt"].as_str().unwrap_or_default().to_owned(),
-        status: match phone {
-            Phone::Approves => "approved",
-            Phone::Denies => "denied",
-            Phone::Waits | Phone::Unreachable => "pending",
-        }
-        .to_owned(),
-    });
-    Json(json!({ "interaction": { "id": id }, "accepted": u8::from(phone != Phone::Unreachable) }))
-}
-
-async fn wait_interaction(
-    State(hark): State<Arc<FakeHark>>,
-    UrlPath(id): UrlPath<String>,
-) -> Result<Json<Value>, axum::http::StatusCode> {
-    let fails = hark.failing_polls.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1));
-    if fails.is_ok() {
-        return Err(axum::http::StatusCode::BAD_GATEWAY);
-    }
-    Ok(wait_for_answer(&hark, id).await)
-}
-
-async fn wait_for_answer(hark: &FakeHark, id: String) -> Json<Value> {
-    for _ in 0..10 {
-        let status = hark.prompts.lock().unwrap().iter().find(|p| p.id == id).map(|p| p.status.clone());
-        match status.as_deref() {
-            Some("pending") => tokio::time::sleep(Duration::from_millis(20)).await,
-            Some(status) => return Json(json!({ "interaction": { "id": id, "status": status } })),
-            None => break,
-        }
-    }
-    Json(json!({ "interaction": { "id": id, "status": "pending" } }))
-}
-
-async fn cancel_interaction(State(hark): State<Arc<FakeHark>>, UrlPath(id): UrlPath<String>) -> Json<Value> {
-    for prompt in hark.prompts.lock().unwrap().iter_mut().filter(|p| p.id == id && p.status == "pending") {
-        prompt.status = "cancelled".to_owned();
-    }
-    Json(json!({}))
-}
-
-async fn notify(State(hark): State<Arc<FakeHark>>, Json(body): Json<Value>) -> Json<Value> {
-    hark.notifications.lock().unwrap().push(body["body"].as_str().unwrap_or_default().to_owned());
-    Json(json!({}))
-}
-
-async fn start_hark() -> (Arc<FakeHark>, u16) {
-    let hark = Arc::new(FakeHark {
-        phone: Mutex::new(Phone::Approves),
-        failing_polls: AtomicUsize::new(0),
-        prompts: Mutex::default(),
-        notifications: Mutex::default(),
-    });
-    let router = Router::new()
-        .route("/interactions", post(create_interaction))
-        .route("/interactions/{id}/wait", get(wait_interaction))
-        .route("/interactions/{id}/cancel", post(cancel_interaction))
-        .route("/notifications", post(notify))
-        .route("/auth/status", get(|| async { Json(json!({ "token": {} })) }))
-        .with_state(hark.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (hark, port)
-}
-
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -187,13 +53,13 @@ pub struct Broker {
     /// The test directory: the home and XDG directories are in it.
     pub root: PathBuf,
     pub control_socket: PathBuf,
-    pub hark_token_file: PathBuf,
     pub github_token_file: PathBuf,
-    pub hark: Arc<FakeHark>,
+    /// The person's iPhone, paired with the broker, and the push relay in front of it.
+    pub phone: Arc<FakePhone>,
     pub github: Arc<github::FakeGitHub>,
     /// The person's Bitwarden account, with the sample items.
     pub account: Account,
-    hark_port: u16,
+    relay_port: u16,
     env: Vec<(String, String)>,
     http: reqwest::Client,
 }
@@ -206,12 +72,13 @@ pub struct Options<'a> {
     /// Without the `AGENT_VAULT_*` paths: the broker finds its files from `HOME` and the XDG
     /// variables, which are in the test directory.
     pub default_paths: bool,
-    pub hark_token: bool,
+    /// Pair the person's iPhone with the broker.
+    pub phone: bool,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Options { env: &[], kdf: Kdf::Pbkdf2, default_paths: false, hark_token: true }
+        Options { env: &[], kdf: Kdf::Pbkdf2, default_paths: false, phone: true }
     }
 }
 
@@ -232,7 +99,6 @@ fn environment(root: &Path, default_paths: bool) -> Vec<(String, String)> {
         env.extend([
             ("AGENT_VAULT_DATA_DIR", root.to_owned()),
             ("AGENT_VAULT_STATE_DIR", root.join("pending")),
-            ("AGENT_VAULT_HARK_TOKEN_FILE", root.join("hark-token")),
             ("AGENT_VAULT_GITHUB_TOKEN_FILE", root.join("github-token")),
             ("AGENT_VAULT_CONTROL_SOCKET", root.join("control.sock")),
         ]);
@@ -240,11 +106,11 @@ fn environment(root: &Path, default_paths: bool) -> Vec<(String, String)> {
     env.into_iter().map(|(name, value)| (name.to_owned(), value.to_string_lossy().into_owned())).collect()
 }
 
-fn spawn(dir: &Path, port: u16, hark_port: u16, env: &[(String, String)]) -> Child {
+fn spawn(dir: &Path, port: u16, relay_port: u16, env: &[(String, String)]) -> Child {
     let log = |name: &str| std::fs::OpenOptions::new().create(true).append(true).open(dir.join(name)).unwrap();
     Command::new(env!("CARGO_BIN_EXE_agent-vaultd"))
         .env_clear()
-        .env("AGENT_VAULT_HARK_API", format!("http://127.0.0.1:{hark_port}"))
+        .env("AGENT_VAULT_RELAY", format!("http://127.0.0.1:{relay_port}"))
         .env("AGENT_VAULT_PROMPT_SECONDS", "2")
         .env("AGENT_VAULT_WAIT_SECONDS", "5")
         .envs(env.iter().map(|(name, value)| (name, value)))
@@ -332,20 +198,16 @@ impl Broker {
         env.extend(options.env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
         let paths = run_paths(&env).await;
         let path = |name: &str| PathBuf::from(&paths[name]);
-        let (dir, control_socket, hark_token_file, github_token_file) =
-            (path("data_dir"), path("control_socket"), path("hark_token_file"), path("github_token_file"));
-        for path in [&dir, &control_socket, &hark_token_file, &github_token_file] {
+        let (dir, control_socket, github_token_file) =
+            (path("data_dir"), path("control_socket"), path("github_token_file"));
+        for path in [&dir, &control_socket, &github_token_file] {
             assert!(path.starts_with(&root), "{} is outside the test directory", path.display());
         }
         std::fs::create_dir_all(&dir).unwrap();
-        if options.hark_token {
-            std::fs::create_dir_all(hark_token_file.parent().unwrap()).unwrap();
-            std::fs::write(&hark_token_file, "hark_test\n").unwrap();
-        }
         let account = Account::register_with(server, options.kdf).await;
         account.seed().await;
 
-        let (hark, hark_port) = start_hark().await;
+        let (phone, relay_port) = phone::start_relay().await;
         let github = github::start().await;
         env.push(("AGENT_VAULT_GITHUB_API".into(), github.api.clone()));
         // Another test can take the free port before this broker listens on it. A broker that
@@ -353,21 +215,23 @@ impl Broker {
         for _ in 0..10 {
             let port = free_port();
             let before = times_listening(&dir);
-            let mut child = spawn(&dir, port, hark_port, &env);
+            let mut child = spawn(&dir, port, relay_port, &env);
             if is_ready(&mut child, &dir, before).await {
                 env.push(("AGENT_VAULT_PORT".into(), port.to_string()));
+                if options.phone {
+                    phone::pair(&phone, dir.clone()).await;
+                }
                 return Broker {
                     child,
                     port,
                     dir,
                     root,
                     control_socket,
-                    hark_token_file,
                     github_token_file,
-                    hark,
+                    phone,
                     github,
                     account,
-                    hark_port,
+                    relay_port,
                     env,
                     http: reqwest::Client::new(),
                 };
@@ -390,7 +254,7 @@ impl Broker {
         let _ = self.child.wait();
         while_stopped();
         let before = times_listening(&self.dir);
-        self.child = spawn(&self.dir, self.port, self.hark_port, &self.env);
+        self.child = spawn(&self.dir, self.port, self.relay_port, &self.env);
         assert!(
             is_ready(&mut self.child, &self.dir, before).await,
             "the broker did not start again: {}",

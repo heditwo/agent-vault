@@ -86,9 +86,13 @@ dependencies = [
 name = "agent-vault"
 version = "0.2.0"
 dependencies = [
+ "aes-gcm 0.10.3",
  "agent-vault-client",
  "agent-vault-protocol",
  "axum",
+ "curve25519-dalek 4.1.3",
+ "getrandom 0.2.17",
+ "hkdf 0.12.4",
  "humantime",
  "iroh",
  "libc",
@@ -867,6 +871,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
+ "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -987,6 +992,7 @@ dependencies = [
  "fiat-crypto 0.2.9",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]

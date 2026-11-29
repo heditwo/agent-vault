@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 use crate::{
     app::App,
     approvals::Caller,
+    codes::{self, CodeRequest},
     http,
     reply::Reply,
     secrets::{self, SecretRequest},
@@ -37,6 +38,8 @@ Rules:
 - A card approval is for one use. Do not ask again for the same payment.
 - Card fields are often in a payment provider iframe: use a selector such as `iframe[title*=\"card\"] >> frame >> [name=\"cardnumber\"]`.
 - change_password and save_new_login make the password. Never make one yourself. Fill the form, look at the page, then call confirm_write only if the site accepted the password, or cancel_write if it refused it. If you are not sure, call neither and tell the user. Never retry a failed confirm_write.
+- To turn on two-step login at a site, read the TOTP key from the page (the text key, or the otpauth:// URL of the QR code). Call save_totp with it, enter the returned `code` on the site, then confirm_write only if the site accepted the code. Use one_time_code only for a key that is not for a login in the vault.
+- For an export from Google Authenticator (otpauth-migration://), call one_time_code to get one otpauth:// URL for each account, then save_totp for each account that has a login in the vault.
 - Use the browse handoff for passkeys, captchas, and 2FA other than TOTP.";
 
 const SESSION_META: &str = "ai.opencode/sessionID";
@@ -93,11 +96,32 @@ pub struct CreateParams {
     length: Option<u32>,
     /// Set false when the site does not accept symbols. Default true.
     symbols: Option<bool>,
+    /// A TOTP key to save with the new login. The result then has its current `code`.
+    totp: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TotpParams {
+    /// The site of the login.
+    url: String,
+    /// The TOTP key: an otpauth://totp/ URL, a steam:// URL, or a base32 key.
+    secret: String,
+    /// Short, true reason. The user reads it on their phone.
+    reason: String,
+    /// Username, when several logins match the site.
+    user: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CodeParams {
+    /// An otpauth://totp/ URL, an otpauth-migration:// URL (a Google Authenticator export), a
+    /// steam:// URL, or a base32 key.
+    secret: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct WriteParams {
-    /// The write_id from change_password or save_new_login.
+    /// The write_id from change_password, save_new_login, or save_totp.
     write_id: String,
 }
 
@@ -282,6 +306,7 @@ impl VaultMcp {
             reason: Some(params.reason.clone()),
             length: params.length,
             symbols: params.symbols,
+            totp: None,
         };
         self.until_answered(&context, request, async |app, caller, request| {
             writes::change(&app, &caller, request).await
@@ -304,6 +329,7 @@ impl VaultMcp {
             reason: Some(params.reason.clone()),
             length: params.length,
             symbols: params.symbols,
+            totp: params.totp.clone(),
         };
         self.until_answered(&context, request, async |app, caller, request| {
             writes::create(&app, &caller, request).await
@@ -312,7 +338,37 @@ impl VaultMcp {
     }
 
     #[tool(
-        description = "Save a password change or new login to Bitwarden. Call only after the site accepted the password. Never retry a failure."
+        description = "Start saving a TOTP key to an existing login, after the user approves on their phone. The password stays the same. Returns write_id and the current `code` of the key. Give the code to the site if it asks for one, then call confirm_write or cancel_write. Nothing is saved before confirm_write. Secret: call only inside an execute script."
+    )]
+    async fn save_totp(
+        &self,
+        Parameters(params): Parameters<TotpParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let request = || WriteRequest {
+            url: Some(params.url.clone()),
+            user: params.user.clone(),
+            name: None,
+            reason: Some(params.reason.clone()),
+            length: None,
+            symbols: None,
+            totp: Some(params.secret.clone()),
+        };
+        self.until_answered(&context, request, async |app, caller, request| {
+            writes::set_totp(&app, &caller, request).await
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Get the current one-time code of a TOTP key that you have, with `expires_in` seconds. Needs no approval and does not use the vault. For an otpauth-migration:// URL (a Google Authenticator export), returns `accounts`: each with issuer, account, secret (an otpauth:// URL for save_totp) and code. Secret: call only inside an execute script and never return the values."
+    )]
+    async fn one_time_code(&self, Parameters(params): Parameters<CodeParams>) -> CallToolResult {
+        tool_result(codes::generate(CodeRequest { secret: Some(params.secret) }).unwrap_or_else(|reply| reply))
+    }
+
+    #[tool(
+        description = "Save a password change, new login, or TOTP key to Bitwarden. Call only after the site accepted the password or the code. Never retry a failure."
     )]
     async fn confirm_write(
         &self,
@@ -325,7 +381,7 @@ impl VaultMcp {
     }
 
     #[tool(
-        description = "Cancel a password change or new login because the site refused it. Nothing is saved. The user can still see it with `agent-vault pending`."
+        description = "Cancel a password change, new login, or TOTP key because the site refused it. Nothing is saved. The user can still see it with `agent-vault pending`."
     )]
     async fn cancel_write(
         &self,

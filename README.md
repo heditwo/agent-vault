@@ -1,6 +1,6 @@
 # agent-vault
 
-A local password broker for AI agents. An agent asks for a password, you approve on your iPhone (Hark) or on a paired Windows PC, and only then does the broker give it.
+A local password broker for AI agents. An agent asks for a password, you approve on your paired iPhone or Windows PC, and only then does the broker give it.
 
 The broker holds your Bitwarden vault itself: an encrypted copy of the items on disk, and the keys only in memory.
 
@@ -29,7 +29,7 @@ The broker runs as you, so a program that runs as you can replace its files. It 
 
 ## Install
 
-You need Linux with systemd, `cargo`, `curl`, a Bitwarden account, and the Hark app on an iPhone or the desktop app on a Windows PC. The Hark sign-in also needs `npx`.
+You need Linux with systemd, `cargo`, `curl`, a Bitwarden account, and the iPhone app ([ios/README.md](ios/README.md)) or the desktop app on a Windows PC.
 
 1. Install the broker. Do not use `sudo`.
 
@@ -46,10 +46,10 @@ You need Linux with systemd, `cargo`, `curl`, a Bitwarden account, and the Hark 
 
    On bitwarden.com, the first login also asks for a code that Bitwarden sends to your email address.
 
-3. Connect Hark. This opens a sign-in in your browser. The token is valid for 90 days, and the broker tells you 7 days before it expires.
+3. Pair your iPhone or PC. Scan the QR code with the iPhone app, or paste the ticket into the desktop app.
 
    ```sh
-   agent-vault hark-token
+   agent-vault device add "iPhone"
    ```
 
 4. Add the MCP server to `~/.config/opencode/opencode.json`.
@@ -100,11 +100,10 @@ Pair only a PC that you trust: a program that runs as you on that PC can approve
 | `agent-vault sync` | Get the newest items from Bitwarden. The broker also does this every 15 minutes. |
 | `agent-vault history [n]` | Show the last `n` finished requests. |
 | `agent-vault logs` | Follow the request log. It has sites and reasons, never passwords. |
-| `agent-vault pending` | List password changes that were not saved to Bitwarden. `show <id>` and `clear <id>` handle one. |
+| `agent-vault pending` | List password changes and TOTP keys that were not saved to Bitwarden. `show <id>` and `clear <id>` handle one. |
 | `agent-vault device add [name]` | Show a ticket to pair the desktop app. |
 | `agent-vault device list` | List the paired devices. |
 | `agent-vault device remove <name>` | Remove a paired device. |
-| `agent-vault hark-token [--paste]` | Connect Hark in the browser, or paste a token. |
 | `agent-vault github-token` | Save the GitHub token for the desktop builds. |
 | `agent-vault desktop-update` | Get the newest desktop build from GitHub now. |
 | `agent-vault register [server-url]` | Give the server your API key. Only if `login` fails and the server asks for it. |
@@ -123,11 +122,11 @@ The broker reads these environment variables. The service sets none of them.
 | `AGENT_VAULT_WRITE_SECONDS` | `1800` | How long a password change waits for confirm or cancel. |
 | `AGENT_VAULT_DATA_DIR` | `~/.local/state/agent-vault` | The vault files, the history and the paired devices. |
 | `AGENT_VAULT_STATE_DIR` | `<data dir>/pending` | Password changes that are not saved. |
-| `AGENT_VAULT_HARK_TOKEN_FILE` | `~/.config/agent-vault/hark-token` | The Hark token. |
 | `AGENT_VAULT_GITHUB_TOKEN_FILE` | `~/.config/agent-vault/github-token` | The GitHub token. |
 | `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock` | The socket for the commands. |
 | `AGENT_VAULT_GITHUB_REPO` | `heditwo/agent-vault` | The repository with the desktop releases. |
-| `AGENT_VAULT_HARK_API`, `AGENT_VAULT_GITHUB_API` | The real services | For tests. |
+| `AGENT_VAULT_RELAY` | The relay of the published iPhone app | The push relay for the iPhone app ([relay/README.md](relay/README.md)). `off` sends no pushes. |
+| `AGENT_VAULT_GITHUB_API` | The real service | For tests. |
 
 The paths follow `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. If you set those in your shell, set them for the systemd user manager too, so that the service and your commands use the same files.
 
@@ -139,6 +138,8 @@ Use the MCP server only with a client that runs tools inside scripts, such as Op
 | --- | --- |
 | `get_login`, `get_card`, `get_identity` | Get an item after you approve. |
 | `change_password`, `save_new_login` | Start a change. The broker makes the password. |
+| `save_totp` | Start saving a TOTP key to a login. Returns the current code for the site. |
+| `one_time_code` | Get the current code for a TOTP key that the agent has, or the accounts of a Google Authenticator export. No approval. |
 | `confirm_write`, `cancel_write` | Save the change to Bitwarden, or drop it. |
 | `status`, `revoke_approvals` | Show the vault state. Remove all approvals. |
 
@@ -158,4 +159,4 @@ The broker also has an HTTP API. See [docs/api.md](docs/api.md).
 - [docs/security.md](docs/security.md): what the broker protects, and what it does not.
 - [docs/api.md](docs/api.md): the HTTP API and the instructions for agents.
 - [docs/development.md](docs/development.md): the source, the tests, the app's scenes and the measured numbers.
-- [docs/ios-app.md](docs/ios-app.md): the options for an iPhone app of your own in place of Hark.
+- [ios/README.md](ios/README.md): the iPhone app, and how to build it on Linux.

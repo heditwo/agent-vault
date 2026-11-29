@@ -1,11 +1,12 @@
-//! Writing to the vault: a password change or a new login. The broker makes the password and
-//! gives it to the agent, and saves it to Bitwarden only after the agent confirms that the site
-//! accepted it. Each change is on disk before the agent has the password, so it cannot be lost.
+//! Writing to the vault: a password change, a new login, or a TOTP key for a login. The broker
+//! makes the password and gives it to the agent, and saves it to Bitwarden only after the agent
+//! confirms that the site accepted it. Each change is on disk before the agent has the password,
+//! so it cannot be lost.
 //!
 //! A file in the pending directory is JSON. `id`, `op`, `status`, `host`, `url`, `name`,
 //! `username`, `entry_id`, `created` and `caller` are plain, so `agent-vault pending` lists them
-//! while the vault is locked. With `"sealed": true`, `old_password`, `new_password` and `notes`
-//! are encrypted with the vault key (`Vault::seal`): other programs of the same user can read
+//! while the vault is locked. With `"sealed": true`, the fields in `SEALED_FIELDS` are encrypted
+//! with the vault key (`Vault::seal`): other programs of the same user can read
 //! the file, and only the unlocked broker can read the passwords. A file from an older broker
 //! has them in clear text, and the broker seals it at the first unlock.
 
@@ -28,13 +29,14 @@ use crate::{
     reply::Reply,
     secrets::given,
     site::Site,
-    vault::{LookupError, Vault, VaultState},
+    vault::{self, Edit, Entry, LookupError, Seen, Vault, VaultState},
 };
 
 const MIN_LENGTH: u32 = 12;
 const MAX_LENGTH: u32 = 128;
 const DEFAULT_LENGTH: u32 = 24;
 const MAX_NAME: usize = 200;
+const MAX_KEY: usize = 1000;
 const EXPIRY_CHECK: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,6 +44,15 @@ const EXPIRY_CHECK: Duration = Duration::from_secs(30);
 pub enum Op {
     Change,
     Create,
+    Totp,
+}
+
+impl Op {
+    /// A change or a TOTP key for an existing item. Only one at a time for each item, because
+    /// a save fails when the item changed after the request.
+    fn edits_item(self) -> bool {
+        matches!(self, Op::Change | Op::Totp)
+    }
 }
 
 /// The state that `agent-vault pending` shows. A restart also writes `interrupted`.
@@ -55,14 +66,16 @@ enum Status {
 }
 
 /// The fields of a pending file that hold secrets.
-const SEALED_FIELDS: [&str; 3] = ["old_password", "new_password", "notes"];
+const SEALED_FIELDS: [&str; 5] = ["old_password", "new_password", "notes", "old_totp", "new_totp"];
 
 /// The secret values, encrypted with the vault key.
 #[derive(Serialize, Clone, Default)]
 struct Sealed {
     old_password: Option<String>,
-    new_password: String,
+    new_password: Option<String>,
     notes: Option<String>,
+    old_totp: Option<String>,
+    new_totp: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -78,9 +91,13 @@ struct PendingWrite {
     #[serde(skip)]
     old_password: Option<String>,
     #[serde(skip)]
-    new_password: String,
+    new_password: Option<String>,
     #[serde(skip)]
     notes: Option<String>,
+    #[serde(skip)]
+    old_totp: Option<String>,
+    #[serde(skip)]
+    new_totp: Option<String>,
     created: String,
     caller: Option<String>,
     /// Made when the write starts, so a later status change does not need the vault unlocked.
@@ -97,8 +114,10 @@ impl PendingWrite {
         let seal = |value: &Option<String>| value.as_deref().map(|value| vault.seal(value)).transpose();
         self.sealed = Sealed {
             old_password: seal(&self.old_password)?,
-            new_password: vault.seal(&self.new_password)?,
+            new_password: seal(&self.new_password)?,
             notes: seal(&self.notes)?,
+            old_totp: seal(&self.old_totp)?,
+            new_totp: seal(&self.new_totp)?,
         };
         Ok(())
     }
@@ -118,6 +137,8 @@ pub struct WriteRequest {
     pub reason: Option<String>,
     pub length: Option<u32>,
     pub symbols: Option<bool>,
+    /// A TOTP key to save with the login.
+    pub totp: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -168,13 +189,14 @@ impl Writes {
         Ok(())
     }
 
-    /// The ID of an open write of this kind for the same item (`change`) or user (`create`).
+    /// The ID of an open write of this kind for the same item (`change`, `totp`) or user
+    /// (`create`).
     fn open_for(&self, op: Op, host: &str, target: &str) -> Option<String> {
         let now = Instant::now();
         let open = self.open.lock().unwrap();
         open.values()
             .find(|w| {
-                w.op == op
+                (w.op == op || (w.op.edits_item() && op.edits_item()))
                     && w.host == host
                     && w.expires > now
                     && (w.entry_id.as_deref() == Some(target) || w.username.as_deref() == Some(target))
@@ -216,6 +238,7 @@ struct Checked {
     reason: String,
     length: u32,
     symbols: bool,
+    totp: Option<String>,
 }
 
 fn check(request: &WriteRequest) -> Result<Checked, Reply> {
@@ -229,10 +252,60 @@ fn check(request: &WriteRequest) -> Result<Checked, Reply> {
     if !(MIN_LENGTH..=MAX_LENGTH).contains(&length) {
         return Err(Reply::bad_request(&format!("'length' must be from {MIN_LENGTH} to {MAX_LENGTH}.")));
     }
-    Ok(Checked { site, reason, length, symbols: request.symbols.unwrap_or(true) })
+    let totp = given(&request.totp).map(one_time_key).transpose()?;
+    Ok(Checked { site, reason, length, symbols: request.symbols.unwrap_or(true), totp })
+}
+
+/// A TOTP key as Bitwarden saves it: a URL as it is, and a bare base32 key without spaces.
+fn one_time_key(key: &str) -> Result<String, Reply> {
+    if key.chars().count() > MAX_KEY || !prompt::is_plain(key) {
+        return Err(Reply::bad_request("'totp' must be one line of at most 1000 characters."));
+    }
+    if key.starts_with("otpauth-migration:") {
+        return Err(Reply::bad_request(
+            "'totp' is the key of one account. Get the key of each account in an export with one_time_code.",
+        ));
+    }
+    vault::totp(key).map_err(|e| Reply::bad_request(&format!("'totp': {e}")))?;
+    if key.contains("://") {
+        return Ok(key.to_owned());
+    }
+    Ok(key.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase())
+}
+
+/// The code for the new key, so the agent can give it to the site.
+fn code_now(key: &str) -> Result<String, Reply> {
+    vault::totp(key)
+        .and_then(|totp| totp.generate_current().map_err(|_| "The system clock is wrong.".into()))
+        .map_err(|e| Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &e))
 }
 
 pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> Result<Reply, Reply> {
+    edit(app, caller, request, Op::Change).await
+}
+
+pub async fn set_totp(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> Result<Reply, Reply> {
+    if given(&request.totp).is_none() {
+        return Err(Reply::bad_request("Send 'totp': the TOTP key to save."));
+    }
+    edit(app, caller, request, Op::Totp).await
+}
+
+/// What the prompt says about a change of an existing login.
+fn edit_ask(op: Op, entry: &Entry, new_totp: bool) -> (&'static str, &'static str, String) {
+    let shown_user = prompt::name(entry.field("username").unwrap_or("no username"));
+    let item = format!("{} ({shown_user})", prompt::name(entry.name()));
+    match op {
+        Op::Totp if entry.has_one_time_code() => {
+            ("Agent wants to REPLACE a TOTP key", "totp", format!("{item}, replace the key"))
+        }
+        Op::Totp => ("Agent wants to SAVE a TOTP key", "totp", item),
+        _ if new_totp => ("Agent wants to CHANGE a password", "change", format!("{item} and a new TOTP key")),
+        _ => ("Agent wants to CHANGE a password", "change", item),
+    }
+}
+
+async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) -> Result<Reply, Reply> {
     let checked = check(&request)?;
     if !app.vault.is_unlocked().await {
         return Err(Reply::vault_locked());
@@ -241,25 +314,26 @@ pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     let entry = app.vault.find_login(&checked.site, given(&request.user)).await?;
     let host = checked.site.host.as_str();
     let name = entry.name().to_owned();
-    if let Some(id) = app.writes.open_for(Op::Change, host, entry.id()) {
+    if let Some(id) = app.writes.open_for(op, host, entry.id()) {
         return Err(busy(id));
     }
-    log::event(json!({ "event": "request", "type": "change", "host": host, "entry": name, "reason": checked.reason }));
+    let kind = if op == Op::Totp { "totp" } else { "change" };
+    log::event(json!({ "event": "request", "type": kind, "host": host, "entry": name, "reason": checked.reason }));
 
-    let shown_user = prompt::name(entry.field("username").unwrap_or("no username"));
-    let item = format!("{} ({shown_user})", prompt::name(&name));
+    let (title, shown_kind, item) = edit_ask(op, &entry, checked.totp.is_some());
     let ask = Ask {
-        title: "Agent wants to CHANGE a password".into(),
-        shown: prompt::compose("change", caller.label.as_deref(), host, &item, &item, &checked.reason),
+        title: title.into(),
+        shown: prompt::compose(shown_kind, caller.label.as_deref(), host, &item, &item, &checked.reason),
         single_use: true,
-        log: caller.tag(json!({ "type": "change", "host": host, "entry": name })),
+        log: caller.tag(json!({ "type": kind, "host": host, "entry": name })),
     };
-    approvals::request(app, Subject::new(caller, format!("change:{host}"), entry.id()), ask).await.refusal()?;
+    approvals::request(app, Subject::new(caller, format!("{kind}:{host}"), entry.id()), ask).await.refusal()?;
 
-    let new_password = app.vault.generate_password(checked.length, checked.symbols);
+    let new_password = (op == Op::Change).then(|| app.vault.generate_password(checked.length, checked.symbols));
+    let code = checked.totp.as_deref().map(code_now).transpose()?;
     let write = PendingWrite {
         id: files::random_id(),
-        op: Op::Change,
+        op,
         status: Status::Pending,
         host: host.to_owned(),
         url: checked.site.url.clone(),
@@ -269,6 +343,8 @@ pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
         old_password: entry.password().map(str::to_owned),
         new_password: new_password.clone(),
         notes: entry.notes().map(str::to_owned),
+        old_totp: entry.one_time_key().map(str::to_owned),
+        new_totp: checked.totp.clone(),
         created: log::timestamp(),
         caller: caller.label.clone(),
         sealed: Sealed::default(),
@@ -277,16 +353,26 @@ pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     };
     let id = write.id.clone();
     app.writes.start(&app.vault, write)?;
-    log::event(json!({ "event": "change_started", "write_id": id, "host": host, "entry": name }));
-    Ok(Reply::ok(json!({
+    log::event(json!({ "event": format!("{kind}_started"), "write_id": id, "host": host, "entry": name }));
+    let mut started = json!({
         "write_id": id,
         "name": name,
         "username": entry.username(),
-        "old_password": entry.password(),
-        "new_password": new_password,
-        "expires_in": app.config.write_timeout.as_secs(),
-        "next": "Fill the site's change-password form, then confirm (only if the site accepted it) or cancel with write_id.",
-    })))
+    });
+    if let Some(new_password) = new_password {
+        started["old_password"] = entry.password().into();
+        started["new_password"] = new_password.into();
+    }
+    if let Some(code) = code {
+        started["code"] = code.into();
+    }
+    started["expires_in"] = app.config.write_timeout.as_secs().into();
+    started["next"] = match op {
+        Op::Totp => "If the site asks for a code to turn on two-step login, give it 'code' and confirm only if it accepted the code. Else confirm now. Cancel with write_id if the site refused it.",
+        _ => "Fill the site's change-password form, then confirm (only if the site accepted it) or cancel with write_id.",
+    }
+    .into();
+    Ok(Reply::ok(started))
 }
 
 /// A name or user name from the agent goes to the vault and to `agent-vault pending` as it is,
@@ -322,22 +408,18 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     log::event(json!({ "event": "request", "type": "create", "host": host, "entry": name, "reason": checked.reason }));
 
     let item = format!("{} ({})", prompt::name(&name), prompt::name(&user));
+    let summary =
+        if checked.totp.is_some() { format!("new login {item} with a TOTP key") } else { format!("new login {item}") };
     let ask = Ask {
         title: "Agent wants to SAVE a new login".into(),
-        shown: prompt::compose(
-            "create",
-            caller.label.as_deref(),
-            host,
-            &format!("new login {item}"),
-            &item,
-            &checked.reason,
-        ),
+        shown: prompt::compose("create", caller.label.as_deref(), host, &summary, &item, &checked.reason),
         single_use: true,
         log: caller.tag(json!({ "type": "create", "host": host, "entry": name })),
     };
     approvals::request(app, Subject::new(caller, format!("create:{host}"), user.as_str()), ask).await.refusal()?;
 
     let password = app.vault.generate_password(checked.length, checked.symbols);
+    let code = checked.totp.as_deref().map(code_now).transpose()?;
     let write = PendingWrite {
         id: files::random_id(),
         op: Op::Create,
@@ -348,8 +430,10 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
         username: Some(user.clone()),
         entry_id: None,
         old_password: None,
-        new_password: password.clone(),
+        new_password: Some(password.clone()),
         notes: None,
+        old_totp: None,
+        new_totp: checked.totp.clone(),
         created: log::timestamp(),
         caller: caller.label.clone(),
         sealed: Sealed::default(),
@@ -359,35 +443,48 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     let id = write.id.clone();
     app.writes.start(&app.vault, write)?;
     log::event(json!({ "event": "create_started", "write_id": id, "host": host, "entry": name }));
-    Ok(Reply::ok(json!({
+    let mut started = json!({
         "write_id": id,
         "name": name,
         "username": user,
         "password": password,
-        "expires_in": app.config.write_timeout.as_secs(),
-        "next": "Fill the site's sign-up form, then confirm (only if the site accepted it) or cancel with write_id.",
-    })))
+    });
+    if let Some(code) = code {
+        started["code"] = code.into();
+    }
+    started["expires_in"] = app.config.write_timeout.as_secs().into();
+    started["next"] =
+        "Fill the site's sign-up form, then confirm (only if the site accepted it) or cancel with write_id.".into();
+    Ok(Reply::ok(started))
 }
 
 async fn save_to_vault(app: &App, write: &PendingWrite) -> Result<(), String> {
     match write.op {
-        Op::Change => {
+        Op::Change | Op::Totp => {
             let id = write.entry_id.as_deref().unwrap_or_default();
-            app.vault
-                .set_password(id, write.old_password.as_deref(), write.notes.as_deref(), &write.new_password)
-                .await?;
+            let seen = Seen {
+                password: write.old_password.as_deref(),
+                notes: write.notes.as_deref(),
+                totp: write.old_totp.as_deref(),
+            };
+            let edit = Edit { password: write.new_password.as_deref(), totp: write.new_totp.as_deref() };
+            app.vault.update_login(id, &seen, &edit).await?;
             // The server accepted the change. A failed sync only means that it cannot be checked.
-            if app.vault.try_sync().await.is_ok()
-                && app.vault.get(id).await.as_ref().and_then(|entry| entry.password())
-                    != Some(write.new_password.as_str())
-            {
-                return Err("The server did not keep the new password.".into());
+            if app.vault.try_sync().await.is_ok() {
+                let saved = app.vault.get(id).await;
+                let kept = |field: &str, wanted: Option<&str>| {
+                    wanted.is_none() || saved.as_ref().and_then(|entry| entry.field(field)) == wanted
+                };
+                if !kept("password", edit.password) || !kept("totp", edit.totp) {
+                    return Err("The server did not keep the change.".into());
+                }
             }
             Ok(())
         }
         Op::Create => {
             let user = write.username.as_deref().unwrap_or_default();
-            app.vault.add_login(&write.name, user, &write.url, &write.new_password).await?;
+            let password = write.new_password.as_deref().unwrap_or_default();
+            app.vault.add_login(&write.name, user, &write.url, password, write.new_totp.as_deref()).await?;
             app.vault.sync().await;
             Ok(())
         }
@@ -425,17 +522,16 @@ pub async fn cancel(app: &Arc<App>, caller: &Caller, WriteId { write_id }: Write
 }
 
 async fn notify_unsaved(app: &App, write: &PendingWrite, what: &str) {
-    let op = match write.op {
-        Op::Change => "password change",
-        Op::Create => "new login",
+    let (op, secret) = match write.op {
+        Op::Change => ("password change", "password"),
+        Op::Create => ("new login", "password"),
+        Op::Totp => ("TOTP key", "key"),
     };
-    app.hark
-        .notify(&format!(
-            "The {op} for {} ({}) {what}. The broker keeps the password, encrypted. Run 'agent-vault pending' to see it.",
-            write.host,
-            prompt::name(&write.name)
-        ))
-        .await;
+    app.devices.notify(&format!(
+        "The {op} for {} ({}) {what}. The broker keeps the {secret}, encrypted. Run 'agent-vault pending' to see it.",
+        write.host,
+        prompt::name(&write.name)
+    ));
 }
 
 /// The pending files and their contents. A file that is not JSON is not a change.
@@ -587,13 +683,11 @@ async fn report_interrupted(app: &App) {
         return;
     }
     log::event(json!({ "event": "interrupted", "count": sites.len() }));
-    app.hark
-        .notify(&format!(
-            "agent-vault restarted during {} unsaved change(s) ({}). Nothing was saved to Bitwarden. Run 'agent-vault pending' to see them.",
-            sites.len(),
-            sites.join(", ")
-        ))
-        .await;
+    app.devices.notify(&format!(
+        "agent-vault restarted during {} unsaved change(s) ({}). Nothing was saved to Bitwarden. Run 'agent-vault pending' to see them.",
+        sites.len(),
+        sites.join(", ")
+    ));
 }
 
 /// Closes the changes that the agent did not confirm or cancel in time.

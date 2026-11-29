@@ -397,6 +397,12 @@ impl Account {
         self.request(reqwest::Method::PUT, &format!("/ciphers/{id}"), Some(&item)).await;
     }
 
+    pub async fn set_totp(&self, id: &str, totp: &str) {
+        let mut item = self.request(reqwest::Method::GET, &format!("/ciphers/{id}"), None).await;
+        item["login"]["totp"] = encrypt(&self.keys, totp).into();
+        self.request(reqwest::Method::PUT, &format!("/ciphers/{id}"), Some(&item)).await;
+    }
+
     pub async fn set_notes(&self, id: &str, notes: &str) {
         let mut item = self.request(reqwest::Method::GET, &format!("/ciphers/{id}"), None).await;
         item["notes"] = encrypt(&self.keys, notes).into();

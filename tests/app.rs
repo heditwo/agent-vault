@@ -18,14 +18,14 @@ const NEWER_BUILD: &str = "2222222222222222222222222222222222222222";
 
 /// Starts a request that stays open on the phone, so the app can answer it.
 async fn open_request(broker: &Broker, body: Value) -> tokio::task::JoinHandle<(u16, Value)> {
-    broker.hark.set_phone(Phone::Waits);
+    broker.phone.set_phone(Phone::Waits);
     let url = broker.url("/secret");
-    let before = broker.hark.prompts().len();
+    let before = broker.phone.prompts().len();
     let agent = tokio::spawn(async move {
         let response = reqwest::Client::new().post(url).json(&body).send().await.unwrap();
         (response.status().as_u16(), response.json().await.unwrap())
     });
-    broker.hark.wait_for_prompts(before + 1).await;
+    broker.phone.wait_for_prompts(before + 1).await;
     agent
 }
 
@@ -57,7 +57,10 @@ async fn the_app_pairs_with_a_ticket_and_shows_the_state_of_the_vault() {
     assert_eq!(paired.busy, None, "the Pair button is ready again");
     assert_eq!(paired.notice.map(|notice| (notice.text, notice.error)), Some(("Paired with the vault.".into(), false)));
     assert!(app.has_saved_broker(), "the app finds its broker again at the next start");
-    assert_eq!(broker.run(&["status"], "").await.stdout.lines().last().unwrap(), "Paired devices (1): Windows PC.");
+    assert_eq!(
+        broker.run(&["status"], "").await.stdout.lines().last().unwrap(),
+        "Paired devices (2): phone, Windows PC."
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -134,7 +137,7 @@ async fn a_card_and_a_new_login_name_their_kind_in_the_parts() {
     assert_eq!(card.await.unwrap().0, 403);
     app.wait_for("an empty list", |s| s.items.is_empty()).await;
 
-    broker.hark.set_phone(Phone::Waits);
+    broker.phone.set_phone(Phone::Waits);
     let url = broker.url("/create");
     let create = tokio::spawn(async move {
         let body = json!({ "url": "https://new.example/signup", "user": "me@new.example", "reason": "Sign up" });
@@ -155,7 +158,7 @@ async fn a_request_that_the_phone_answered_first_shows_why_the_click_did_nothing
     let agent = open_request(&broker, github()).await;
     let id = app.wait_for("the request", |s| !s.items.is_empty()).await.items[0].id.clone();
 
-    broker.hark.answer("denied");
+    broker.phone.answer("denied");
     assert_eq!(agent.await.unwrap().0, 403);
     app.send(Command::Approve(id));
 
@@ -204,7 +207,7 @@ async fn forget_this_vault_removes_the_pairing_on_both_sides() {
     assert!(!app.has_saved_broker());
     assert_eq!(
         broker.run(&["status"], "").await.stdout.lines().last().unwrap(),
-        "Paired devices (1): Laptop.",
+        "Paired devices (2): phone, Laptop.",
         "only the PC that asked is removed"
     );
     assert!(other.open_requests().await.is_ok(), "the other device is still paired");
@@ -231,7 +234,7 @@ async fn a_pc_that_the_person_removed_on_the_vault_machine_goes_back_to_the_pair
     assert!(shown.items.is_empty(), "a removed PC shows no request");
     assert_eq!(shown.notice.map(|notice| notice.text), Some("This PC was removed from the vault.".into()));
     assert!(!app.has_saved_broker(), "the app does not try the old pairing for ever");
-    broker.hark.answer("denied");
+    broker.phone.answer("denied");
     assert_eq!(agent.await.unwrap().0, 403);
 }
 

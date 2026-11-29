@@ -4,6 +4,7 @@
 
 use std::{fs, io, path::PathBuf, time::Duration};
 
+use agent_vault_protocol::PushRegistration;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,6 +25,8 @@ pub struct Device {
     created: String,
     #[serde(default)]
     pub passkey: Option<Passkey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushRegistration>,
 }
 
 /// What the person sees of a paired device.
@@ -103,7 +106,7 @@ impl PairedDevices {
         }
         let mut devices = self.all();
         devices.retain(|device| device.endpoint != endpoint);
-        devices.push(Device { name: name.to_owned(), endpoint, created: log::timestamp(), passkey });
+        devices.push(Device { name: name.to_owned(), endpoint, created: log::timestamp(), passkey, push: None });
         self.save(&devices).map_err(|e| format!("Could not save the device: {e}"))?;
         let _ = fs::remove_file(self.ticket_file());
         log::event(
@@ -161,6 +164,16 @@ impl PairedDevices {
             log::event(json!({ "event": "device_removed", "name": name, "count": removed }));
         }
         Ok(removed)
+    }
+
+    /// Saves where the broker sends this device's push notifications.
+    pub async fn set_push(&self, endpoint: EndpointId, push: PushRegistration) -> Result<(), String> {
+        let _guard = self.change.lock().await;
+        let mut devices = self.all();
+        let device =
+            devices.iter_mut().find(|device| device.endpoint == endpoint).ok_or(agent_vault_protocol::NOT_PAIRED)?;
+        device.push = Some(push);
+        self.save(&devices).map_err(|e| format!("Cannot save the device list: {e}"))
     }
 
     /// Saves a passkey after use: its signature counter changed.

@@ -9,8 +9,12 @@ name = "agent-vaultd"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 agent-vault-protocol = { version = "0.1.0", path = "crates/protocol" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+curve25519-dalek = "4.1"
+getrandom = "0.2"
+hkdf = "0.12"
 humantime = "2.4.0"
 iroh = "1.5.0"
 libc = "0.2"

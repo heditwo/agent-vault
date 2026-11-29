@@ -8,6 +8,7 @@
 | `crates/protocol` | The protocol between the broker and the desktop app. |
 | `crates/client` | The desktop app's connection to the broker, without a window. The app uses it, and the tests run it. |
 | `desktop/` | The desktop app, made with [Rune](https://github.com/anomalyco/rune). |
+| `ios/` | The iPhone app: SwiftUI on the same connection code, built on Linux with xtool. See [ios/README.md](../ios/README.md). |
 | `tests/` | Tests that run the real broker against a real Vaultwarden server. |
 | `agent-vault` | A short script that runs the `agent-vaultd` that is next to it. |
 | `install.sh`, `agent-vault.service` | The install and the systemd user service. |
@@ -19,10 +20,11 @@ The broker's modules:
 | --- | --- |
 | `http`, `mcp` | The ways in for programs. |
 | `control`, `cli` | The control socket and the subcommands that use it. The master password goes only here. |
-| `secrets`, `writes` | Read an item. Change a password or save a new login. |
+| `secrets`, `writes` | Read an item. Change a password, save a new login, or save a TOTP key. |
+| `codes` | The code for a TOTP key from the agent, and the accounts of a Google Authenticator export. |
 | `approvals`, `prompt` | Who may get what, and the text that the person decides from. |
 | `vault/` | The Bitwarden vault, on rbw's library: `store`, `server`, `items`, `limit`. |
-| `hark`, `devices`, `github` | The phone, the paired desktops, and the desktop builds. |
+| `devices`, `push`, `github` | The paired devices, the pushes to the iPhone app, and the desktop builds. |
 
 The desktop app's modules:
 
@@ -58,7 +60,8 @@ What is real and what is a stand-in:
 | The broker | Real: the `agent-vaultd` binary. |
 | The Bitwarden server | Real: Vaultwarden. |
 | Bitwarden's cloud (new-device check) | A stand-in in front of Vaultwarden, written from Bitwarden's server source. |
-| Hark | A stand-in. |
+| The iPhone | A stand-in: a paired device that answers over iroh, as the app does. |
+| The push relay | A stand-in that keeps what the broker sends. |
 | GitHub's releases API | A stand-in. |
 | The desktop app's connection | Real code, with no relay: it connects on this machine. |
 | The app's window, tray, corner card, notifications and installer | Not tested. Windows code is only compiled, on GitHub. |

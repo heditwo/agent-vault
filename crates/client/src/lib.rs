@@ -13,7 +13,9 @@ use std::{
     time::Duration,
 };
 
-use agent_vault_protocol::{ALPN, HistoryEntry, Item, NOT_PAIRED, Password, Request, Ticket, call, fetch};
+use agent_vault_protocol::{
+    ALPN, HistoryEntry, Item, NOT_PAIRED, Password, PushRegistration, Request, Ticket, call, fetch,
+};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{Connection, presets},
@@ -51,6 +53,10 @@ pub enum Command {
     UnlockVault(Password),
     LockVault,
     DismissNotice,
+    /// Where the broker sends this phone's pushes. Sent again after each new connection.
+    RegisterPush(PushRegistration),
+    /// A Live Activity that the phone shows for an open request.
+    RegisterActivity { id: String, token: String },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -340,6 +346,9 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
     let mut update_check = tokio::time::Instant::now() + Duration::from_secs(20);
     // The History page asked for its list while there was no connection.
     let mut history_wanted = false;
+    // The push address, for each new connection, and the Live Activities that wait for one.
+    let mut push: Option<PushRegistration> = None;
+    let mut activities: Vec<Request> = Vec::new();
 
     loop {
         if session.connection.is_none() && !session.connecting && tokio::time::Instant::now() >= retry {
@@ -371,6 +380,7 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
                         net.show(|s| { s.busy = Some(Busy::Pair); s.pair_error = None; s.notice = None; });
                         match pair(&net, &session, &ticket).await {
                             Ok(conn) => {
+                                send_quietly(conn.clone(), push.clone().map(|push| Request::RegisterPush { push }));
                                 session.open(conn);
                                 net.show(|s| {
                                     *s = Snapshot {
@@ -405,6 +415,16 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
                         }
                     }
                     Command::DismissNotice => net.show(|s| s.notice = None),
+                    Command::RegisterPush(registration) => {
+                        push = Some(registration);
+                        if let Some(conn) = session.connection.clone() {
+                            send_quietly(conn, push.clone().map(|push| Request::RegisterPush { push }));
+                        }
+                    }
+                    Command::RegisterActivity { id, token } => match session.connection.clone() {
+                        Some(conn) => send_quietly(conn, Some(Request::RegisterActivity { id, token })),
+                        None => activities.push(Request::RegisterActivity { id, token }),
+                    },
                     Command::LoadHistory => {
                         history_wanted = session.connection.is_none();
                         load_history_into(&mut net, &session).await;
@@ -423,6 +443,10 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
             event = event_rx.recv() => match event {
                 Some((from, _)) if from != session.generation => {}
                 Some((_, Event::Connected(Ok(conn)))) => {
+                    send_quietly(conn.clone(), push.clone().map(|push| Request::RegisterPush { push }));
+                    for request in activities.drain(..) {
+                        send_quietly(conn.clone(), Some(request));
+                    }
                     session.open(conn);
                     net.show(|s| s.link = Link::Connected);
                     if std::mem::take(&mut history_wanted) {
@@ -567,9 +591,24 @@ async fn run_command(net: &mut Net, conn: &Connection, command: Command) -> bool
             net.show(|s| s.busy = Some(Busy::Deny(id.clone())));
             answer(net, call(conn, &Request::Deny { id }).await);
         }
-        Command::Pair(_) | Command::Unpair | Command::LoadHistory | Command::DismissNotice => {}
+        Command::Pair(_)
+        | Command::Unpair
+        | Command::LoadHistory
+        | Command::DismissNotice
+        | Command::RegisterPush(_)
+        | Command::RegisterActivity { .. } => {}
     }
     false
+}
+
+/// Sends a request that the person does not wait for. A failure shows nothing: the next
+/// connection sends the push address again.
+fn send_quietly(conn: Connection, request: Option<Request>) {
+    if let Some(request) = request {
+        tokio::spawn(async move {
+            let _ = call(&conn, &request).await;
+        });
+    }
 }
 
 /// Ends an Approve or a Deny. The request leaves the list with the next answer of the poll.

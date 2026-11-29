@@ -25,7 +25,7 @@ use rbw::{api::TwoFactorProviderType, error::Error as RbwError, locked};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub use self::items::Entry;
+pub use self::items::{Entry, totp};
 use self::{
     items::Unlocked,
     limit::Limit,
@@ -275,6 +275,19 @@ struct State {
     /// The server refused the refresh token. Only a new login helps.
     login_refused: bool,
     limit: Limit,
+}
+
+/// A login as the broker saw it when a change started.
+pub struct Seen<'a> {
+    pub password: Option<&'a str>,
+    pub notes: Option<&'a str>,
+    pub totp: Option<&'a str>,
+}
+
+/// The parts of a login that a change sets. `None` keeps a part as it is.
+pub struct Edit<'a> {
+    pub password: Option<&'a str>,
+    pub totp: Option<&'a str>,
 }
 
 pub struct Vault {
@@ -729,16 +742,10 @@ impl Vault {
         rbw::pwgen::pwgen(kind, length as usize)
     }
 
-    /// Saves a new password for a login, only if the item on the server still has
-    /// `old_password` and `notes`. All other parts of the item stay as they are, and the old
-    /// password goes to the front of the item's password history.
-    pub async fn set_password(
-        &self,
-        id: &str,
-        old_password: Option<&str>,
-        notes: Option<&str>,
-        new_password: &str,
-    ) -> Result<(), String> {
+    /// Saves a new password or TOTP key for a login, only if the item on the server still has
+    /// what the broker saw at the request. All other parts of the item stay as they are, and the
+    /// old password goes to the front of the item's password history.
+    pub async fn update_login(&self, id: &str, seen: &Seen<'_>, edit: &Edit<'_>) -> Result<(), String> {
         let (account, session) = self.logged_in().ok_or("No Bitwarden account is set up.")?;
         let server = Server::new(&account.server);
         let token = self.access_token(&server, &session, false).await?;
@@ -764,17 +771,27 @@ impl Vault {
             let saved_password = cipher["login"]["password"].as_str();
             let current = items::decrypt_optional(&key, saved_password)?;
             let current_notes = items::decrypt_optional(&key, cipher["notes"].as_str())?;
-            if cipher["login"].is_null() || current.as_deref() != old_password || current_notes.as_deref() != notes {
+            let current_totp = items::decrypt_optional(&key, cipher["login"]["totp"].as_str())?;
+            if cipher["login"].is_null()
+                || current.as_deref() != seen.password
+                || current_notes.as_deref() != seen.notes
+                || (edit.totp.is_some() && current_totp.as_deref() != seen.totp)
+            {
                 return Err("The item changed in the vault after the request.".into());
             }
-            let now = humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string();
             let mut request = server::edit_request(&cipher);
-            request["login"]["password"] = items::encrypt(&key, new_password)?.into();
-            request["login"]["passwordRevisionDate"] = now.clone().into();
-            if let (Some(saved), true) = (saved_password, current.is_some_and(|old| !old.is_empty())) {
-                let mut history = request["passwordHistory"].as_array().cloned().unwrap_or_default();
-                history.insert(0, json!({ "lastUsedDate": now, "password": saved }));
-                request["passwordHistory"] = history.into();
+            if let Some(new_password) = edit.password {
+                let now = humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string();
+                request["login"]["password"] = items::encrypt(&key, new_password)?.into();
+                request["login"]["passwordRevisionDate"] = now.clone().into();
+                if let (Some(saved), true) = (saved_password, current.is_some_and(|old| !old.is_empty())) {
+                    let mut history = request["passwordHistory"].as_array().cloned().unwrap_or_default();
+                    history.insert(0, json!({ "lastUsedDate": now, "password": saved }));
+                    request["passwordHistory"] = history.into();
+                }
+            }
+            if let Some(totp) = edit.totp {
+                request["login"]["totp"] = items::encrypt(&key, totp)?.into();
             }
             request
         };
@@ -784,7 +801,14 @@ impl Vault {
         })
     }
 
-    pub async fn add_login(&self, name: &str, user: &str, website: &str, password: &str) -> Result<(), String> {
+    pub async fn add_login(
+        &self,
+        name: &str,
+        user: &str,
+        website: &str,
+        password: &str,
+        totp: Option<&str>,
+    ) -> Result<(), String> {
         let (account, session) = self.logged_in().ok_or("No Bitwarden account is set up.")?;
         let (name, data) = {
             let (keys, _) = self.unlocked().ok_or("The vault is locked.")?;
@@ -792,7 +816,7 @@ impl Vault {
             let data = rbw::db::EntryData::Login {
                 username: Some(encrypt(user)?),
                 password: Some(encrypt(password)?),
-                totp: None,
+                totp: totp.map(encrypt).transpose()?,
                 uris: vec![rbw::db::Uri { uri: encrypt(website)?, match_type: None }],
             };
             (encrypt(name)?, data)

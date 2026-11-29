@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::{app::App, approvals::Caller, log, mcp::VaultMcp, reply::Reply, secrets, vault::VaultState, writes};
+use crate::{app::App, approvals::Caller, codes, log, mcp::VaultMcp, reply::Reply, secrets, vault::VaultState, writes};
 
 pub const MAX_BODY_BYTES: usize = 4096;
 
@@ -56,6 +56,20 @@ async fn create(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     }
 }
 
+async fn set_totp(State(app): State<Arc<App>>, body: Bytes) -> Reply {
+    match parse(&body, WRITE_USAGE) {
+        Ok(request) => either(writes::set_totp(&app, &Caller::http(), request).await),
+        Err(reply) => reply,
+    }
+}
+
+async fn code(body: Bytes) -> Reply {
+    match parse(&body, "Send 'secret'.") {
+        Ok(request) => either(codes::generate(request)),
+        Err(reply) => reply,
+    }
+}
+
 async fn confirm(State(app): State<Arc<App>>, body: Bytes) -> Reply {
     match parse(&body, WRITE_ID_USAGE) {
         Ok(write) => either(writes::confirm(&app, &Caller::http(), write).await),
@@ -76,7 +90,6 @@ pub async fn status(app: &App) -> Reply {
         "ok": true,
         "unlocked": state == VaultState::Unlocked,
         "state": state.as_str(),
-        "hark": app.hark.has_token(),
     }))
 }
 
@@ -120,6 +133,8 @@ pub fn router(app: Arc<App>, stop: &CancellationToken) -> Router {
         .route("/secret", post(secret))
         .route("/change", post(change))
         .route("/create", post(create))
+        .route("/totp", post(set_totp))
+        .route("/code", post(code))
         .route("/confirm", post(confirm))
         .route("/cancel", post(cancel))
         .fallback(|| async { Reply::error(StatusCode::NOT_FOUND, "Not found.") })

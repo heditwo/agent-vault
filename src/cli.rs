@@ -1,15 +1,15 @@
 //! The subcommands of `agent-vaultd`. The `agent-vault` script forwards to them, so the text
-//! for the person names `agent-vault`. `paths`, `hark-token`, `history` and `logs` work without
+//! for the person names `agent-vault`. `paths`, `github-token`, `history` and `logs` work without
 //! a broker. The others ask the running broker on the control socket (see `control`).
 //!
-//! The master password and the Hark and GitHub tokens come from the terminal without echo, or
+//! The master password and the GitHub token come from the terminal without echo, or
 //! from stdin with `--password-stdin` (`--stdin` for a token). They never come from an argument or an
 //! environment variable: other processes can read both (in `/proc/PID/cmdline` and
 //! `/proc/PID/environ`, and in `ps`).
 
 use std::{
     fs,
-    io::{self, BufRead as _, IsTerminal as _, Read as _, Write as _},
+    io::{self, BufRead as _, Read as _, Write as _},
     os::{
         fd::AsRawFd as _,
         unix::{net::UnixStream, process::CommandExt as _},
@@ -33,7 +33,6 @@ const USAGE: &str = "Usage: agent-vault COMMAND
   status                               Show the vault state and the paired devices
   sync                                 Get the newest items from Bitwarden
   revoke                               Remove all approvals; the vault stays unlocked
-  hark-token [--paste | --stdin]       Make the broker's Hark token in the browser, or paste one
   github-token [--stdin]               Save the GitHub token that gets the desktop builds
   desktop-update                       Get the newest desktop build from GitHub now
   logs                                 Follow the request log
@@ -41,7 +40,7 @@ const USAGE: &str = "Usage: agent-vault COMMAND
   pending                              Show the changes that were not saved to Bitwarden
   pending show ID                      Show one of them, with its passwords
   pending clear ID|--all               Delete one of them, or all
-  device add [NAME]                    Show a one-time ticket to pair the desktop app
+  device add [NAME]                    Show a one-time ticket to pair the iPhone or desktop app
   device list                          List the paired devices
   device remove NAME                   Remove a paired device
   paths                                Show the files and sockets that the broker uses
@@ -52,22 +51,6 @@ SERVER-URL is https://vault.bitwarden.com when there is no account yet.
 that the command asks for is then one line on stdin. 'pending show' and 'device add'
 ask for the master password again.";
 
-const HARK_LOGIN: &[&str] = &[
-    "-y",
-    "harkctl@0.8.2",
-    "auth",
-    "login",
-    "--client-name",
-    "Agent Vault",
-    "--expires-in",
-    "90d",
-    "--scope",
-    "notifications:send",
-    "--scope",
-    "interactions:create",
-    "--scope",
-    "interactions:read",
-];
 const DEFAULT_HISTORY: usize = 20;
 
 /// Login can wait for the server and for a slow key derivation.
@@ -89,7 +72,6 @@ pub fn run(args: &[String]) -> Option<i32> {
         "sync" => no_options(rest).and_then(|()| sync()),
         "revoke" => no_options(rest).and_then(|()| revoke()),
         "paths" => no_options(rest).and_then(|()| paths()),
-        "hark-token" => hark_token(rest),
         "github-token" => github_token(rest),
         "desktop-update" => no_options(rest).and_then(|()| desktop_update()),
         "logs" => no_options(rest).and_then(|()| logs()),
@@ -160,7 +142,7 @@ fn stdin_line() -> Result<String, String> {
 /// types.
 fn terminal_line(prompt: &str, echo: bool) -> Result<String, String> {
     let no_terminal =
-        |_| "There is no terminal to type in. Use --password-stdin, or --stdin for 'hark-token'.".to_owned();
+        |_| "There is no terminal to type in. Use --password-stdin, or --stdin for 'github-token'.".to_owned();
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").map_err(no_terminal)?;
     (&tty).write_all(prompt.as_bytes()).map_err(no_terminal)?;
     let fd = tty.as_raw_fd();
@@ -356,9 +338,6 @@ fn status() -> Outcome {
     if answer["login_refused"] == true {
         println!("The server no longer accepts the saved login. Run 'agent-vault login' again.");
     }
-    if answer["hark"] == false {
-        println!("There is no Hark token, so the phone gets no prompts. Run 'agent-vault hark-token'.");
-    }
     if answer["github"] == false {
         println!("There is no GitHub token, so the broker gets no new desktop builds. Run 'agent-vault github-token'.");
     }
@@ -404,7 +383,6 @@ fn table(rows: &[Vec<String>]) {
 fn paths() -> Outcome {
     let config = Config::from_env()?;
     println!("data_dir: {}", config.data_dir.display());
-    println!("hark_token_file: {}", config.hark_token_file.display());
     println!("github_token_file: {}", config.github_token_file.display());
     println!("control_socket: {}", config.control_socket.display());
     println!("port: {}", config.port);
@@ -473,54 +451,6 @@ fn local_time(unix_seconds: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
-/// Signs in to Hark in the browser with `harkctl`, which asks for only the permissions that
-/// the broker needs. harkctl writes the new token to a file in a private directory, and the
-/// token never goes to an argument or an environment variable.
-fn hark_login(config: &Config) -> Result<String, String> {
-    let parent = config.control_socket.parent().unwrap_or(&config.data_dir);
-    let dir = parent.join(format!("hark-login-{}", files::random_id()));
-    files::create_private_dir(&dir).map_err(|e| format!("Cannot make {}: {e}", dir.display()))?;
-    let file = dir.join("config.json");
-    let status = Command::new("npx").args(HARK_LOGIN).env("HARK_CONFIG", &file).stdout(Stdio::null()).status();
-    let saved = fs::read_to_string(&file);
-    let _ = fs::remove_dir_all(&dir);
-    match status {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err("The Hark sign-in needs npx (Node.js). Or use 'agent-vault hark-token --paste'.".into());
-        }
-        Err(e) => return Err(format!("Cannot run npx: {e}")),
-        Ok(status) if !status.success() => return Err("The Hark sign-in did not finish.".into()),
-        Ok(_) => {}
-    }
-    let saved: Value = saved.ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    saved["token"].as_str().map(str::to_owned).ok_or_else(|| "The Hark sign-in gave no token.".into())
-}
-
-fn hark_token(rest: &[String]) -> Outcome {
-    let config = Config::from_env()?;
-    let token = match rest {
-        [] => hark_login(&config)?,
-        // At a terminal the token is read without echo. From a pipe, it is read from the pipe.
-        [option] if option == "--paste" => {
-            Input { from_stdin: !io::stdin().is_terminal() }.secret("Hark token (hark_...): ")?
-        }
-        [option] if option == "--stdin" => Input { from_stdin: true }.secret("")?,
-        _ => return Err(Failure::Usage),
-    };
-    let file = config.hark_token_file;
-    let token = token.trim();
-    if !token.starts_with("hark_") || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(Failure::Message("A Hark token starts with 'hark_' and is one word.".into()));
-    }
-    save_token(&file, token)?;
-    // A broker that runs takes the token at once. A restart would lock the vault.
-    match call("POST", "/hark", None) {
-        Ok((200, _)) => println!("Saved the Hark token. The broker uses it now."),
-        _ => println!("Saved the Hark token in {}. The broker uses it at its next start.", file.display()),
-    }
-    Ok(())
-}
-
 /// Saves the GitHub token after GitHub accepted it for the releases. Only this file holds it.
 fn github_token(rest: &[String]) -> Outcome {
     let input = match rest {
@@ -586,7 +516,7 @@ fn pending_list() -> Outcome {
     }
     table(&rows);
     println!();
-    println!("To see the passwords: agent-vault pending show <id>");
+    println!("To see the passwords and keys: agent-vault pending show <id>");
     Ok(())
 }
 
@@ -601,6 +531,8 @@ fn pending_show(id: &str, input: Input) -> Outcome {
         ("User", "username"),
         ("Old password", "old_password"),
         ("New password", "new_password"),
+        ("Old TOTP key", "old_totp"),
+        ("New TOTP key", "new_totp"),
         ("Created", "created"),
     ] {
         println!("{:<14} {}", format!("{label}:"), text(&change[field]));
