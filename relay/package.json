@@ -1,0 +1,15 @@
+{
+  "name": "agent-vault-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.0.0",
+    "@types/bun": "latest",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.169.1"
+  }
+}

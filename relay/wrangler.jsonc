@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-vault-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "observability": { "enabled": false },
+  "vars": {
+    "TEAM_ID": "7Z5R3BPD67",
+    "APNS_KEY_ID": "XPXS84U8WU",
+    // xtool adds a prefix to the app's bundle ID when it registers the app.
+    "BUNDLE_ID": "XTL-A6AFE655.dev.heditwo.agentvault"
+  },
+  // 30 pushes a minute for each phone: a burst of requests, never a stream.
+  "ratelimits": [{ "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } }]
+  // The APNs key is a secret: see README.md.
+}
