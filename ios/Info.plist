@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Agent Vault</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Face ID confirms that you approve a request.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>The camera reads the pairing QR code from agent-vault device add.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>The app connects directly to the vault computer when both are on the same network.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.heditwo.agentvault</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>agentvault</string>
+			</array>
+		</dict>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+</dict>
+</plist>

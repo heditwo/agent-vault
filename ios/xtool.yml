@@ -1,0 +1,13 @@
+version: 1
+bundleID: dev.heditwo.agentvault
+product: AgentVault
+infoPath: Info.plist
+entitlementsPath: AgentVault.entitlements
+iconPath: Resources/AppIcon.png
+extensions:
+  - product: AgentVaultWidget
+    infoPath: Widget-Info.plist
+    entitlementsPath: Extension.entitlements
+  - product: AgentVaultNotifications
+    infoPath: Notifications-Info.plist
+    entitlementsPath: Extension.entitlements
