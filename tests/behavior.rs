@@ -42,7 +42,7 @@ async fn a_denied_request_gets_nothing() {
     let (status, body) = broker.post("/secret", github()).await;
 
     assert_eq!(status, 403);
-    assert_eq!(body, json!({ "status": "denied", "error": "The user did not approve this request." }));
+    assert_eq!(body, json!({ "status": "denied", "error": "The user denied this request." }));
 }
 
 #[tokio::test]
@@ -69,6 +69,16 @@ async fn an_unanswered_prompt_expires() {
 
     assert_eq!(status, 403);
     assert_eq!(body["status"], "expired");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("expired") && !error.contains("denied"), "an expired request is not a denial: {error}");
+    assert_eq!(broker.history().last().unwrap()["status"], "expired");
+
+    let mut mcp = broker.mcp().await;
+    let result = mcp.call("get_login", json!({ "url": "https://gitlab.com", "reason": "Sign in" }), None).await;
+    assert_eq!(result["status"], 404, "a site with no login gets no prompt: {result}");
+    let result = mcp.call("get_login", github(), Some("ses_expiry")).await;
+    assert_eq!((&result["ok"], &result["status"]), (&json!(false), &json!(403)), "{result}");
+    assert!(result["error"].as_str().unwrap().contains("did not answer in time"), "{result}");
 }
 
 #[tokio::test]

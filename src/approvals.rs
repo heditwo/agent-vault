@@ -89,10 +89,14 @@ impl Approval {
                 StatusCode::FORBIDDEN,
                 json!({ "status": "used", "error": "This one-use approval was already used. Send a new request." }),
             )),
-            Approval::Refused(status) => Err(Reply::new(
-                StatusCode::FORBIDDEN,
-                json!({ "status": status, "error": "The user did not approve this request." }),
-            )),
+            Approval::Refused(status) => {
+                let error = if status == EXPIRED {
+                    "The request expired: the user did not answer in time. Ask again only if the user says so."
+                } else {
+                    "The user denied this request."
+                };
+                Err(Reply::new(StatusCode::FORBIDDEN, json!({ "status": status, "error": error })))
+            }
             Approval::NobodyToAsk => Err(Reply::error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Nobody can approve this request: no device is paired. Ask the user to pair the iPhone app or the desktop app with 'agent-vault device add'.",
