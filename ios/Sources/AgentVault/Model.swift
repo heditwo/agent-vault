@@ -189,14 +189,14 @@ final class Model {
         }
     }
 
-    /// A request that another device answered while this phone did not get the end push.
+    /// Ends the Live Activities whose request expired. The broker ends the answered ones with a
+    /// push. The list of open requests is not a sign of an answer: it is empty for a moment after
+    /// each new connection, and a request that just came in may not be in it yet.
     private func endFinishedActivities(open: Set<String>) {
         for activity in Activity<RequestAttributes>.activities {
-            guard let message = activity.content.state.message, message.status == "open", !open.contains(message.id) else { continue }
-            if message.expiresDate < .now {
+            guard let message = activity.content.state.message, message.status == "open" else { continue }
+            if message.expiresDate < .now, !open.contains(message.id) {
                 finishActivity(message.id, status: "expired")
-            } else if snap.vault != "unknown" {
-                Task { await activity.end(nil, dismissalPolicy: .immediate) }
             }
         }
     }
