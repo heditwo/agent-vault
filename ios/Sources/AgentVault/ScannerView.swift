@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import SwiftUI
 
 /// Reads one QR code that holds a pairing ticket (`av1.…`).
@@ -65,4 +66,14 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         found?(code)
     }
+}
+
+/// The pairing ticket in a photo of its QR code, for example a screenshot of the terminal.
+func ticketInImage(_ data: Data) -> String? {
+    guard let image = CIImage(data: data),
+          let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
+    else { return nil }
+    return detector.features(in: image)
+        .compactMap { ($0 as? CIQRCodeFeature)?.messageString?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { $0.hasPrefix("av1.") }
 }

@@ -1,3 +1,4 @@
+import PhotosUI
 import Shared
 import SwiftUI
 
@@ -41,6 +42,8 @@ struct SetupPanel: View {
     @Environment(Model.self) private var model
     @State private var ticket = ""
     @State private var scanning = false
+    @State private var photo: PhotosPickerItem?
+    @State private var photoError: String?
 
     var body: some View {
         let busy = model.isBusy("pair")
@@ -63,11 +66,29 @@ struct SetupPanel: View {
                         Image(systemName: "qrcode.viewfinder").foregroundStyle(Theme.accent)
                     }
                     .accessibilityLabel("Scan")
+                    PhotosPicker(selection: $photo, matching: .images) {
+                        Image(systemName: "photo").foregroundStyle(Theme.accent)
+                    }
+                    .accessibilityLabel("Choose a photo")
                 }
             }
-            Problem(message: model.snap.pairError)
+            Problem(message: photoError ?? model.snap.pairError)
             DesktopButton(label: busy ? "Pairing…" : "Pair", tone: .primary, enabled: ready, busy: busy, grow: true) {
                 model.pair(ticket)
+            }
+        }
+        .onChange(of: photo) { _, item in
+            guard let item else { return }
+            photo = nil
+            Task {
+                let data = try? await item.loadTransferable(type: Data.self)
+                guard let code = data.flatMap(ticketInImage) else {
+                    photoError = "No ticket in this photo."
+                    return
+                }
+                photoError = nil
+                ticket = code
+                model.pair(code)
             }
         }
         .sheet(isPresented: $scanning) {
