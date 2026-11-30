@@ -3,6 +3,7 @@ import Foundation
 import LocalAuthentication
 import Observation
 import Shared
+import SwiftUI
 import UIKit
 import UserNotifications
 
@@ -58,6 +59,24 @@ final class Model {
 
     func isBusy(_ kind: String, _ id: String? = nil) -> Bool {
         snap.busy?.kind == kind && (id == nil || snap.busy?.id == id)
+    }
+
+    private var backgroundSince: Date?
+
+    /// iOS closes the connection soon after the app leaves the screen. Back on the screen, the
+    /// app connects again at once instead of waiting for the old connection to fail.
+    func phaseChanged(to phase: ScenePhase) {
+        switch phase {
+        case .background:
+            backgroundSince = Date()
+        case .active:
+            if let since = backgroundSince, Date().timeIntervalSince(since) > 5 {
+                core?.send(["op": "reconnect"])
+            }
+            backgroundSince = nil
+        default:
+            break
+        }
     }
 
     func pair(_ ticket: String) { core?.send(["op": "pair", "ticket": ticket]) }

@@ -6,12 +6,14 @@ import UserNotifications
 struct AgentVaultApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = Model.shared
+    @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(model)
                 .tint(Theme.accent)
+                .onChange(of: phase) { _, phase in model.phaseChanged(to: phase) }
                 .onOpenURL { url in
                     switch Links.parse(url) {
                     case let (.approve, id)?: Task { await model.approveWhenReady(id) }

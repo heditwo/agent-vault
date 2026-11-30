@@ -37,6 +37,7 @@ enum Request {
     DismissNotice,
     RegisterPush { push: PushRegistration },
     RegisterActivity { id: String, token: String },
+    Reconnect,
 }
 
 fn command(text: &str) -> Option<Command> {
@@ -51,6 +52,7 @@ fn command(text: &str) -> Option<Command> {
         Request::DismissNotice => Command::DismissNotice,
         Request::RegisterPush { push } => Command::RegisterPush(push),
         Request::RegisterActivity { id, token } => Command::RegisterActivity { id, token },
+        Request::Reconnect => Command::Reconnect,
     })
 }
 

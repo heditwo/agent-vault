@@ -1,3 +1,5 @@
 /target
 /desktop/target
 __pycache__/
+/crates/*/target
+/crates/*/Cargo.lock

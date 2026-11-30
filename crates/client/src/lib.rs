@@ -57,6 +57,9 @@ pub enum Command {
     RegisterPush(PushRegistration),
     /// A Live Activity that the phone shows for an open request.
     RegisterActivity { id: String, token: String },
+    /// Connects again now. The iPhone app sends it when it comes back to the screen: iOS closed
+    /// the connection while the app was in the background.
+    Reconnect,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -130,6 +133,15 @@ impl Notice {
 }
 
 const RETRY: Duration = Duration::from_secs(10);
+/// A failed try shows "Offline" only after this long without a connection. Before that the app
+/// keeps "Connecting…": the first try after a start or a wake often fails while the network
+/// finds a path.
+const OFFLINE_AFTER: Duration = Duration::from_secs(15);
+
+/// The wait before the next try: 1, 2, 4, 8, then 10 seconds.
+fn backoff(failures: u32) -> Duration {
+    Duration::from_secs(1u64 << failures.saturating_sub(1).min(4)).min(RETRY)
+}
 
 /// What a broker that is older than a request answers to it.
 const UNKNOWN_REQUEST: &str = "The request is not valid.";
@@ -343,6 +355,9 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
     let mut session =
         Session { endpoint, local_broker, connection: None, connecting: false, generation: 0, events };
     let mut retry = tokio::time::Instant::now();
+    // The failed tries since the last connection, and when the first of them was.
+    let mut failures = 0u32;
+    let mut offline_since: Option<tokio::time::Instant> = None;
     let mut update_check = tokio::time::Instant::now() + Duration::from_secs(20);
     // The History page asked for its list while there was no connection.
     let mut history_wanted = false;
@@ -421,6 +436,13 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
                             send_quietly(conn, push.clone().map(|push| Request::RegisterPush { push }));
                         }
                     }
+                    Command::Reconnect => {
+                        if session.connection.is_some() {
+                            session.close();
+                            net.show(|s| { s.items.clear(); s.busy = None; s.link = Link::Connecting; });
+                        }
+                        retry = tokio::time::Instant::now();
+                    }
                     Command::RegisterActivity { id, token } => match session.connection.clone() {
                         Some(conn) => send_quietly(conn, Some(Request::RegisterActivity { id, token })),
                         None => activities.push(Request::RegisterActivity { id, token }),
@@ -448,6 +470,7 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
                         send_quietly(conn.clone(), Some(request));
                     }
                     session.open(conn);
+                    (failures, offline_since) = (0, None);
                     net.show(|s| s.link = Link::Connected);
                     if std::mem::take(&mut history_wanted) {
                         load_history_into(&mut net, &session).await;
@@ -455,8 +478,12 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
                 }
                 Some((_, Event::Connected(Err(e)))) => {
                     session.close();
-                    retry = tokio::time::Instant::now() + RETRY;
-                    net.show(|s| s.link = Link::Offline(e));
+                    failures += 1;
+                    let now = tokio::time::Instant::now();
+                    retry = now + backoff(failures);
+                    if now.duration_since(*offline_since.get_or_insert(now)) >= OFFLINE_AFTER {
+                        net.show(|s| s.link = Link::Offline(e));
+                    }
                 }
                 Some((_, Event::Polled(Ok(Polled { items, served, vault })))) => {
                     let newer = served.filter(|commit| net.build != "dev" && *commit != net.build);
@@ -490,10 +517,12 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
                     retry = tokio::time::Instant::now();
                     net.unpaired(Some(Notice::info("This PC was removed from the vault.")));
                 }
-                Some((_, Event::Polled(Err(e)))) => {
+                // The connection dropped. Connect again at once: most often it comes back.
+                Some((_, Event::Polled(Err(_)))) => {
                     session.close();
-                    retry = tokio::time::Instant::now() + Duration::from_secs(3);
-                    net.show(|s| { s.items.clear(); s.busy = None; s.vault = Vault::Unknown; s.link = Link::Offline(e); });
+                    retry = tokio::time::Instant::now();
+                    offline_since.get_or_insert(tokio::time::Instant::now());
+                    net.show(|s| { s.items.clear(); s.busy = None; s.link = Link::Connecting; });
                 }
                 None => return,
             },
@@ -596,7 +625,8 @@ async fn run_command(net: &mut Net, conn: &Connection, command: Command) -> bool
         | Command::LoadHistory
         | Command::DismissNotice
         | Command::RegisterPush(_)
-        | Command::RegisterActivity { .. } => {}
+        | Command::RegisterActivity { .. }
+        | Command::Reconnect => {}
     }
     false
 }
@@ -714,4 +744,17 @@ async fn install_update(connection: &Connection, sha256: &str, install: &Install
 async fn load_history(connection: &Connection) -> Result<Vec<HistoryEntry>, String> {
     let answer = call(connection, &Request::History { limit: 200 }).await?;
     serde_json::from_value(answer["entries"].clone()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_try_is_tried_again_soon_and_then_less_often() {
+        let waits: Vec<u64> = (1..=7).map(|failures| backoff(failures).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 10, 10, 10]);
+        let first_seconds: Duration = (1..=3).map(backoff).sum();
+        assert!(first_seconds < OFFLINE_AFTER, "three quick tries come before the app says Offline");
+    }
 }
