@@ -244,6 +244,26 @@ fn locked_password(text: &str) -> Option<locked::Password> {
     })
 }
 
+/// The key derivation settings come from the server. rbw unwraps the Argon2 settings and
+/// multiplies the memory, so a value that it cannot use must not reach it. The maximums are
+/// Bitwarden's own: larger values only make the broker wait or run out of memory.
+fn check_kdf(
+    kdf: rbw::api::KdfType,
+    iterations: u32,
+    memory: Option<u32>,
+    parallelism: Option<u32>,
+) -> Result<(), String> {
+    let valid = match kdf {
+        rbw::api::KdfType::Pbkdf2 => (1..=2_000_000).contains(&iterations),
+        rbw::api::KdfType::Argon2id => {
+            (1..=10).contains(&iterations)
+                && memory.is_some_and(|memory| (1..=1024).contains(&memory))
+                && parallelism.is_some_and(|parallelism| (1..=16).contains(&parallelism))
+        }
+    };
+    if valid { Ok(()) } else { Err("The account's key derivation settings are not valid.".into()) }
+}
+
 fn open_keys(
     email: &str,
     password: &locked::Password,
@@ -403,6 +423,7 @@ impl Vault {
             })?;
             (account, session, cache)
         };
+        check_kdf(session.kdf, session.iterations, session.memory, session.parallelism).map_err(UnlockError::Failed)?;
         let password = locked_password(master_password);
         let opened = blocking(move || password.map(|password| open_keys(&account.email, &password, &session, &cache)))
             .await
@@ -489,6 +510,7 @@ impl Vault {
         let unreachable = |e: RbwError| LoginError::Failed(format!("The server did not answer as expected: {e}"));
 
         let (kdf, iterations, memory, parallelism) = client.prelogin(&email).await.map_err(unreachable)?;
+        check_kdf(kdf, iterations, memory, parallelism).map_err(LoginError::Failed)?;
         let identity = {
             let (email, password) = (email.clone(), password.clone());
             blocking(move || rbw::identity::Identity::new(&email, &password, kdf, iterations, memory, parallelism))
@@ -674,7 +696,7 @@ impl Vault {
             let Ok(key) = keys.key_of(entry) else { continue };
             let covers = uris.iter().any(|uri| {
                 uri.match_type != Some(rbw::api::UriMatchType::Never)
-                    && items::decrypt(&key, &uri.uri).is_ok_and(|saved| site.is_covered_by(&saved))
+                    && items::decrypt(&key, &uri.uri).is_ok_and(|saved| site.is_covered_by(&saved, uri.match_type))
             });
             let user_matches = || {
                 user.is_none_or(|user| {
@@ -772,7 +794,7 @@ impl Vault {
             let current = items::decrypt_optional(&key, saved_password)?;
             let current_notes = items::decrypt_optional(&key, cipher["notes"].as_str())?;
             let current_totp = items::decrypt_optional(&key, cipher["login"]["totp"].as_str())?;
-            if cipher["login"].is_null()
+            if !cipher["login"].is_object()
                 || current.as_deref() != seen.password
                 || current_notes.as_deref() != seen.notes
                 || (edit.totp.is_some() && current_totp.as_deref() != seen.totp)

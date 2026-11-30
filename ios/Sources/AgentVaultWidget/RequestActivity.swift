@@ -33,12 +33,13 @@ struct RequestActivity: Widget {
             } compactLeading: {
                 Image(systemName: "lock.fill").foregroundStyle(Theme.accent)
             } compactTrailing: {
-                if let message, message.status != "open" {
+                if let message, !message.isOpen || context.isStale {
                     Text(Outcome(message: message, stale: context.isStale).short)
                         .font(.caption2)
                         .foregroundStyle(Outcome(message: message, stale: context.isStale).color)
                 } else if let message {
-                    Text(message.parts.host).font(.caption2).foregroundStyle(Theme.textSecondary).lineLimit(1).frame(maxWidth: 80)
+                    // The end of the host says who owns the site.
+                    Text(message.parts.host).font(.caption2).foregroundStyle(Theme.textSecondary).lineLimit(1).truncationMode(.head).frame(maxWidth: 80)
                 }
             } minimal: {
                 Image(systemName: "lock.fill").foregroundStyle(Theme.accent)
@@ -60,15 +61,17 @@ struct CornerCard: View {
                 Spacer()
             }
             if let message {
-                if message.status == "open" && !stale {
+                if message.isOpen && !stale {
                     Request(message: message)
                 } else {
                     let outcome = Outcome(message: message, stale: stale)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(message.words.title).font(Theme.title).foregroundStyle(Theme.text).lineLimit(2)
+                        TitleText(message.words).font(Theme.title).foregroundStyle(Theme.text)
                         Text(outcome.label).font(Theme.label).foregroundStyle(outcome.color)
                     }
                 }
+            } else {
+                Unchecked()
             }
         }
     }
@@ -84,7 +87,7 @@ struct Request: View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(words.title).font(Theme.title).foregroundStyle(Theme.text).lineLimit(2)
+                    TitleText(words).font(Theme.title).foregroundStyle(Theme.text)
                     Spacer(minLength: 0)
                     if words.oneUse {
                         Text("One use").font(Theme.label).foregroundStyle(Theme.textSecondary)
@@ -93,6 +96,7 @@ struct Request: View {
                 if !words.item.isEmpty {
                     Text(words.item).font(Theme.body).foregroundStyle(Theme.text).lineLimit(2)
                 }
+                FactLines(words.facts)
             }
             if !words.reason.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
@@ -115,16 +119,21 @@ struct IslandCard: View {
     let stale: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "lock.fill").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accent)
-                Text(message?.words.title ?? "Agent Vault").font(Theme.title).foregroundStyle(Theme.text).lineLimit(1)
+                if let message {
+                    TitleText(message.words).font(Theme.title).foregroundStyle(Theme.text)
+                } else {
+                    Text("Vault request").font(Theme.title).foregroundStyle(Theme.text)
+                }
             }
             if let message {
-                if message.status == "open" && !stale {
+                if message.isOpen && !stale {
                     if !message.words.item.isEmpty {
                         Text(message.words.item).font(Theme.body).foregroundStyle(Theme.text).lineLimit(1)
                     }
+                    FactLines(message.words.facts)
                     if !message.words.reason.isEmpty {
                         Text(message.words.reason)
                             .font(Theme.body)
@@ -139,9 +148,24 @@ struct IslandCard: View {
                     let outcome = Outcome(message: message, stale: stale)
                     Text(outcome.label).font(Theme.label).foregroundStyle(outcome.color)
                 }
+            } else {
+                Text(Unchecked.text).font(Theme.body).foregroundStyle(Theme.textSecondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A state that did not pass the checks: the relay's fixed text, and no buttons.
+struct Unchecked: View {
+    static let title = "Vault request"
+    static let text = "An agent asks for access."
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(Self.title).font(Theme.title).foregroundStyle(Theme.text)
+            Text(Self.text).font(Theme.body).foregroundStyle(Theme.textSecondary)
+        }
     }
 }
 
@@ -187,13 +211,14 @@ struct Outcome {
     let message: PushMessage
     let stale: Bool
 
-    private var status: String { stale && message.status == "open" ? "expired" : message.status }
+    private var status: String { (stale || !message.isOpen) && message.status == "open" ? "expired" : message.status }
 
     var short: String {
         switch status {
         case "approved": "Approved"
         case "denied": "Denied"
         case "expired": "Not answered"
+        case "sent": "Sent"
         default: "Failed"
         }
     }

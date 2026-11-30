@@ -3,12 +3,13 @@
 
 use std::{fmt, fs, io, path::Path, sync::Arc, time::Duration};
 
-use agent_vault_protocol::{ALPN, NOT_PAIRED, Request, wipe};
+use agent_vault_protocol::{ALPN, MAX_MESSAGE, NOT_PAIRED, Request, wipe};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
     endpoint::{Connection, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
@@ -21,6 +22,9 @@ use crate::{app::App, files, log, vault::UnlockError};
 
 const MAX_LONG_POLL: Duration = Duration::from_secs(55);
 const MAX_HISTORY: usize = 500;
+/// The most bytes of open requests or history entries in one answer. The apps read at most
+/// `MAX_MESSAGE`, and the rest of the answer is small.
+const MAX_LIST_BYTES: usize = MAX_MESSAGE / 2;
 /// A request is one small JSON object. A peer that sends it slower than this is not the app.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest request that the broker reads. The largest real one is a passkey registration
@@ -39,6 +43,19 @@ type Outcome = Result<Body, String>;
 
 fn done(body: Value) -> Outcome {
     Ok(Body::Json(body))
+}
+
+/// The first entries whose JSON fits in `MAX_LIST_BYTES`. An answer that is too large fails
+/// in the app, so a flood of large entries must not hide all of them.
+fn that_fit<T: Serialize>(entries: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut used = 0;
+    entries
+        .into_iter()
+        .map_while(|entry| {
+            used += serde_json::to_vec(&entry).map_or(usize::MAX, |bytes| bytes.len()).saturating_add(1);
+            (used <= MAX_LIST_BYTES).then_some(entry)
+        })
+        .collect()
 }
 
 fn paired_device(devices: &Devices, device: EndpointId) -> Result<Device, String> {
@@ -92,10 +109,15 @@ async fn handle(app: &App, device: EndpointId, request: Request) -> Outcome {
             paired_device(devices, device)?;
             let version = *devices.version.borrow();
             let vault = app.vault.state().await.as_str();
+            // The list has the request that expires first at the start: keep the newest.
+            let mut items = that_fit(devices.open.list().into_iter().rev());
+            items.reverse();
+            let update = updates::info(data_dir);
             done(json!({
                 "version": version,
-                "items": devices.open.list(),
-                "update": updates::commit(data_dir),
+                "items": items,
+                "update": update["commit"],
+                "update_time": update["time"],
                 "vault": vault,
             }))
         }
@@ -138,7 +160,7 @@ async fn handle(app: &App, device: EndpointId, request: Request) -> Outcome {
         }
         Request::History { limit } => {
             paired_device(devices, device)?;
-            done(json!({ "entries": app.history.newest((limit as usize).min(MAX_HISTORY)) }))
+            done(json!({ "entries": that_fit(app.history.newest((limit as usize).min(MAX_HISTORY))) }))
         }
         Request::UpdateInfo => {
             paired_device(devices, device)?;
@@ -277,6 +299,7 @@ pub async fn serve(app: Arc<App>) -> Option<Router> {
             return None;
         }
     };
+    app.devices.push.set_key(key.clone());
     let endpoint = match Endpoint::builder(presets::N0).secret_key(key).bind().await {
         Ok(endpoint) => endpoint,
         Err(e) => {

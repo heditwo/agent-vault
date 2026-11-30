@@ -2,13 +2,14 @@ import ActivityKit
 import Foundation
 
 /// A Live Activity for one request. The broker starts it with a push. Its state holds only the
-/// encrypted request, and the widget opens it to draw the card.
+/// encrypted request, and the widget opens it to draw the card. The widget shows only a state
+/// that the paired broker signed, or that this app made.
 public struct RequestAttributes: ActivityAttributes {
     public struct ContentState: Codable, Hashable {
         public var e: String
         public init(e: String) { self.e = e }
 
-        public var message: PushMessage? { PushCrypto.open(e) }
+        public var message: PushMessage? { PushCrypto.authentic(e, kind: .liveactivity) }
     }
 
     public init() {}

@@ -42,6 +42,7 @@ struct Wanted {
     /// not say it.
     summary: String,
     item: String,
+    facts: Vec<&'static str>,
 }
 
 fn wanted(kind: Kind, entry: &Entry) -> Wanted {
@@ -49,10 +50,10 @@ fn wanted(kind: Kind, entry: &Entry) -> Wanted {
     match kind {
         Kind::Login => {
             let user = prompt::name(entry.field("username").unwrap_or("no username"));
+            let item = format!("{name} ({user})");
             // The approval lasts for some minutes and also covers the code, so the prompt says so.
-            let code = if entry.has_one_time_code() { " and its one-time code" } else { "" };
-            let item = format!("{name} ({user}){code}");
-            Wanted { title: "Agent wants a password", kind: "password", summary: item.clone(), item }
+            let facts = if entry.has_one_time_code() { vec![prompt::GIVES_CODES] } else { Vec::new() };
+            Wanted { title: "Agent wants a password", kind: "password", summary: item.clone(), item, facts }
         }
         Kind::Card => {
             let item = format!(
@@ -60,19 +61,26 @@ fn wanted(kind: Kind, entry: &Entry) -> Wanted {
                 prompt::name(entry.field("brand").unwrap_or("card")),
                 prompt::last4(entry.field("number").unwrap_or(""))
             );
-            Wanted { title: "Agent wants a card (one use)", kind: "card", summary: format!("card {item}"), item }
+            Wanted {
+                title: "Agent wants a card (one use)",
+                kind: "card",
+                summary: format!("card {item}"),
+                item,
+                facts: Vec::new(),
+            }
         }
         Kind::Identity => Wanted {
             title: "Agent wants identity info",
             kind: "identity",
             summary: format!("identity {name}"),
             item: name,
+            facts: Vec::new(),
         },
     }
 }
 
 pub async fn release(app: &Arc<App>, caller: &Caller, request: SecretRequest) -> Result<Reply, Reply> {
-    const USAGE: &str = "Send 'url' (the page where the values go) and 'reason'.";
+    const USAGE: &str = "Send 'url' (the page where the values go, an http or https URL) and 'reason'.";
     let kind = request.kind;
     let name = given(&request.name);
     if name.is_some_and(|name| name.chars().count() > MAX_NAME) {
@@ -97,7 +105,10 @@ pub async fn release(app: &Arc<App>, caller: &Caller, request: SecretRequest) ->
     requested["reason"] = reason.clone().into();
     log::event(requested);
 
-    let wanted = wanted(kind, &entry);
+    let mut wanted = wanted(kind, &entry);
+    if !site.is_encrypted() {
+        wanted.facts.push(prompt::NOT_ENCRYPTED);
+    }
     let ask = Ask {
         title: wanted.title.into(),
         shown: prompt::compose(
@@ -107,11 +118,12 @@ pub async fn release(app: &Arc<App>, caller: &Caller, request: SecretRequest) ->
             &wanted.summary,
             &wanted.item,
             &reason,
+            &wanted.facts,
         ),
         single_use: kind == Kind::Card,
         log: caller.tag(item.clone()),
     };
-    approvals::request(app, Subject::new(caller, site.host.as_str(), entry.id()), ask).await.refusal()?;
+    approvals::request(app, Subject::new(caller, site.target(), entry.id()), ask).await.refusal()?;
 
     let mut released = entry.released(kind);
     if kind == Kind::Login
@@ -120,6 +132,10 @@ pub async fn release(app: &Arc<App>, caller: &Caller, request: SecretRequest) ->
         && let Some(code) = app.vault.one_time_code(entry.id()).await
     {
         released["totp"] = code.into();
+    }
+    // The vault can lock while the request waits for the person.
+    if !app.vault.is_unlocked().await {
+        return Err(Reply::vault_locked());
     }
     let mut done = item;
     done["event"] = "released".into();

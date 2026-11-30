@@ -7,7 +7,11 @@ mod passkeys;
 mod server;
 pub mod updates;
 
-use std::{path::PathBuf, sync::OnceLock, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use iroh::EndpointId;
 use serde_json::json;
@@ -15,12 +19,12 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{approvals::Answer, log, prompt::Shown, push::Push};
 
-pub use paired::PairedInfo;
+pub use paired::{PairedDevices, PairedInfo};
 pub use server::serve;
 
 pub struct Devices {
     open: open_requests::OpenRequests,
-    paired: paired::PairedDevices,
+    paired: Arc<PairedDevices>,
     passkeys: passkeys::Passkeys,
     /// Goes up when the desktop apps must read the list again: a long poll waits on it.
     version: watch::Sender<u64>,
@@ -30,15 +34,23 @@ pub struct Devices {
 }
 
 impl Devices {
-    pub fn new(data_dir: PathBuf, push: Push) -> Result<Self, String> {
+    /// `relay` is the push relay for the iPhone app, `None` for no pushes.
+    pub fn new(data_dir: PathBuf, http: reqwest::Client, relay: Option<String>) -> Result<Self, String> {
+        let paired = Arc::new(PairedDevices::load(data_dir.join("devices.json")));
         Ok(Devices {
             open: open_requests::OpenRequests::default(),
-            paired: paired::PairedDevices::load(data_dir.join("devices.json")),
+            push: Push::new(http, relay, paired.clone()),
+            paired,
             passkeys: passkeys::Passkeys::new()?,
             version: watch::Sender::new(1),
             endpoint: OnceLock::new(),
-            push,
         })
+    }
+
+    /// The broker's fingerprint, as the apps show it before they pair. `None` until the device
+    /// server is bound.
+    pub fn fingerprint(&self) -> Option<String> {
+        self.endpoint.get().map(agent_vault_protocol::fingerprint)
     }
 
     /// Shows a request on the paired devices, and sends it to the phones that gave a push

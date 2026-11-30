@@ -32,24 +32,39 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
       # The cache holds the compiled dependencies: 15 of the 20 minutes of a build from nothing.
       # The build of one commit writes it and the build of a later commit reads it, so a build
-      # on main can change a later build. README.md, "Limits", says what that means.
+      # on main can change a later build. Each job on main can write to this cache, not only
+      # this one. README.md, "Limits", says what that means.
+      # prefix-key: a name of its own, so that no other cache of this repository matches it.
       # cache-bin: the build installs no programs, so none come from the cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop
-          prefix-key: v1-rust
+          prefix-key: desktop-windows-v1
           cache-bin: "false"
+      # The commit time orders the builds: a broker serves, and an app installs, only a build
+      # that is later than the one it has. It comes from the commit, not from the clock of the
+      # runner, so a second run of the same commit gives the same time and the same tag. The
+      # checkout holds the commit itself, which is all that git show needs.
+      - name: Commit time
+        shell: bash
+        run: |
+          time="$(git show -s --format=%ct "$GITHUB_SHA")"
+          [[ "$time" =~ ^[0-9]+$ ]] || { echo "No commit time for $GITHUB_SHA" >&2; exit 1; }
+          echo "AGENT_VAULT_COMMIT_TIME=$time" >>"$GITHUB_ENV"
       - run: cargo build --release --locked --manifest-path desktop/Cargo.toml
-      # The tag holds the full commit, so the broker knows which build a release is from the
-      # release list alone, without a download. The app knows its own build by the same commit.
+      # The tag holds the commit time and the full commit, so the broker knows which build a
+      # release is, and if it is later, from the release list alone, without a download. The
+      # app knows its own build by the same commit and time.
       - id: tag
         shell: bash
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' desktop/Cargo.toml | head -n 1)"
           [[ -n "$version" ]] || { echo "No version in desktop/Cargo.toml" >&2; exit 1; }
-          echo "tag=desktop-v$version-$GITHUB_SHA" >>"$GITHUB_OUTPUT"
+          echo "tag=desktop-v$version-$AGENT_VAULT_COMMIT_TIME-$GITHUB_SHA" >>"$GITHUB_OUTPUT"
           cd desktop/target/release
           sha256sum agent-vault.exe >agent-vault.exe.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -63,9 +78,14 @@ jobs:
   # A job of its own, so that the token that can write releases is never in the job that runs
   # the build scripts of the app and its dependencies.
   #
-  # One release for each build, tagged desktop-v<app version>-<commit> and marked as the newest.
-  # Old releases stay: each is a build that a person can install again by hand. Delete them on
+  # One release for each build, tagged desktop-v<app version>-<commit time>-<commit>. Old
+  # releases stay: each is a build that a person can install again by hand. Delete them on
   # GitHub when they are not needed.
+  #
+  # The brokers serve the release that GitHub marks as the newest. A release gets that mark only
+  # when no later commit on main changes the app. A run again of an old build, or a build that
+  # a newer push overtook, is published without the mark: it stays for a person to install by
+  # hand and reaches no PC. To stop such a run would show a failure for a correct build.
   release:
     needs: windows
     if: github.ref == 'refs/heads/main'
@@ -81,21 +101,44 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: agent-vault-windows
+      # The paths must be the same as in on.push.paths. GitHub's compare lists at most 300
+      # files, so a longer list counts as a change to the app.
+      - name: Newest build
+        id: newest
+        run: |
+          compare="$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main")"
+          status="$(jq -r .status <<<"$compare")"
+          latest=false
+          if [[ "$status" == identical ]]; then
+            latest=true
+          elif [[ "$status" == ahead ]] && (( $(jq '.files | length' <<<"$compare") < 300 )); then
+            jq -r '.files[] | .filename, (.previous_filename // empty)' <<<"$compare" >changed.txt
+            if ! grep -qE '^(desktop/|crates/protocol/|crates/client/|\.github/workflows/desktop\.yml$)' changed.txt; then
+              latest=true
+            fi
+          fi
+          if [[ "$latest" != true ]]; then
+            echo "::warning::$TAG is not marked as the newest release: main ($status) has later changes to the app, or does not hold $GITHUB_SHA. The brokers do not serve it."
+          fi
+          echo "latest=$latest" >>"$GITHUB_OUTPUT"
       # A second run for the same commit must not fail and must not change a published release.
       # gh makes a release as a draft, uploads the files, and then publishes it, so a run that
-      # stopped half-way leaves a draft. This run completes that draft.
+      # stopped half-way leaves a draft. This run completes that draft, with the same rule for
+      # the newest release.
       - name: Publish the release
+        env:
+          LATEST: ${{ steps.newest.outputs.latest }}
         run: |
           sha256sum -c agent-vault.exe.sha256
           if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
             if [[ "$draft" == true ]]; then
               gh release upload "$TAG" agent-vault.exe agent-vault.exe.sha256 --clobber
-              gh release edit "$TAG" --draft=false --latest
+              gh release edit "$TAG" --draft=false --latest="$LATEST"
             else
               echo "The release $TAG is already published."
             fi
           else
             gh release create "$TAG" agent-vault.exe agent-vault.exe.sha256 \
-              --target "$GITHUB_SHA" --title "$TAG" --latest \
+              --target "$GITHUB_SHA" --title "$TAG" --latest="$LATEST" \
               --notes "The desktop app, built from $GITHUB_SHA. The broker gets it with 'agent-vault desktop-update'."
           fi

@@ -8,17 +8,54 @@ on:
     paths: ["ios/**", "crates/protocol/**", "crates/client/**", ".github/workflows/ios.yml"]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ios-testflight
   cancel-in-progress: false
 
+# GitHub runs a step with pipefail only when the shell is set, so that a failed xcodebuild is
+# not hidden by the tail after it.
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  # The Rust core runs the build scripts and procedural macros of its dependencies. A job of its
+  # own with no secrets, so that this code never runs in the VM that holds the signing keys.
+  core:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-apple-ios
+      - name: Rust core
+        working-directory: ios/core
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        run: cargo build --release --locked --target aarch64-apple-ios
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vaultcore
+          path: ios/core/target/aarch64-apple-ios/release/libvaultcore.a
+          if-no-files-found: error
+          retention-days: 1
+
+  # Signs, archives and uploads. It runs no cargo and no Homebrew: only XcodeGen at a fixed
+  # version and Xcode, on the sources of this commit and the core from the job above.
   testflight:
+    needs: core
     runs-on: macos-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
     env:
       ASC_KEY_ID: 8YG735P3J2
       ASC_ISSUER_ID: a6afe655-9aad-4c16-92fc-5cb8021d8618
@@ -26,22 +63,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          targets: aarch64-apple-ios
+          name: vaultcore
+          path: ios/core/target/aarch64-apple-ios/release
       - name: Xcode
-        run: xcodebuild -version
-      - name: Rust core
-        working-directory: ios/core
-        env:
-          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        run: cargo build --release --locked --target aarch64-apple-ios
+        run: |
+          xcodebuild -version
+          test -f ios/core/target/aarch64-apple-ios/release/libvaultcore.a
+      - name: Get XcodeGen
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
+          echo "ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
       - name: Xcode project
         working-directory: ios
         run: |
-          brew install xcodegen
-          xcodegen
-      # A keychain of its own for the distribution certificate, removed at the end.
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen"
+      # A keychain of its own for the distribution certificate, removed at the end. Only codesign
+      # and security can use the private key. Any program in this job can still start them, so
+      # this job runs no build code from outside this repository.
       - name: Signing
         env:
           P12: ${{ secrets.IOS_DISTRIBUTION_P12 }}
@@ -49,7 +90,6 @@ jobs:
           PROFILE_APP: ${{ secrets.IOS_PROFILE_APP }}
           PROFILE_WIDGET: ${{ secrets.IOS_PROFILE_WIDGET }}
           PROFILE_NOTIFICATIONS: ${{ secrets.IOS_PROFILE_NOTIFICATIONS }}
-          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
           keychain="$RUNNER_TEMP/signing.keychain-db"
           password="$(uuidgen)"
@@ -57,20 +97,22 @@ jobs:
           security set-keychain-settings -lut 3600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
           echo "$P12" | base64 --decode > "$RUNNER_TEMP/distribution.p12"
-          security import "$RUNNER_TEMP/distribution.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security import "$RUNNER_TEMP/distribution.p12" -P "$P12_PASSWORD" -t cert -f pkcs12 -k "$keychain" \
+            -T /usr/bin/codesign -T /usr/bin/security
           rm "$RUNNER_TEMP/distribution.p12"
-          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          # shellcheck disable=SC2046 # The names of the keychains have no spaces.
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
             mkdir -p "$dir"
             for profile in "$PROFILE_APP" "$PROFILE_WIDGET" "$PROFILE_NOTIFICATIONS"; do
               echo "$profile" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
               uuid=$(security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" | plutil -extract UUID raw -)
+              echo "$dir/$uuid.mobileprovision" >> "$RUNNER_TEMP/profiles.txt"
               cp "$RUNNER_TEMP/profile.mobileprovision" "$dir/$uuid.mobileprovision"
             done
           done
-          mkdir -p "$RUNNER_TEMP/keys"
-          echo "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8"
+          rm "$RUNNER_TEMP/profile.mobileprovision"
       - name: Archive
         run: |
           xcodebuild -project ios/AgentVault.xcodeproj -scheme AgentVault -configuration Release \
@@ -88,8 +130,13 @@ jobs:
         with:
           name: appintents-metadata
           path: ${{ runner.temp }}/metadata
+      # The App Store Connect key is on disk only for the upload, not during the build.
       - name: Upload to TestFlight
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          echo "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8"
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/AgentVault.xcarchive" \
             -exportOptionsPlist ios/ExportOptions.plist -exportPath "$RUNNER_TEMP/export" \
             -authenticationKeyPath "$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8" \
@@ -99,3 +146,10 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
           rm -rf "$RUNNER_TEMP/keys"
+          rm -f "$RUNNER_TEMP/distribution.p12" "$RUNNER_TEMP/profile.mobileprovision"
+          if [[ -f "$RUNNER_TEMP/profiles.txt" ]]; then
+            while IFS= read -r profile; do
+              rm -f "$profile"
+            done < "$RUNNER_TEMP/profiles.txt"
+            rm -f "$RUNNER_TEMP/profiles.txt"
+          fi

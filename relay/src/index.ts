@@ -9,8 +9,13 @@ export interface Env {
   /** The app of each environment: a development build from xtool, and the TestFlight build. */
   BUNDLE_ID_SANDBOX: string;
   BUNDLE_ID_PRODUCTION: string;
-  LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
+  /** Pushes for each phone token. */
+  LIMITER?: RateLimit;
+  /** Pushes from each sender address. A sender can choose any token, so this limit stops a stream of random tokens. */
+  SENDER_LIMITER?: RateLimit;
 }
+
+type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
 export type PushRequest = {
   token: string;
@@ -24,14 +29,17 @@ export type PushRequest = {
   stale?: number;
   /** Unix seconds. Live Activity end: when the card leaves the lock screen. */
   dismiss?: number;
+  /** Unix seconds. APNs does not deliver the push after this time (`apns-expiration`). */
+  expires?: number;
 };
 
 const MAX_DATA = 3000;
+const MAX_BODY = 4096;
 const TOKEN = /^[0-9a-f]{64,200}$/;
 const BASE64 = /^[A-Za-z0-9+/=_-]+$/;
 const HOSTS = { sandbox: "api.sandbox.push.apple.com", production: "api.push.apple.com" };
 
-export function check(body: unknown): PushRequest | string {
+export function check(body: unknown, now: number): PushRequest | string {
   if (typeof body !== "object" || body === null) return "Send a JSON object.";
   const r = body as Record<string, unknown>;
   if (typeof r.token !== "string" || !TOKEN.test(r.token)) return "'token' is not an APNs token.";
@@ -45,17 +53,20 @@ export function check(body: unknown): PushRequest | string {
   if (r.type === "liveactivity" && !["start", "update", "end"].includes(r.event as string)) {
     return "'event' is start, update or end.";
   }
-  for (const field of ["stale", "dismiss"] as const) {
+  for (const field of ["stale", "dismiss", "expires"] as const) {
     if (r[field] !== undefined && !Number.isInteger(r[field])) return `'${field}' is unix seconds.`;
   }
+  if (typeof r.expires === "number" && r.expires < now) return "'expires' is in the past.";
   return r as PushRequest;
 }
 
-/** The APNs request. Only `data` comes from the caller, and only the phone can read it. */
+/** The APNs request. Only `data` comes from the caller, and only the phone can read it. `k` tells the
+ * phone which kind the broker signed the data as. */
 export function apnsRequest(push: PushRequest, bundleId: string, now: number) {
+  const expiration: Record<string, string> = push.expires === undefined ? {} : { "apns-expiration": String(push.expires) };
   if (push.type === "alert") {
     return {
-      headers: { "apns-push-type": "alert", "apns-topic": bundleId, "apns-priority": "10" },
+      headers: { "apns-push-type": "alert", "apns-topic": bundleId, "apns-priority": "10", ...expiration },
       payload: {
         aps: {
           alert: { title: "Vault request", body: "Open to review the request." },
@@ -65,13 +76,18 @@ export function apnsRequest(push: PushRequest, bundleId: string, now: number) {
           "interruption-level": "time-sensitive",
         },
         e: push.data,
+        k: "alert",
       },
     };
   }
   if (push.type === "notice") {
     return {
-      headers: { "apns-push-type": "alert", "apns-topic": bundleId, "apns-priority": "5" },
-      payload: { aps: { alert: { title: "Agent Vault", body: "Open the app." }, "mutable-content": 1 }, e: push.data },
+      headers: { "apns-push-type": "alert", "apns-topic": bundleId, "apns-priority": "5", ...expiration },
+      payload: {
+        aps: { alert: { title: "Agent Vault", body: "Open the app." }, "mutable-content": 1 },
+        e: push.data,
+        k: "notice",
+      },
     };
   }
   const aps: Record<string, unknown> = {
@@ -92,6 +108,7 @@ export function apnsRequest(push: PushRequest, bundleId: string, now: number) {
       "apns-push-type": "liveactivity",
       "apns-topic": `${bundleId}.push-type.liveactivity`,
       "apns-priority": push.event === "update" ? "5" : "10",
+      ...expiration,
     },
     payload: { aps },
   };
@@ -119,6 +136,33 @@ export function resetTokenCache() {
   cached = undefined;
 }
 
+/** The body as text, or null when it is larger than `max` bytes. Stops reading at that size. */
+async function readBody(request: Request, max: number): Promise<string | null> {
+  const length = Number(request.headers.get("content-length") ?? "0");
+  if (!Number.isFinite(length) || length > max) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 const json = (status: number, body: unknown) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
 
 export default {
@@ -127,21 +171,27 @@ export default {
     if (url.pathname === "/health") return json(200, { ok: true });
     if (url.pathname !== "/v1/push") return json(404, { error: "Not found." });
     if (request.method !== "POST") return json(405, { error: "Use POST." });
-    const text = await request.text();
-    if (text.length > 4096) return json(413, { error: "The body is larger than 4 KiB." });
+    // Without the limits, each request could make a signed call to APNs.
+    if (!env.LIMITER || !env.SENDER_LIMITER) return json(503, { error: "The relay has no rate limit. It sends no pushes." });
+    const sender = request.headers.get("cf-connecting-ip") ?? "unknown";
+    if (!(await env.SENDER_LIMITER.limit({ key: sender })).success) {
+      return json(429, { error: "Too many pushes from this address." });
+    }
+    const text = await readBody(request, MAX_BODY);
+    if (text === null) return json(413, { error: "The body is larger than 4 KiB." });
     let body: unknown;
     try {
       body = JSON.parse(text);
     } catch {
       return json(400, { error: "Send a JSON object." });
     }
-    const push = check(body);
+    const now = Math.floor(Date.now() / 1000);
+    const push = check(body, now);
     if (typeof push === "string") return json(400, { error: push });
-    if (env.LIMITER && !(await env.LIMITER.limit({ key: push.token })).success) {
+    if (!(await env.LIMITER.limit({ key: push.token })).success) {
       return json(429, { error: "Too many pushes for this phone." });
     }
 
-    const now = Math.floor(Date.now() / 1000);
     const bundleId = push.environment === "production" ? env.BUNDLE_ID_PRODUCTION : env.BUNDLE_ID_SANDBOX;
     const { headers, payload } = apnsRequest(push, bundleId, now);
     const answer = await fetch(`https://${HOSTS[push.environment]}/3/device/${push.token}`, {

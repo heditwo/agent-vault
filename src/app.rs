@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-    approvals::Approvals, config::Config, devices::Devices, github::GitHub, history::History, push::Push, vault::Vault,
+    approvals::Approvals, config::Config, devices::Devices, github::GitHub, history::History, vault::Vault,
     writes::Writes,
 };
 
@@ -35,8 +35,8 @@ impl App {
         let revoke = approvals.clone();
         Ok(App {
             // An approval from before a lock must not release a secret after the next unlock.
-            vault: Vault::new(config.data_dir.clone(), move || revoke.revoke_all()),
-            devices: Devices::new(config.data_dir.clone(), Push::new(http.clone(), config.relay.clone()))?,
+            vault: Vault::new(config.data_dir.clone(), move || revoke.locked()),
+            devices: Devices::new(config.data_dir.clone(), http.clone(), config.relay.clone())?,
             github: GitHub::new(
                 http,
                 config.github_api.clone(),

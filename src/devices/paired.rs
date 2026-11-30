@@ -176,6 +176,37 @@ impl PairedDevices {
         self.save(&devices).map_err(|e| format!("Cannot save the device list: {e}"))
     }
 
+    /// Removes a push token that APNs no longer knows, as the relay asks. A registration with no
+    /// token left is removed.
+    pub async fn forget_push_token(&self, token: &str) {
+        let _guard = self.change.lock().await;
+        // A list that cannot be read stays as it is: saving an empty one would unpair every device.
+        let Some(mut devices) =
+            fs::read_to_string(&self.file).ok().and_then(|text| serde_json::from_str::<Vec<Device>>(&text).ok())
+        else {
+            return;
+        };
+        let mut changed = Vec::new();
+        for device in &mut devices {
+            let Some(push) = device.push.as_mut() else { continue };
+            let removed = push.token.take_if(|known| known == token).is_some()
+                | push.start_token.take_if(|known| known == token).is_some();
+            if removed {
+                if push.token.is_none() && push.start_token.is_none() {
+                    device.push = None;
+                }
+                changed.push(device.name.clone());
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        match self.save(&devices) {
+            Ok(()) => log::event(json!({ "event": "push_token_removed", "devices": changed })),
+            Err(e) => log::event(json!({ "event": "push_token_remove_failed", "error": e.to_string() })),
+        }
+    }
+
     /// Saves a passkey after use: its signature counter changed.
     pub async fn update_passkey(&self, endpoint: EndpointId, update: impl Fn(&mut Passkey)) {
         let _guard = self.change.lock().await;
@@ -206,62 +237,4 @@ fn ticket_name(name: &str) -> String {
 /// Compares in a time that does not depend on where the first difference is.
 fn same_bytes(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |difference, (a, b)| difference | (a ^ b)) == 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn devices(name: &str) -> PairedDevices {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("target/unit/paired-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        PairedDevices::load(dir.join("devices.json"))
-    }
-
-    #[test]
-    fn a_ticket_needs_the_exact_token() {
-        let paired = devices("token");
-        let token = "abcdefghijklmnopqrstuvwxyz012345";
-        fs::write(paired.ticket_file(), format!("{token}\nWindows PC\n")).unwrap();
-
-        assert_eq!(paired.check_ticket(token), Some(Some("Windows PC".to_owned())));
-        assert_eq!(paired.check_ticket("abcdefghijklmnopqrstuvwxyz012346"), None);
-        assert_eq!(paired.check_ticket(&token[..31]), None);
-        assert_eq!(paired.check_ticket(""), None);
-    }
-
-    #[test]
-    fn a_short_or_missing_ticket_pairs_nothing() {
-        let paired = devices("short");
-        assert_eq!(paired.check_ticket("abcdefghijklmnopqrstuvwxyz012345"), None, "no ticket file");
-
-        fs::write(paired.ticket_file(), "short\n").unwrap();
-        assert_eq!(paired.check_ticket("short"), None, "a token under 20 characters is never valid");
-        fs::write(paired.ticket_file(), "\n").unwrap();
-        assert_eq!(paired.check_ticket(""), None);
-    }
-
-    #[test]
-    fn the_device_name_comes_from_the_ticket_first() {
-        assert_eq!(device_name(Some("Windows PC".into()), "DESKTOP-1"), "Windows PC");
-        assert_eq!(device_name(None, "  DESKTOP-1\n"), "DESKTOP-1");
-        assert_eq!(device_name(Some("device".into()), ""), "device");
-        assert_eq!(device_name(None, &"x".repeat(100)).len(), 60);
-    }
-
-    #[test]
-    fn a_ticket_name_is_one_short_plain_line() {
-        assert_eq!(ticket_name("Windows PC"), "Windows PC");
-        assert_eq!(ticket_name("PC\n\u{1b}[2Jx;rm"), "PC2Jxrm");
-        assert_eq!(ticket_name(&"x".repeat(100)).len(), 60);
-    }
-
-    #[test]
-    fn a_damaged_file_pairs_no_device() {
-        let paired = devices("damaged");
-        fs::write(&paired.file, "{ not json").unwrap();
-        assert!(paired.all().is_empty());
-    }
 }

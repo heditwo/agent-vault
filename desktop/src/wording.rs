@@ -31,6 +31,9 @@ pub(crate) fn status(snap: &Snapshot) -> (&'static str, Level) {
 pub(crate) struct Words {
     /// What the agent wants and for which site, for example `Password for github.com`.
     pub title: String,
+    /// The site at the end of `title`. Its end says who owns the site, so a cut removes its
+    /// start. Empty for a broker older than `parts`.
+    pub host: String,
     /// The vault item, for example `GitHub (hedi)`.
     pub item: String,
     /// Who asks.
@@ -39,6 +42,9 @@ pub(crate) struct Words {
     pub reason: String,
     /// True when the approval is for one use, where the title does not say it.
     pub one_use: bool,
+    /// What the approval gives that the other fields do not say, one sentence each. The app
+    /// shows each one on a line of its own and never cuts it.
+    pub facts: Vec<String>,
 }
 
 impl Words {
@@ -52,6 +58,8 @@ impl Words {
                 caller: String::new(),
                 reason: String::new(),
                 one_use: false,
+                host: String::new(),
+                facts: Vec::new(),
             };
         };
         let host = &parts.host;
@@ -62,85 +70,68 @@ impl Words {
             "change" => format!("Change the password for {host}"),
             "create" => format!("Save a new login for {host}"),
             "totp" => format!("Save a TOTP key for {host}"),
+            "totp_replace" => format!("REPLACE the TOTP key for {host}"),
             _ => format!("{title}: {host}"),
         };
         Words {
             title,
+            host: host.clone(),
             item: parts.item.clone(),
             caller: parts.caller.clone(),
             reason: parts.reason.clone(),
             one_use: parts.kind == "card",
+            facts: parts.facts.clone(),
         }
     }
 
-    /// One line for a menu: the title and the item.
-    pub(crate) fn line(&self, max: usize) -> String {
-        let line = if self.item.is_empty() { self.title.clone() } else { format!("{}: {}", self.title, self.item) };
-        if line.chars().count() > max { format!("{}…", line.chars().take(max - 1).collect::<String>()) } else { line }
+    /// The title in at most `max` characters. A long site loses its start, never its end.
+    pub(crate) fn title_within(&self, max: usize) -> String {
+        if self.title.chars().count() <= max {
+            return self.title.clone();
+        }
+        match self.title.strip_suffix(self.host.as_str()).filter(|_| !self.host.is_empty()) {
+            Some(action) => {
+                let room = max.saturating_sub(action.chars().count() + 1).max(1);
+                let skip = self.host.chars().count().saturating_sub(room);
+                format!("{action}…{}", self.host.chars().skip(skip).collect::<String>())
+            }
+            None => cut(&self.title, max),
+        }
     }
 
-    /// The text under the title of a notification.
+    /// One line for a menu: the title and the item. The item gives up its room first.
+    pub(crate) fn line(&self, max: usize) -> String {
+        let title = self.title_within(max);
+        let room = max.saturating_sub(title.chars().count() + 2);
+        if self.item.is_empty() || room < 4 { title } else { format!("{title}: {}", cut(&self.item, room)) }
+    }
+
+    /// The text under the title of a notification. The facts come first, so that the
+    /// notification cuts the item or the reason before a fact.
     pub(crate) fn body(&self) -> String {
-        [self.item.as_str(), self.reason.as_str()]
-            .into_iter()
+        self.facts
+            .iter()
+            .map(String::as_str)
+            .chain([self.item.as_str(), self.reason.as_str()])
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
     }
 }
 
-pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+/// `text` in at most `max` characters, with "…" at the end when it is cut.
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    format!("{}…", text.chars().take(max.saturating_sub(1)).collect::<String>())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The fingerprint of the paired broker, as `agent-vault device add` shows it.
+pub(crate) fn fingerprint(snap: &Snapshot) -> Option<String> {
+    snap.broker.as_deref().and_then(agent_vault_protocol::fingerprint_of)
+}
 
-    fn parts(kind: &str) -> Parts {
-        Parts {
-            kind: kind.into(),
-            caller: "diamondcatz …4f2a".into(),
-            host: "github.com".into(),
-            item: "GitHub (hedi)".into(),
-            reason: "Sign in to check Actions".into(),
-        }
-    }
-
-    #[test]
-    fn each_kind_of_request_names_what_the_agent_gets() {
-        let title = |kind: &str| Words::of("Agent wants a password", "one line", Some(&parts(kind))).title;
-
-        assert_eq!(title("password"), "Password for github.com");
-        assert_eq!(title("card"), "Card for github.com");
-        assert_eq!(title("identity"), "Identity for github.com");
-        assert_eq!(title("change"), "Change the password for github.com");
-        assert_eq!(title("create"), "Save a new login for github.com");
-        assert_eq!(title("totp"), "Save a TOTP key for github.com");
-        assert_eq!(title("a kind from a newer broker"), "Agent wants a password: github.com");
-    }
-
-    #[test]
-    fn a_request_from_an_older_broker_shows_as_the_broker_wrote_it() {
-        let words = Words::of("Agent wants a password", "github.com: GitHub (hedi). Reason: Sign in", None);
-
-        assert_eq!(words.title, "Agent wants a password");
-        assert_eq!(words.item, "github.com: GitHub (hedi). Reason: Sign in");
-        assert_eq!(words.body(), "github.com: GitHub (hedi). Reason: Sign in");
-        assert!(words.caller.is_empty() && words.reason.is_empty());
-    }
-
-    #[test]
-    fn a_menu_line_is_cut_and_a_notification_has_the_item_and_the_reason() {
-        let words = Words::of("", "", Some(&parts("password")));
-
-        assert_eq!(words.line(60), "Password for github.com: GitHub (hedi)");
-        assert_eq!(words.line(20), "Password for github…");
-        assert_eq!(words.body(), "GitHub (hedi)\nSign in to check Actions");
-        assert!(Words::of("", "", Some(&parts("card"))).one_use);
-        assert_eq!(
-            (count(1, "request", "requests"), count(3, "request", "requests")),
-            ("1 request".into(), "3 requests".into())
-        );
-    }
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }

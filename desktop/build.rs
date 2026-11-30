@@ -1,8 +1,23 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-env-changed=AGENT_VAULT_COMMIT");
+    println!("cargo:rerun-if-env-changed=AGENT_VAULT_COMMIT_TIME");
+    // `src/install.rs` reads it at compile time. A bad value must stop the build, not make an app
+    // that takes any build as an update.
+    if let Ok(time) = std::env::var("AGENT_VAULT_COMMIT_TIME") {
+        assert!(
+            time.bytes().all(|b| b.is_ascii_digit()) && time.parse::<u64>().is_ok(),
+            "AGENT_VAULT_COMMIT_TIME must be Unix seconds, not {time:?}"
+        );
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
+    }
+    // Windows looks for a DLL that is not a known system DLL first in the folder of the
+    // executable. The person starts the app from Downloads, where any file can be: load DLLs
+    // only from the system folder.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
     let commit = std::env::var("AGENT_VAULT_COMMIT").unwrap_or_else(|_| "dev".into());
     let mut res = winresource::WindowsResource::new();

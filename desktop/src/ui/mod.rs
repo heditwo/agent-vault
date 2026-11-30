@@ -1,5 +1,7 @@
 //! The window and the corner card.
 
+use std::collections::HashSet;
+
 mod history;
 mod requests;
 mod settings;
@@ -25,13 +27,10 @@ use crate::{
 
 pub(crate) const TITLEBAR: f32 = 40.0;
 
-/// The corner card, and the room around it for its shadow.
+/// The corner card, and the room around it for its shadow. The card's window takes the height of
+/// the card, so that a long site name and the facts of a request are never cut.
 pub(crate) const CARD_WIDTH: f32 = 380.0;
 pub(crate) const CARD_ROOM: f32 = 16.0;
-/// Room for the tallest card: a title, an item, a reason and a message of two lines each
-/// (263 points). The card's window has this height, and the card is at its bottom. The window
-/// takes the clicks in the empty part above a shorter card.
-pub(crate) const CARD_HEIGHT: f32 = 272.0;
 
 fn tab(s: &State, key: &'static str, label: &'static str, page: Page, ui: Ui) -> El {
     let active = s.page == page;
@@ -92,7 +91,7 @@ fn titlebar(s: &State, cx: &mut Cx<State>, ui: Ui) -> El {
 }
 
 /// True when Enter approves and Esc denies the first request. Not while the vault is locked:
-/// Enter then belongs to the password field.
+/// Enter then belongs to the password field. Enter also waits until the first request is ready.
 fn answers_with_keys(s: &State) -> bool {
     s.snap.busy.is_none() && s.snap.link == Link::Connected && s.snap.vault != Vault::Locked && s.page == Page::Requests
 }
@@ -111,9 +110,10 @@ fn requests_page(s: &State, ui: Ui) -> El {
         _ => {}
     }
     for (i, item) in snap.items.iter().enumerate() {
+        let ready = s.ready.contains(&item.id);
         top.push(
             panel(format!("request-{}", item.id), ui)
-                .child(request::<State>(item, snap, ui, i == 0 && answers_with_keys(s), false))
+                .child(request::<State>(item, snap, ui, i == 0 && ready && answers_with_keys(s), ready, false))
                 .transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
                 .transition_motion(motion::SNAPPY, Curve::tween(0.12, Easing::EASE_IN)),
         );
@@ -157,9 +157,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let ui = Ui::new(cx.system_dark());
     if s.card_preview {
         return el().key("card-preview").w_full().h_full().fill(ui.t.bg).center().child(
-            el().key("card-window")
-                .size(CARD_WIDTH + 2.0 * CARD_ROOM, CARD_HEIGHT + 2.0 * CARD_ROOM)
-                .child(card_view::<State>(&s.snap, ui)),
+            el().key("card-window").w(CARD_WIDTH + 2.0 * CARD_ROOM).child(card_view::<State>(&s.snap, &s.ready, ui)),
         );
     }
     let page = match s.page {
@@ -189,7 +187,11 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let idle = answers_with_keys(s) && !typing;
     match (&ev.key, first) {
         (Key::Escape, _) if s.confirm_forget => s.confirm_forget = false,
-        (Key::Enter, Some(id)) if idle => s.send(Command::Approve(id)),
+        (Key::Escape, _) if s.checked_ticket().is_some() => s.ticket_check = None,
+        // A held key repeats, and a repeat must not answer the request that comes next. Rune
+        // drops the repeats only for its own buttons.
+        (Key::Enter | Key::Escape, Some(_)) if idle && tx.key_repeat() => {}
+        (Key::Enter, Some(id)) if idle => s.approve(&id),
         (Key::Escape, Some(id)) if idle => s.send(Command::Deny(id)),
         (Key::Command(','), _) => s.go(Page::Settings),
         (Key::Command('w'), _) => tx.close_window(),
@@ -199,8 +201,8 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// The first open request, in a card of its own with the app's name.
-fn card_view<S: Sends + 'static>(snap: &Snapshot, ui: Ui) -> El {
-    let root = col().key("card").w_full().h_full().justify_end().padding(CARD_ROOM);
+fn card_view<S: Sends + 'static>(snap: &Snapshot, ready: &HashSet<String>, ui: Ui) -> El {
+    let root = col().key("card").w_full().padding(CARD_ROOM);
     let Some(first) = snap.items.first() else {
         return root;
     };
@@ -231,7 +233,7 @@ fn card_view<S: Sends + 'static>(snap: &Snapshot, ui: Ui) -> El {
                         .color(ui.t.text_secondary)
                 })),
         )
-        .child(request::<S>(first, snap, ui, false, true))
+        .child(request::<S>(first, snap, ui, false, ready.contains(&first.id), true))
         .children(snap.notice.as_ref().map(|notice| {
             text(notice.text.clone())
                 .key("card-notice")
@@ -245,5 +247,5 @@ fn card_view<S: Sends + 'static>(snap: &Snapshot, ui: Ui) -> El {
 
 /// The card in the corner of the screen.
 pub(crate) fn card(c: &Card, cx: &mut Cx<Card>) -> El {
-    card_view::<Card>(&c.snap, Ui::new(cx.system_dark()))
+    card_view::<Card>(&c.snap, &c.ready, Ui::new(cx.system_dark()))
 }

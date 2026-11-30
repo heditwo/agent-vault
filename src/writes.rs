@@ -137,7 +137,7 @@ pub struct WriteRequest {
     pub reason: Option<String>,
     pub length: Option<u32>,
     pub symbols: Option<bool>,
-    /// A TOTP key to save with the login.
+    /// A TOTP key to save with the login: `/create` and `/totp` only.
     pub totp: Option<String>,
 }
 
@@ -242,7 +242,7 @@ struct Checked {
 }
 
 fn check(request: &WriteRequest) -> Result<Checked, Reply> {
-    const USAGE: &str = "Send 'url' (the site) and 'reason'.";
+    const USAGE: &str = "Send 'url' (the site, an http or https URL) and 'reason'.";
     let reason = prompt::clean(request.reason.as_deref().unwrap_or(""), prompt::MAX_REASON);
     let site = Site::parse(request.url.as_deref().unwrap_or("")).filter(|_| !reason.is_empty());
     let Some(site) = site else {
@@ -281,6 +281,10 @@ fn code_now(key: &str) -> Result<String, Reply> {
 }
 
 pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> Result<Reply, Reply> {
+    // A TOTP key goes only through `/totp`, which has its own prompt.
+    if request.totp.is_some() {
+        return Err(Reply::bad_request("/change does not accept 'totp'. Use /totp to save a TOTP key."));
+    }
     edit(app, caller, request, Op::Change).await
 }
 
@@ -291,17 +295,17 @@ pub async fn set_totp(app: &Arc<App>, caller: &Caller, request: WriteRequest) ->
     edit(app, caller, request, Op::Totp).await
 }
 
-/// What the prompt says about a change of an existing login.
-fn edit_ask(op: Op, entry: &Entry, new_totp: bool) -> (&'static str, &'static str, String) {
+/// What the prompt says about a change of an existing login: the title, the kind, the item and
+/// the facts.
+fn edit_ask(op: Op, entry: &Entry) -> (&'static str, &'static str, String, Vec<&'static str>) {
     let shown_user = prompt::name(entry.field("username").unwrap_or("no username"));
     let item = format!("{} ({shown_user})", prompt::name(entry.name()));
     match op {
         Op::Totp if entry.has_one_time_code() => {
-            ("Agent wants to REPLACE a TOTP key", "totp", format!("{item}, replace the key"))
+            ("Agent wants to REPLACE a TOTP key", "totp_replace", item, vec![prompt::REPLACES_KEY])
         }
-        Op::Totp => ("Agent wants to SAVE a TOTP key", "totp", item),
-        _ if new_totp => ("Agent wants to CHANGE a password", "change", format!("{item} and a new TOTP key")),
-        _ => ("Agent wants to CHANGE a password", "change", item),
+        Op::Totp => ("Agent wants to SAVE a TOTP key", "totp", item, Vec::new()),
+        _ => ("Agent wants to CHANGE a password", "change", item, Vec::new()),
     }
 }
 
@@ -320,14 +324,26 @@ async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) ->
     let kind = if op == Op::Totp { "totp" } else { "change" };
     log::event(json!({ "event": "request", "type": kind, "host": host, "entry": name, "reason": checked.reason }));
 
-    let (title, shown_kind, item) = edit_ask(op, &entry, checked.totp.is_some());
+    let (title, shown_kind, item, mut facts) = edit_ask(op, &entry);
+    if !checked.site.is_encrypted() {
+        facts.push(prompt::NOT_ENCRYPTED);
+    }
     let ask = Ask {
         title: title.into(),
-        shown: prompt::compose(shown_kind, caller.label.as_deref(), host, &item, &item, &checked.reason),
+        shown: prompt::compose(shown_kind, caller.label.as_deref(), host, &item, &item, &checked.reason, &facts),
         single_use: true,
         log: caller.tag(json!({ "type": kind, "host": host, "entry": name })),
     };
-    approvals::request(app, Subject::new(caller, format!("{kind}:{host}"), entry.id()), ask).await.refusal()?;
+    let saved = match op {
+        Op::Totp => json!([entry.id(), checked.totp]),
+        _ => json!([entry.id(), checked.length, checked.symbols]),
+    };
+    let subject = Subject::new(caller, format!("{kind}:{}", checked.site.target()), saved.to_string());
+    approvals::request(app, subject, ask).await.refusal()?;
+    // The vault can lock while the request waits for the person.
+    if !app.vault.is_unlocked().await {
+        return Err(Reply::vault_locked());
+    }
 
     let new_password = (op == Op::Change).then(|| app.vault.generate_password(checked.length, checked.symbols));
     let code = checked.totp.as_deref().map(code_now).transpose()?;
@@ -408,15 +424,33 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     log::event(json!({ "event": "request", "type": "create", "host": host, "entry": name, "reason": checked.reason }));
 
     let item = format!("{} ({})", prompt::name(&name), prompt::name(&user));
-    let summary =
-        if checked.totp.is_some() { format!("new login {item} with a TOTP key") } else { format!("new login {item}") };
+    let mut facts = Vec::new();
+    if checked.totp.is_some() {
+        facts.push(prompt::SAVES_KEY);
+    }
+    if !checked.site.is_encrypted() {
+        facts.push(prompt::NOT_ENCRYPTED);
+    }
     let ask = Ask {
         title: "Agent wants to SAVE a new login".into(),
-        shown: prompt::compose("create", caller.label.as_deref(), host, &summary, &item, &checked.reason),
+        shown: prompt::compose(
+            "create",
+            caller.label.as_deref(),
+            host,
+            &format!("new login {item}"),
+            &item,
+            &checked.reason,
+            &facts,
+        ),
         single_use: true,
         log: caller.tag(json!({ "type": "create", "host": host, "entry": name })),
     };
-    approvals::request(app, Subject::new(caller, format!("create:{host}"), user.as_str()), ask).await.refusal()?;
+    let saved = json!([user, name, checked.totp, checked.length, checked.symbols]);
+    let subject = Subject::new(caller, format!("create:{}", checked.site.origin), saved.to_string());
+    approvals::request(app, subject, ask).await.refusal()?;
+    if !app.vault.is_unlocked().await {
+        return Err(Reply::vault_locked());
+    }
 
     let password = app.vault.generate_password(checked.length, checked.symbols);
     let code = checked.totp.as_deref().map(code_now).transpose()?;
@@ -494,6 +528,12 @@ async fn save_to_vault(app: &App, write: &PendingWrite) -> Result<(), String> {
 pub async fn confirm(app: &Arc<App>, caller: &Caller, WriteId { write_id }: WriteId) -> Result<Reply, Reply> {
     let _one_at_a_time = app.writes.saving.lock().await;
     let mut write = app.writes.take(caller, &write_id)?;
+    // A locked vault saves nothing. The write stays open, so the agent can confirm after the
+    // unlock.
+    if !app.vault.is_unlocked().await {
+        app.writes.open.lock().unwrap().insert(write.id.clone(), write);
+        return Err(Reply::vault_locked());
+    }
     match save_to_vault(app, &write).await {
         Ok(()) => {
             let _ = fs::remove_file(app.writes.file(&write.id));

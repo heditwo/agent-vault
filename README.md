@@ -21,9 +21,9 @@ sequenceDiagram
 
 - The vault keys are only in the broker's memory. Other processes that run as you cannot read that memory.
 - The master password goes only to the control socket or from a paired PC. It is in no file.
-- An approval is for one agent session, one site and one vault item. It lasts 15 minutes for a login or an identity, and one use for a card.
-- A prompt shows who asks, the site, the item and the reason.
-- A locked vault gives nothing.
+- An approval is for one agent session, one site, one vault item and what the prompt showed. It lasts 15 minutes for a login or an identity, and one use for a card.
+- A prompt shows who asks, the site, the item, the reason, and each fact that the approval gives beyond the item, for example the one-time codes.
+- A locked vault gives nothing. A lock ends all open prompts.
 
 The broker runs as you, so a program that runs as you can replace its files. It protects you from an agent that is tricked or careless, not from one that attacks. Read [docs/security.md](docs/security.md) before you install it.
 
@@ -52,6 +52,8 @@ You need Linux with systemd, `cargo`, `curl`, a Bitwarden account, and the iPhon
    agent-vault device add "iPhone"
    ```
 
+   The command shows the fingerprint of the broker. The app shows the fingerprint of the ticket. Confirm in the app only if the two are the same.
+
 4. Add the MCP server to `~/.config/opencode/opencode.json`.
 
    ```json
@@ -70,7 +72,9 @@ You need Linux with systemd, `cargo`, `curl`, a Bitwarden account, and the iPhon
    agent-vault github-token
    ```
 
-To upgrade, run `git pull && ./install.sh`. To remove the broker and keep your data, run `./install.sh --uninstall`.
+To upgrade, run `git pull && ./install.sh`. To remove the broker and keep your data, run `./install.sh --uninstall`. `install.sh` always builds into `./target` and installs only the binary that it built.
+
+Update the broker, the iPhone app and the push relay together. The iPhone app shows a push only if a broker of this version signed it.
 
 The vault locks each time the broker stops: after an upgrade, a crash or a reboot. Run `agent-vault unlock`.
 
@@ -80,10 +84,11 @@ A tray app for Windows. It shows each request in a card in the corner of the scr
 
 1. Download `agent-vault.exe` from the newest GitHub release and start it. It installs itself for your user. Windows SmartScreen warns the first time, because the app has no code signature.
 2. On the vault machine, run `agent-vault device add "Windows PC"`. It shows a ticket.
-3. Paste the ticket into the app and press Pair.
+3. Paste the ticket into the app and press Continue. The app shows the vault fingerprint. Press Pair only if it is the same as the fingerprint that `agent-vault device add` shows.
 
 - Enter approves the first request and Esc denies it. Ctrl+Alt+V opens the window.
-- The app updates itself from the broker when no request is open. You can turn this off in Settings.
+- Approve and Enter work only after a request was in its place in the list for one second.
+- The app updates itself from the broker when no request is open, and only to a build that is later than its own. You can turn this off in Settings.
 - "Forget this vault" in Settings removes the pairing. `agent-vault device remove <name>` does the same from the vault machine.
 
 Pair only a PC that you trust: a program that runs as you on that PC can approve requests.
@@ -96,15 +101,15 @@ Pair only a PC that you trust: a program that runs as you on that PC can approve
 | `agent-vault unlock` | Unlock the vault. |
 | `agent-vault lock` | Lock the vault and remove all approvals. |
 | `agent-vault revoke` | Remove all approvals. The vault stays unlocked. |
-| `agent-vault status` | Show the vault state and the paired devices. |
+| `agent-vault status` | Show the vault state, the broker's fingerprint and the paired devices. |
 | `agent-vault sync` | Get the newest items from Bitwarden. The broker also does this every 15 minutes. |
 | `agent-vault history [n]` | Show the last `n` finished requests. |
 | `agent-vault logs` | Follow the request log. It has sites and reasons, never passwords. |
 | `agent-vault pending` | List password changes and TOTP keys that were not saved to Bitwarden. `show <id>` and `clear <id>` handle one. |
-| `agent-vault device add [name]` | Show a ticket to pair the desktop app. |
-| `agent-vault device list` | List the paired devices. |
+| `agent-vault device add [name]` | Show a ticket and the broker's fingerprint, to pair the iPhone app or the desktop app. |
+| `agent-vault device list` | List the paired devices and the broker's fingerprint. |
 | `agent-vault device remove <name>` | Remove a paired device. |
-| `agent-vault github-token` | Save the GitHub token for the desktop builds. |
+| `agent-vault github-token` | Save the GitHub token for the desktop builds. It warns if the token is not a fine-grained token. |
 | `agent-vault desktop-update` | Get the newest desktop build from GitHub now. |
 | `agent-vault register [server-url]` | Give the server your API key. Only if `login` fails and the server asks for it. |
 | `agent-vault paths` | Show the files and sockets that the broker uses. |
@@ -126,7 +131,9 @@ The broker reads these environment variables. The service sets none of them.
 | `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock` | The socket for the commands. |
 | `AGENT_VAULT_GITHUB_REPO` | `heditwo/agent-vault` | The repository with the desktop releases. |
 | `AGENT_VAULT_RELAY` | The relay of the published iPhone app | The push relay for the iPhone app ([relay/README.md](relay/README.md)). `off` sends no pushes. |
-| `AGENT_VAULT_GITHUB_API` | The real service | For tests. |
+| `AGENT_VAULT_GITHUB_API` | The real service | For a stand-in on this machine. |
+
+`AGENT_VAULT_RELAY` and `AGENT_VAULT_GITHUB_API` must be `https://` addresses. The broker accepts `http://` only for 127.0.0.1, localhost and [::1].
 
 The paths follow `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. If you set those in your shell, set them for the systemd user manager too, so that the service and your commands use the same files.
 
@@ -147,16 +154,19 @@ The broker also has an HTTP API. See [docs/api.md](docs/api.md).
 
 ## Limits
 
-- The automatic tests use Vaultwarden. On bitwarden.com, one login with an emailed code worked by hand. bitwarden.eu is not tried.
+- The repository has no automatic tests. CI checks the format, the lints and the advisory databases.
+- The broker was tried with Vaultwarden. On bitwarden.com, one login with an emailed code worked by hand. bitwarden.eu is not tried.
+- The broker accepts only `http` and `https` pages. A saved website with the match type "Regular expression" matches nothing.
+- At most 3 prompts can be open for one agent session, and 8 in total. A request above this gets 429.
 - Two-step login works with an authenticator app or with email codes. Security keys, Duo and YubiKey OTP do not work.
 - After an agent has a password, the agent controls where it goes. Approve only requests that you expect.
 - A card or an identity has no saved website. The site in the prompt is what the agent says.
 - Each commit on `main` that changes the app reaches each paired PC with automatic updates on, and no person approves it.
-- The Windows build on GitHub keeps compiled dependencies in a cache, so code in one commit can change the app that a later commit builds.
+- The Windows build on GitHub keeps compiled dependencies in a cache that each job on `main` can write, so code in one commit can change the app that a later commit builds.
 
 ## More
 
 - [docs/security.md](docs/security.md): what the broker protects, and what it does not.
 - [docs/api.md](docs/api.md): the HTTP API and the instructions for agents.
-- [docs/development.md](docs/development.md): the source, the tests, the app's scenes and the measured numbers.
+- [docs/development.md](docs/development.md): the source, the checks, the app's scenes and the measured numbers.
 - [ios/README.md](ios/README.md): the iPhone app, and how to build it on Linux.

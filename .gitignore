@@ -1,5 +1,19 @@
 /target
 /desktop/target
-__pycache__/
 /crates/*/target
 /crates/*/Cargo.lock
+
+# Keys and secrets, so that "git add -A" never commits them: the APNs key and the App Store
+# Connect key (.p8), the iOS signing files, other private keys, and local settings for wrangler
+# and other tools.
+*.p8
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+*.keychain
+*.keychain-db
+.dev.vars*
+.env*

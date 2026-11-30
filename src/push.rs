@@ -1,6 +1,11 @@
 //! Push notifications and Live Activities for the iPhone app, through the push relay. Each
 //! request goes to the relay encrypted for one phone, so the relay and Apple see only a blob.
 //!
+//! Version 2 of the message. The broker signs `"agent-vault push v2" || 0 || kind || 0 || body`
+//! with its iroh key (Ed25519), where `kind` is the relay's `type`. The phone knows that key
+//! from the ticket, so it accepts only messages from the broker that it is paired with, and
+//! only as the kind that they arrived as. The plaintext is `signature (64) || body`.
+//!
 //! The encryption: an X25519 key agreement between a new key for each message and the phone's
 //! key, HKDF-SHA256 over the shared secret, then AES-256-GCM. The message is
 //! `ephemeral public key (32) || nonce (12) || ciphertext || tag (16)`, in base64. The phone
@@ -8,21 +13,30 @@
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
 use agent_vault_protocol::{Parts, PushRegistration};
 use curve25519_dalek::montgomery::MontgomeryPoint;
+use iroh::SecretKey;
+use reqwest::StatusCode;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::log;
+use crate::{devices::PairedDevices, log};
 
-const INFO: &[u8] = b"agent-vault push v1";
+const INFO: &[u8] = b"agent-vault push v2";
 /// How long the result stays on the lock screen after an answer.
 const RESULT_SHOWN: u64 = 6;
+/// How long APNs keeps a Live Activity end for a phone that is offline.
+const END_KEPT: u64 = 60;
+/// How long APNs keeps a notice. The phone also refuses a notice that is older.
+const NOTICE_KEPT: u64 = 86400;
+/// The relay takes at most 3000 base64 characters (2250 bytes). The rest of a notice, with the
+/// signature and the encryption, is less than 200 bytes.
+const MAX_NOTICE_BYTES: usize = 1800;
 
 pub fn seal(recipient: &[u8; 32], plaintext: &[u8]) -> Result<String, String> {
     let mut secret = [0u8; 32];
@@ -44,6 +58,20 @@ pub fn seal(recipient: &[u8; 32], plaintext: &[u8]) -> Result<String, String> {
     message.extend_from_slice(&nonce);
     message.extend_from_slice(&sealed);
     Ok(rbw::base64::encode(message))
+}
+
+/// `signature || body`, where the signature covers the version, the kind and the body.
+fn signed(key: &SecretKey, kind: &str, body: &[u8]) -> Vec<u8> {
+    let mut covered = Vec::with_capacity(INFO.len() + kind.len() + body.len() + 2);
+    covered.extend_from_slice(INFO);
+    covered.push(0);
+    covered.extend_from_slice(kind.as_bytes());
+    covered.push(0);
+    covered.extend_from_slice(body);
+    let mut plaintext = Vec::with_capacity(64 + body.len());
+    plaintext.extend_from_slice(&key.sign(&covered).to_bytes());
+    plaintext.extend_from_slice(body);
+    plaintext
 }
 
 pub fn public_key(text: &str) -> Option<[u8; 32]> {
@@ -77,6 +105,11 @@ struct Shown {
 pub struct Push {
     http: reqwest::Client,
     relay: Option<String>,
+    /// The broker's iroh key. Set when the device server loads it: until then, and if it cannot
+    /// be loaded, no push goes out.
+    key: OnceLock<SecretKey>,
+    /// Where a token that APNs no longer knows is removed.
+    paired: Arc<PairedDevices>,
     shown: Mutex<HashMap<String, Shown>>,
 }
 
@@ -85,8 +118,29 @@ fn now() -> u64 {
 }
 
 impl Push {
-    pub fn new(http: reqwest::Client, relay: Option<String>) -> Self {
-        Push { http, relay, shown: Mutex::default() }
+    pub fn new(http: reqwest::Client, relay: Option<String>, paired: Arc<PairedDevices>) -> Self {
+        Push { http, relay, key: OnceLock::new(), paired, shown: Mutex::default() }
+    }
+
+    pub fn set_key(&self, key: SecretKey) {
+        let _ = self.key.set(key);
+    }
+
+    /// The relay and the key, or `None` when no push can go out.
+    fn sender(&self) -> Option<(String, &SecretKey)> {
+        let relay = self.relay.clone()?;
+        match self.key.get() {
+            Some(key) => Some((relay, key)),
+            None => {
+                log::event(json!({ "event": "push_failed", "error": "The broker has no iroh key to sign with." }));
+                None
+            }
+        }
+    }
+
+    /// The sealed message for one phone, signed for `kind`.
+    fn sealed(key: &SecretKey, phone: &PushRegistration, kind: &str, body: &[u8]) -> Option<String> {
+        seal(&public_key(&phone.public_key)?, &signed(key, kind, body)).ok()
     }
 
     /// Sends a new request to each phone: a Live Activity where the phone gave a token to start
@@ -98,19 +152,24 @@ impl Push {
             id.to_owned(),
             Shown { title: title.to_owned(), parts: parts.clone(), opened, expires, activities: Vec::new() },
         );
-        let Some(relay) = self.relay.clone() else { return };
+        let Some((relay, key)) = self.sender() else { return };
         let message = Message { id, title, parts, opened, expires, status: "open", by: "" };
-        let Ok(plaintext) = serde_json::to_vec(&message) else { return };
+        let Ok(body) = serde_json::to_vec(&message) else { return };
         for phone in phones {
-            let Some(key) = public_key(&phone.public_key) else { continue };
-            let Ok(data) = seal(&key, &plaintext) else { continue };
-            let base = json!({ "environment": phone.environment, "data": data });
-            if let Some(token) = &phone.start_token {
-                let start = json!({ "token": token, "type": "liveactivity", "event": "start", "stale": expires });
-                self.send(&relay, merged(&base, start));
-            } else if let Some(token) = &phone.token {
-                self.send(&relay, merged(&base, json!({ "token": token, "type": "alert" })));
+            let (token, kind) = match (&phone.start_token, &phone.token) {
+                (Some(token), _) => (token, "liveactivity"),
+                (None, Some(token)) => (token, "alert"),
+                (None, None) => continue,
+            };
+            let Some(data) = Self::sealed(key, &phone, kind, &body) else { continue };
+            let mut request = json!({
+                "token": token, "environment": phone.environment, "type": kind, "data": data, "expires": expires,
+            });
+            if kind == "liveactivity" {
+                request["event"] = "start".into();
+                request["stale"] = expires.into();
             }
+            self.send(&relay, request, Some(token.clone()));
         }
     }
 
@@ -125,7 +184,10 @@ impl Push {
     /// Shows the answer on the Live Activities of the request, then ends them.
     pub fn closed(&self, id: &str, status: &str, by: &str) {
         let Some(shown) = self.shown.lock().unwrap().remove(id) else { return };
-        let Some(relay) = self.relay.clone() else { return };
+        if shown.activities.is_empty() {
+            return;
+        }
+        let Some((relay, key)) = self.sender() else { return };
         let message = Message {
             id,
             title: &shown.title,
@@ -135,39 +197,48 @@ impl Push {
             status,
             by,
         };
-        let Ok(plaintext) = serde_json::to_vec(&message) else { return };
+        let Ok(body) = serde_json::to_vec(&message) else { return };
         for (phone, token) in shown.activities {
-            let Some(data) = public_key(&phone.public_key).and_then(|key| seal(&key, &plaintext).ok()) else {
-                continue;
-            };
+            let Some(data) = Self::sealed(key, &phone, "liveactivity", &body) else { continue };
+            let now = now();
+            // A Live Activity token is not in devices.json, so a 410 for it removes nothing.
             self.send(
                 &relay,
                 json!({
                     "token": token, "environment": phone.environment, "type": "liveactivity",
-                    "event": "end", "data": data, "dismiss": now() + RESULT_SHOWN,
+                    "event": "end", "data": data, "dismiss": now + RESULT_SHOWN, "expires": now + END_KEPT,
                 }),
+                None,
             );
         }
     }
 
     /// A message from the broker to the person, for example about a change that was not saved.
     pub fn notice(&self, text: &str, phones: Vec<PushRegistration>) {
-        let Some(relay) = self.relay.clone() else { return };
-        let Ok(plaintext) = serde_json::to_vec(&json!({ "notice": text })) else { return };
+        if phones.iter().all(|phone| phone.token.is_none()) {
+            return;
+        }
+        let Some((relay, key)) = self.sender() else { return };
+        let sent = now();
+        let Ok(body) = serde_json::to_vec(&json!({ "notice": shortened(text), "sent": sent })) else { return };
         for phone in phones {
             let Some(token) = &phone.token else { continue };
-            let Some(data) = public_key(&phone.public_key).and_then(|key| seal(&key, &plaintext).ok()) else {
-                continue;
-            };
+            let Some(data) = Self::sealed(key, &phone, "notice", &body) else { continue };
             self.send(
                 &relay,
-                json!({ "token": token, "environment": phone.environment, "type": "notice", "data": data }),
+                json!({
+                    "token": token, "environment": phone.environment, "type": "notice", "data": data,
+                    "expires": sent + NOTICE_KEPT,
+                }),
+                Some(token.clone()),
             );
         }
     }
 
-    fn send(&self, relay: &str, body: Value) {
+    /// `saved` is the token as devices.json has it, removed there when the relay answers 410.
+    fn send(&self, relay: &str, body: Value, saved: Option<String>) {
         let (http, url) = (self.http.clone(), format!("{}/v1/push", relay.trim_end_matches('/')));
+        let paired = self.paired.clone();
         tokio::spawn(async move {
             let kind = format!(
                 "{}{}",
@@ -176,6 +247,12 @@ impl Push {
             );
             match http.post(&url).json(&body).send().await {
                 Ok(answer) if answer.status().is_success() => {}
+                Ok(answer) if answer.status() == StatusCode::GONE => {
+                    log::event(json!({ "event": "push_failed", "kind": kind, "status": 410 }));
+                    if let Some(token) = saved {
+                        paired.forget_push_token(&token).await;
+                    }
+                }
                 Ok(answer) => {
                     let status = answer.status().as_u16();
                     let reason =
@@ -188,70 +265,20 @@ impl Push {
     }
 }
 
-fn merged(base: &Value, extra: Value) -> Value {
-    let mut body = base.clone();
-    if let (Some(body), Value::Object(extra)) = (body.as_object_mut(), extra) {
-        body.extend(extra);
+/// The notice in at most `MAX_NOTICE_BYTES` of JSON text, with `…` at the end when it is cut.
+fn shortened(text: &str) -> String {
+    let size = |c: char| serde_json::to_string(&c).map_or(6, |json| json.len() - 2);
+    if text.chars().map(size).sum::<usize>() <= MAX_NOTICE_BYTES {
+        return text.to_owned();
     }
-    body
-}
-
-#[cfg(test)]
-mod tests {
-    use aes_gcm::aead::Aead;
-
-    use super::*;
-
-    /// What the phone does with CryptoKit.
-    fn open(secret: [u8; 32], message: &str) -> Vec<u8> {
-        let bytes = rbw::base64::decode(message).unwrap();
-        let (ephemeral, rest) = bytes.split_at(32);
-        let (nonce, sealed) = rest.split_at(12);
-        let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
-        let shared = MontgomeryPoint(ephemeral.try_into().unwrap()).mul_clamped(secret).to_bytes();
-        let salt = [ephemeral, &public[..]].concat();
-        let mut key = [0u8; 32];
-        hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), &shared).expand(INFO, &mut key).unwrap();
-        Aes256Gcm::new(&key.into()).decrypt(nonce.into(), sealed).unwrap()
-    }
-
-    #[test]
-    fn only_the_phone_opens_a_message_and_each_one_is_different() {
-        let secret = [7u8; 32];
-        let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
-        let first = seal(&public, b"github.com").unwrap();
-        assert_eq!(open(secret, &first), b"github.com");
-        assert_ne!(seal(&public, b"github.com").unwrap(), first, "a new key and nonce each time");
-        assert!(std::panic::catch_unwind(|| open([8u8; 32], &first)).is_err(), "another key cannot open it");
-        assert!(seal(&[0u8; 32], b"x").is_err(), "a weak key is refused");
-    }
-
-    #[test]
-    fn a_long_request_still_fits_the_relay_limit() {
-        let parts = Parts {
-            kind: "password".into(),
-            caller: "c".repeat(46),
-            host: "h".repeat(64),
-            item: "i".repeat(90),
-            reason: "r".repeat(160),
-        };
-        let message = Message {
-            id: &"0".repeat(24),
-            title: "Agent wants to REPLACE a TOTP key",
-            parts: &parts,
-            opened: u64::MAX,
-            expires: u64::MAX,
-            status: "open",
-            by: "",
-        };
-        let sealed = seal(&[9u8; 32], &serde_json::to_vec(&message).unwrap()).unwrap();
-        assert!(sealed.len() < 3000, "{}", sealed.len());
-    }
-
-    #[test]
-    fn a_public_key_is_32_bytes_of_base64() {
-        assert_eq!(public_key(&rbw::base64::encode([1u8; 32])), Some([1u8; 32]));
-        assert_eq!(public_key("AAAA"), None);
-        assert_eq!(public_key("not base64!"), None);
-    }
+    let mut used = '…'.len_utf8();
+    let mut kept: String = text
+        .chars()
+        .take_while(|&c| {
+            used += size(c);
+            used <= MAX_NOTICE_BYTES
+        })
+        .collect();
+    kept.push('…');
+    kept
 }

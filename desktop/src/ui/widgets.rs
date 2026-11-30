@@ -146,9 +146,26 @@ pub(crate) fn separator(ui: Ui) -> El {
     el().w_full().h(1.0).fill(ui.t.separator)
 }
 
+/// The facts of a request, each on a line of its own, in the warning colour and never cut.
+pub(crate) fn facts(key: &str, facts: &[String], ui: Ui) -> Option<El> {
+    (!facts.is_empty()).then(|| {
+        col().key(format!("facts-{key}")).w_full().gap(2.0).children(facts.iter().enumerate().map(|(n, fact)| {
+            text(fact.clone()).key(format!("fact-{key}-{n}")).font(type_::LABEL).color(ui.warning()).wrap()
+        }))
+    })
+}
+
 /// One open request with its Approve and Deny buttons, without a frame. `keys` shows the keys
-/// that answer it. `compact` is for the corner card, which has a fixed height.
-pub(crate) fn request<S: Sends + 'static>(item: &Item, snap: &Snapshot, ui: Ui, keys: bool, compact: bool) -> El {
+/// that answer it. `ready` is false while the request has just come to its place: Approve then
+/// waits (see `Shell::send`). `compact` is for the corner card.
+pub(crate) fn request<S: Sends + 'static>(
+    item: &Item,
+    snap: &Snapshot,
+    ui: Ui,
+    keys: bool,
+    ready: bool,
+    compact: bool,
+) -> El {
     let (item_lines, reason_lines) = if compact { (2, 2) } else { (3, 4) };
     let t = ui.t;
     let words = Words::of(&item.title, &item.prompt, item.parts.as_ref());
@@ -164,9 +181,9 @@ pub(crate) fn request<S: Sends + 'static>(item: &Item, snap: &Snapshot, ui: Ui, 
             if approving { "Approving…" } else { "Approve" },
             keys.then_some("Enter"),
             Tone::Primary,
-            Press::of(idle, approving),
+            Press::of(idle && ready, approving),
             ui,
-            move |s, _| s.send(Command::Approve(approve.clone())),
+            move |s, _| s.approve(&approve),
         ))
         .child(button::<S>(
             format!("deny-{}", item.id),
@@ -177,16 +194,19 @@ pub(crate) fn request<S: Sends + 'static>(item: &Item, snap: &Snapshot, ui: Ui, 
             ui,
             move |s, _| s.send(Command::Deny(deny.clone())),
         ));
+    // The title has no line limit, and a site name with no space breaks at any character:
+    // the end of the site says who owns it. The broker limits a site name to 64 characters.
     let mut what = col().w_full().gap(2.0).child(
         row()
             .w_full()
             .gap(space::S2)
-            .child(text(words.title).font(type_::TITLE).color(t.text).wrap().max_lines(2).grow(1.0))
+            .child(text(words.title).font(type_::TITLE).color(t.text).wrap_anywhere().grow(1.0).shrink().min_w(0.0))
             .children(words.one_use.then(|| text("One use").font(type_::LABEL).color(t.text_secondary))),
     );
     if !words.item.is_empty() {
         what = what.child(text(words.item).font(type_::BODY).color(t.text).wrap().max_lines(item_lines));
     }
+    what = what.children(facts(&item.id, &words.facts, ui));
     let mut content = col().w_full().gap(space::S3).child(what);
     if !words.reason.is_empty() {
         // The agent wrote the reason. A frame of its own keeps it apart from the site and the

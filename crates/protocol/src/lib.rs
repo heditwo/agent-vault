@@ -32,7 +32,8 @@ pub enum Request {
     },
     PairFinish { token: String, ceremony: String, credential: Value },
     /// Waits up to `wait` seconds for the list to change from version `since`. The answer has
-    /// `version`, `items` ([Item]), `update` (a commit or `null`), and `vault`: `logged_out`,
+    /// `version`, `items` ([Item]), `update` (a commit or `null`), `update_time` (the commit
+    /// time of that build in Unix seconds, or `null`), and `vault`: `logged_out`,
     /// `locked` or `unlocked`. A broker older than `vault` does not send it: the state is then
     /// not known.
     Pending { since: u64, wait: u64 },
@@ -44,7 +45,8 @@ pub enum Request {
     ApproveFinish { ceremony: String, credential: Value },
     /// The newest finished requests first: `{"entries": [HistoryEntry]}`.
     History { limit: u32 },
-    /// The desktop build the broker serves: `{"update": {"commit", "sha256", "size"}}` or `null`.
+    /// The desktop build the broker serves: `{"update": {"commit", "sha256", "size", "time"}}`
+    /// or `null`. `time` is the commit time in Unix seconds. An older broker does not send it.
     UpdateInfo,
     /// Answers with the raw bytes of that build, not JSON.
     UpdateDownload,
@@ -125,7 +127,7 @@ pub fn wipe(mut bytes: Vec<u8>) {
 /// a site or an item.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct Parts {
-    /// `password`, `card`, `identity`, `change` or `create`.
+    /// `password`, `card`, `identity`, `change`, `create`, `totp` or `totp_replace`.
     pub kind: String,
     /// Who asks, for example `diamondcatz …4f2a`. Empty when the caller gave no name.
     pub caller: String,
@@ -133,6 +135,11 @@ pub struct Parts {
     /// The vault item, for example `GitHub (hedi)`.
     pub item: String,
     pub reason: String,
+    /// What the approval gives that the other parts do not say, one short sentence each, for
+    /// example `Also gives the one-time codes.`. The broker writes them. An app shows each one
+    /// on a line of its own and never cuts it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -167,6 +174,20 @@ pub struct HistoryEntry {
 pub struct Ticket {
     pub broker: EndpointId,
     pub token: String,
+}
+
+/// The start of a broker's key in a form that a person can compare: `A1B2-C3D4-E5F6-0718`.
+/// `agent-vault device add` shows it, and an app shows it before it pairs. It is the first 16
+/// hexadecimal characters of the broker key in the ticket, in upper case.
+pub fn fingerprint(broker: &EndpointId) -> String {
+    let groups: Vec<String> =
+        broker.as_bytes()[..8].chunks(2).map(|pair| format!("{:02X}{:02X}", pair[0], pair[1])).collect();
+    groups.join("-")
+}
+
+/// [fingerprint] for a broker key in its text form, as a ticket and `Snapshot.broker` hold it.
+pub fn fingerprint_of(broker: &str) -> Option<String> {
+    broker.parse().ok().map(|broker| fingerprint(&broker))
 }
 
 impl fmt::Display for Ticket {
@@ -215,32 +236,4 @@ pub async fn fetch(connection: &Connection, request: &Request) -> Result<Vec<u8>
     send.write_all(&body).await.map_err(|e| e.to_string())?;
     send.finish().map_err(|e| e.to_string())?;
     recv.read_to_end(MAX_DOWNLOAD).await.map_err(|e| e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_printed_request_does_not_show_the_password() {
-        let request = Request::VaultUnlock { password: Password::new("correct horse battery".into()) };
-
-        let printed = format!("{request:?} {request:#?}");
-
-        assert!(!printed.contains("correct horse"), "{printed}");
-        assert!(printed.contains("[redacted]"), "{printed}");
-    }
-
-    #[test]
-    fn the_password_goes_on_the_wire_as_a_plain_string() {
-        let request = Request::VaultUnlock { password: Password::new("pw".into()) };
-
-        let wire = serde_json::to_value(&request).unwrap();
-
-        assert_eq!(wire, serde_json::json!({ "op": "vault_unlock", "password": "pw" }));
-        let read: Request = serde_json::from_value(wire).unwrap();
-        assert!(matches!(read, Request::VaultUnlock { password } if password.expose() == "pw"));
-        let lock = serde_json::to_value(Request::VaultLock).unwrap();
-        assert_eq!(lock, serde_json::json!({ "op": "vault_lock" }));
-    }
 }

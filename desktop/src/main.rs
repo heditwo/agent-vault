@@ -27,11 +27,11 @@ use std::{
 use net::{Busy, Command, Link, Notice, Snapshot, Vault};
 #[cfg(windows)]
 use rune::WindowHandle;
-use rune::{App, AppSpec, OverlayHandle, OverlaySpec, Titlebar, Tray, TrayEvent, TrayItem, TraySpec};
+use rune::{App, AppSpec, OverlayHandle, OverlayOptions, OverlaySpec, Titlebar, Tray, TrayEvent, TrayItem, TraySpec};
 use settings::Settings;
 use shell::{Shell, tray_icon};
-use state::{Card, Page, State, locked, sample, sample_history};
-use ui::{CARD_HEIGHT, CARD_ROOM, CARD_WIDTH, TITLEBAR, card, on_key, view};
+use state::{Card, Page, SAMPLE_BROKER, State, locked, parts, sample, sample_history, settle};
+use ui::{CARD_ROOM, CARD_WIDTH, TITLEBAR, card, on_key, view};
 
 const APP_ID: &str = "agent-vault.desktop";
 
@@ -49,6 +49,7 @@ fn set_window_icon(window: &WindowHandle) {
 
 fn connected(s: &mut State) {
     s.snap.link = Link::Connected;
+    s.snap.broker = Some(SAMPLE_BROKER.into());
     s.snap.vault = Vault::Unlocked;
 }
 
@@ -62,11 +63,38 @@ fn long_values(s: &mut State) {
     sample(s);
     let parts = s.snap.items[0].parts.as_mut().unwrap();
     parts.host = "…ogin.accounts.identity.a-very-long-company-name.example.com".into();
-    parts.item = "A login with a long name for a work account (firstname.lastname@a-long-company.example.com) and its one-time code".into();
+    parts.item =
+        "A login with a long name for a work account (firstname.lastname@a-long-company.example.com) at the company"
+            .into();
     parts.caller = "a-project-with-a-very-long-directory-name …4f2a".into();
     parts.reason = "Sign in to check the result of the nightly build, then open the page with the failed tests and read the log of each one to find the cause of the failure".into();
+    parts.facts = vec!["Also gives the one-time codes.".into(), "The page is not encrypted (http).".into()];
     s.snap.items[1].parts = None;
     s.snap.items[1].prompt = "shop.example: card Visa (Visa •••• 4242). Reason: Pay for order 1234".into();
+}
+
+/// A TOTP key that replaces a saved one, for a site of 64 characters with no hyphen, the
+/// longest that the broker sends.
+fn replace(s: &mut State) {
+    sample(s);
+    s.snap.items[0] = agent_vault_protocol::Item {
+        id: "c3".into(),
+        title: "Agent wants to REPLACE a TOTP key".into(),
+        prompt: String::new(),
+        expires_in: 170,
+        parts: parts(
+            "totp_replace",
+            "diamondcatz …4f2a",
+            "signin.accountsecurityverification.examplebankingcorporation.com",
+            "Example Bank (firstname.lastname@examplebankingcorporation.com)",
+            "Turn on two-step login after the password change",
+        )
+        .map(|parts| agent_vault_protocol::Parts {
+            facts: vec!["Replaces the saved TOTP key.".into(), "The page is not encrypted (http).".into()],
+            ..parts
+        }),
+    };
+    settle(s);
 }
 
 type Scene = (&'static str, fn(&mut State));
@@ -80,13 +108,29 @@ const SCENES: &[Scene] = &[
         s.ticket.replace_text("av1.4d3079e…");
         s.snap.pair_error = Some("This ticket is not valid or expired. Run 'agent-vault device add' again.".into());
     }),
+    ("setup-check", |s| {
+        s.snap.link = Link::NotPaired;
+        s.ticket.replace_text(format!("av1.{SAMPLE_BROKER}.{}", "x".repeat(32)));
+        s.check_ticket();
+    }),
+    ("setup-bad-ticket", |s| {
+        s.snap.link = Link::NotPaired;
+        s.ticket.replace_text("av1.4d3079e…");
+        s.check_ticket();
+    }),
     ("empty", connected),
     ("pending", sample),
+    // The first request has just come to its place, so Approve and Enter wait.
+    ("pending-new", |s| {
+        sample(s);
+        s.ready.clear();
+    }),
     ("pending-busy", |s| {
         sample(s);
         s.snap.busy = Some(Busy::Approve("a1".into()));
     }),
     ("long", long_values),
+    ("replace", replace),
     ("offline", offline),
     ("offline-forget", |s| {
         offline(s);
@@ -168,6 +212,15 @@ const SCENES: &[Scene] = &[
         s.snap.notice = Some(Notice { text: "This request was already answered or expired.".into(), error: true });
         s.card_preview = true;
     }),
+    ("card-replace", |s| {
+        replace(s);
+        s.card_preview = true;
+    }),
+    ("card-new", |s| {
+        sample(s);
+        s.ready.clear();
+        s.card_preview = true;
+    }),
 ];
 
 fn main() {
@@ -220,14 +273,17 @@ fn main() {
         OverlaySpec {
             name: "agent-vault-request",
             // The card has room for its shadow around it, so the window sits in the corner itself.
-            size: (CARD_WIDTH + 2.0 * CARD_ROOM, CARD_HEIGHT + 2.0 * CARD_ROOM),
+            // The height follows the card.
+            size: (CARD_WIDTH + 2.0 * CARD_ROOM, 0.0),
             edge: rune::ScreenEdge::Bottom,
             margin: 0.0,
             align: rune::Align::End,
             inset: 0.0,
             interactive: true,
             view: card,
-        },
+        }
+        .options(OverlayOptions::default())
+        .fit_content_height(),
         Card::default(),
     );
 
@@ -253,6 +309,7 @@ fn main() {
         snap: Mutex::new(Snapshot::default()),
         notified: Mutex::new(HashSet::new()),
         auto_update,
+        places: Mutex::default(),
     });
     *shell_slot.lock().unwrap() = Some(shell.clone());
 
@@ -273,7 +330,13 @@ fn main() {
     rune_notify::on_click(move |click| {
         let id = click.get("id").map(str::to_owned);
         match (click.action(), id) {
-            (Some("approve"), Some(id)) => clicks.send(Command::Approve(id)),
+            // A notification that was not on screen for long opens the window in place of an
+            // approval, so the person sees which request it is.
+            (Some("approve"), Some(id)) => {
+                if !clicks.approve(id) {
+                    clicks.app.open();
+                }
+            }
             (Some("deny"), Some(id)) => clicks.send(Command::Deny(id)),
             _ => clicks.app.open(),
         }
@@ -322,8 +385,9 @@ fn main() {
         let hotkey = shell.clone();
         app.handle().update(move |_, _| hotkey.set_hotkey(true));
     }
-    if cfg!(windows) && !settings.start_with_windows {
-        install::set_autostart(false);
+    // Also at the first start: the switch is on for a new install.
+    if cfg!(windows) {
+        install::set_autostart(settings.start_with_windows);
     }
     app.run();
 }

@@ -49,13 +49,20 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         [.list]
     }
 
+    /// The ID comes from the encrypted request, after the same checks as in the notification
+    /// service extension. A tap on the notification only opens the request: Approve is a button.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        guard let id = response.notification.request.content.userInfo["id"] as? String else { return }
+        let info = response.notification.request.content.userInfo
+        guard info["k"] as? String == "alert", let blob = info["e"] as? String,
+              let id = PushCrypto.open(blob, kind: .alert)?.id
+        else { return }
         switch response.actionIdentifier {
         case "DENY":
             _ = await Model.shared.denyFromLockScreen(id)
-        case "APPROVE", UNNotificationDefaultActionIdentifier:
+        case "APPROVE":
             await Model.shared.approveWhenReady(id)
+        case UNNotificationDefaultActionIdentifier:
+            Model.shared.show(id)
         default:
             break
         }
@@ -66,6 +73,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 /// a line, then the page.
 struct RootView: View {
     @Environment(Model.self) private var model
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         VStack(spacing: 0) {
@@ -82,6 +90,17 @@ struct RootView: View {
         }
         .background(Theme.bg.ignoresSafeArea())
         .overlay(alignment: .bottom) { NoticeBar() }
+        .overlay {
+            // The app switcher keeps a picture of the screen. Face ID also makes the app inactive,
+            // and the person must see the request while it asks.
+            if phase != .active && !model.authenticating {
+                ZStack {
+                    Theme.bg
+                    Image(systemName: "lock.fill").font(.system(size: 28, weight: .semibold)).foregroundStyle(Theme.accent)
+                }
+                .ignoresSafeArea()
+            }
+        }
         .animation(.snappy(duration: 0.2), value: model.snap.items)
         .animation(.snappy(duration: 0.2), value: model.snap.notice)
     }

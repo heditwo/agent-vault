@@ -67,9 +67,69 @@ fn command(line: &str, ui: Ui) -> El {
         .child(text(line.to_owned()).font(type_::MONO_CAPTION.mono()).color(ui.t.text).selectable(true))
 }
 
+/// The fingerprint of the broker in the ticket, to compare with the one on the vault machine.
+fn ticket_fingerprint(fingerprint: &str, s: &State, ui: Ui) -> El {
+    let idle = s.snap.busy.is_none();
+    col()
+        .key("ticket-fingerprint")
+        .w_full()
+        .gap(space::S2)
+        .child(text("Vault fingerprint").font(type_::LABEL).color(ui.t.text_secondary))
+        .child(
+            row().w_full().px(space::S2).py(6.0).radius(radius::SM).fill(ui.well()).child(
+                text(fingerprint.to_owned())
+                    .key("ticket-fingerprint-value")
+                    .font(type_::TITLE.mono())
+                    .color(ui.t.text)
+                    .selectable(true),
+            ),
+        )
+        .child(text(PAIR_CHECK).font(type_::BODY).color(ui.t.text).wrap())
+        .child(
+            row()
+                .w_full()
+                .gap(space::S2)
+                .child(
+                    button::<State>("pair-cancel", "Cancel", None, Tone::Plain, Press::when(idle), ui, |s, _| {
+                        s.ticket_check = None
+                    })
+                    .grow(1.0),
+                )
+                .child(
+                    button::<State>("pair", "Pair", None, Tone::Primary, Press::when(idle), ui, |s, _| s.pair())
+                        .grow(1.0),
+                ),
+        )
+}
+
+const PAIR_CHECK: &str = "Compare it with the fingerprint that 'agent-vault device add' shows on the vault machine. \
+    Pair only if they are the same.";
+
 pub(crate) fn setup(s: &State, ui: Ui) -> El {
     let busy = s.snap.busy == Some(Busy::Pair);
     let ready = s.snap.busy.is_none() && !s.ticket.text.trim().is_empty();
+    let (fingerprint, ticket_error) = match s.checked_ticket() {
+        Some(Ok(fingerprint)) => (Some(fingerprint.as_str()), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    };
+    let next = if busy || fingerprint.is_some() {
+        None
+    } else {
+        Some(
+            row().w_full().child(
+                button::<State>("check-ticket", "Continue", None, Tone::Primary, Press::when(ready), ui, |s, _| {
+                    s.check_ticket()
+                })
+                .grow(1.0),
+            ),
+        )
+    };
+    let pairing = busy.then(|| {
+        row()
+            .w_full()
+            .child(button::<State>("pair", "Pairing…", None, Tone::Primary, Press::Busy, ui, |_, _| {}).grow(1.0))
+    });
     panel("setup", ui)
         .child(
             col().w_full().gap(2.0).child(heading("Pair with your vault", ui)).child(
@@ -90,31 +150,29 @@ pub(crate) fn setup(s: &State, ui: Ui) -> El {
                 .placeholder("Ticket", ui.t.text_secondary)
                 .color(ui.t.text)
                 .on_edit(|s: &mut State| &mut s.ticket)
-                .on_submit(|s: &mut State, _| s.pair()),
+                .on_submit(|s: &mut State, _| s.check_ticket()),
             ui,
         ))
-        .children(problem("pair-error", s.snap.pair_error.as_ref(), ui))
-        .child(
-            row().w_full().child(
-                button::<State>(
-                    "pair",
-                    if busy { "Pairing…" } else { "Pair" },
-                    None,
-                    Tone::Primary,
-                    Press::of(ready, busy),
-                    ui,
-                    |s, _| s.pair(),
-                )
-                .grow(1.0),
-            ),
-        )
+        .children(problem("ticket-error", ticket_error, ui))
+        .children(problem("pair-error", s.snap.pair_error.as_ref().filter(|_| ticket_error.is_none()), ui))
+        .children(fingerprint.filter(|_| !busy).map(|fingerprint| ticket_fingerprint(fingerprint, s, ui)))
+        .children(next)
+        .children(pairing)
 }
 
 pub(crate) fn unlock(s: &State, ui: Ui) -> El {
     let busy = s.snap.busy == Some(Busy::Unlock);
     let ready = s.snap.busy.is_none() && !s.password.text.is_empty();
+    // The master password goes to the paired broker: its fingerprint says which one.
+    let fingerprint = wording::fingerprint(&s.snap).map(|fingerprint| {
+        text(format!("Vault fingerprint: {fingerprint}"))
+            .key("unlock-fingerprint")
+            .font(type_::LABEL)
+            .color(ui.t.text_secondary)
+            .selectable(true)
+    });
     panel("unlock", ui)
-        .child(heading("Vault locked", ui))
+        .child(col().w_full().gap(2.0).child(heading("Vault locked", ui)).children(fingerprint))
         .child(field(
             "password-field",
             text_input(&s.password, type_::BODY)

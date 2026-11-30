@@ -7,8 +7,10 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
+use agent_vault_protocol::Item;
 use rune::{AppHandle, OverlayHandle, Shortcut, ShortcutId, Tray, TrayIcon, TrayItem, WindowHandle};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -22,6 +24,46 @@ use crate::{
 
 /// The most requests that the tray menu lists. The window shows all of them.
 const MENU_REQUESTS: usize = 3;
+/// How long the window title of a notification and the line of a request in the tray menu can be.
+const LINE: usize = 64;
+
+/// How long a request must keep its place in the list before it can be approved.
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// When each open request came to its place in the list. When a request goes away (it expired,
+/// or the phone answered it), the next one takes its place under the pointer and the Enter key.
+/// A request can be approved only after it kept its place for [`SETTLE`], so a press meant for
+/// the request that went away does not approve the next one. A Deny needs no wait: the agent
+/// can ask again.
+#[derive(Default)]
+pub(crate) struct Places(Vec<(String, Instant)>);
+
+impl Places {
+    fn note(&mut self, items: &[Item], now: Instant) {
+        self.0 = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| match self.0.get(i) {
+                Some((id, since)) if *id == item.id => (item.id.clone(), *since),
+                _ => (item.id.clone(), now),
+            })
+            .collect();
+    }
+
+    fn ready(&self, items: &[Item], now: Instant) -> HashSet<String> {
+        items
+            .iter()
+            .zip(&self.0)
+            .filter(|(item, (id, since))| item.id == *id && now.duration_since(*since) >= SETTLE)
+            .map(|(item, _)| item.id.clone())
+            .collect()
+    }
+
+    /// When the next request becomes ready.
+    fn next(&self, now: Instant) -> Option<Instant> {
+        self.0.iter().map(|(_, since)| *since + SETTLE).filter(|at| *at > now).min()
+    }
+}
 
 /// The handles that the network thread, the tray, the notifications and the settings switches
 /// reach.
@@ -36,11 +78,35 @@ pub(crate) struct Shell {
     pub(crate) snap: Mutex<Snapshot>,
     pub(crate) notified: Mutex<HashSet<String>>,
     pub(crate) auto_update: Arc<AtomicBool>,
+    /// Lock it before `snap`.
+    pub(crate) places: Mutex<Places>,
 }
 
 impl Shell {
+    /// Every approval comes here, from the window, the corner card, the tray and the
+    /// notifications, so each one waits until its request kept its place for [`SETTLE`].
     pub(crate) fn send(&self, command: Command) {
+        if let Command::Approve(id) = &command
+            && !self.ready_now(id)
+        {
+            return;
+        }
         let _ = self.commands.send(command);
+    }
+
+    fn ready_now(&self, id: &str) -> bool {
+        let places = self.places.lock().unwrap();
+        let snap = self.snap.lock().unwrap();
+        places.ready(&snap.items, Instant::now()).contains(id)
+    }
+
+    /// Approves from a notification. False when the request is not ready.
+    pub(crate) fn approve(&self, id: String) -> bool {
+        let ready = self.ready_now(&id);
+        if ready {
+            self.send(Command::Approve(id));
+        }
+        ready
     }
 
     pub(crate) fn settings(&self) -> Settings {
@@ -105,7 +171,7 @@ impl Shell {
             if notified.insert(item.id.clone()) {
                 let words = Words::of(&item.title, &item.prompt, item.parts.as_ref());
                 rune_notify::post(
-                    &rune_notify::Notification::new(item.id.clone(), words.title.clone())
+                    &rune_notify::Notification::new(item.id.clone(), words.title_within(LINE))
                         .body(words.body())
                         .info("id", item.id.clone())
                         .action("approve", "Approve")
@@ -115,7 +181,9 @@ impl Shell {
         }
     }
 
+    /// Do not hold `places` when you call it.
     pub(crate) fn update_tray(&self, snap: &Snapshot) {
+        let ready = self.places.lock().unwrap().ready(&snap.items, Instant::now());
         let guard = self.tray.lock().unwrap();
         let Some(tray) = guard.as_ref() else { return };
         let enabled = snap.busy.is_none() && snap.link == Link::Connected;
@@ -124,8 +192,19 @@ impl Shell {
         // Each request is a line that names it, with its two answers below.
         for item in snap.items.iter().take(MENU_REQUESTS) {
             let words = Words::of(&item.title, &item.prompt, item.parts.as_ref());
-            menu.push(TrayItem::Action { id: format!("name:{}", item.id), label: words.line(64), enabled: false });
-            menu.push(TrayItem::Action { id: format!("approve:{}", item.id), label: "Approve".into(), enabled });
+            menu.push(TrayItem::Action { id: format!("name:{}", item.id), label: words.line(LINE), enabled: false });
+            for (n, fact) in words.facts.iter().enumerate() {
+                menu.push(TrayItem::Action {
+                    id: format!("fact:{}:{n}", item.id),
+                    label: fact.clone(),
+                    enabled: false,
+                });
+            }
+            menu.push(TrayItem::Action {
+                id: format!("approve:{}", item.id),
+                label: "Approve".into(),
+                enabled: enabled && ready.contains(&item.id),
+            });
             menu.push(TrayItem::Action { id: format!("deny:{}", item.id), label: "Deny".into(), enabled });
             menu.push(TrayItem::Separator);
         }
@@ -154,7 +233,15 @@ impl Shell {
         tray.set_tooltip(tooltip(snap));
     }
 
-    pub(crate) fn publish(&self, snap: Snapshot) {
+    pub(crate) fn publish(self: &Arc<Self>, snap: Snapshot) {
+        // The places and the snapshot change together, and the window and the card get their
+        // ready requests in the same update as their snapshot. The updates only go into a
+        // queue, so they can wait for no other thread.
+        let mut places = self.places.lock().unwrap();
+        let now = Instant::now();
+        places.note(&snap.items, now);
+        let ready = places.ready(&snap.items, now);
+        let next = places.next(now);
         let (new_items, became_unpaired, became_paired, became_locked) = {
             let mut last = self.snap.lock().unwrap();
             let known: HashSet<&String> = last.items.iter().map(|i| &i.id).collect();
@@ -165,24 +252,21 @@ impl Shell {
             *last = snap.clone();
             (new, unpaired, paired, locked)
         };
-        if became_unpaired {
-            self.app.open();
-        }
-        self.show_overlay(&snap);
-        self.update_tray(&snap);
-        self.notify(&snap);
         let for_overlay = snap.clone();
+        let ready_for_overlay = ready.clone();
         self.overlay.update(move |c, tx| {
             if new_items {
                 tx.animated();
             }
             c.snap = for_overlay;
+            c.ready = ready_for_overlay;
         });
+        let for_app = snap.clone();
         self.app.update(move |s, tx| {
             if new_items {
                 tx.animated();
             }
-            if snap.vault != Vault::Locked {
+            if for_app.vault != Vault::Locked {
                 s.password.clear();
             }
             if became_unpaired {
@@ -192,11 +276,41 @@ impl Shell {
             }
             if became_paired {
                 s.ticket.clear();
+                s.ticket_check = None;
             }
             if became_locked && s.page == Page::Requests {
                 tx.focus_when_shown("password", false);
             }
-            s.snap = snap;
+            s.snap = for_app;
+            s.ready = ready;
+        });
+        drop(places);
+        if became_unpaired {
+            self.app.open();
+        }
+        self.show_overlay(&snap);
+        self.update_tray(&snap);
+        self.notify(&snap);
+        self.settle_at(next);
+    }
+
+    /// Shows the requests as ready when they kept their place for [`SETTLE`].
+    fn settle_at(self: &Arc<Self>, at: Option<Instant>) {
+        let Some(at) = at else { return };
+        let shell = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            let places = shell.places.lock().unwrap();
+            let snap = shell.snap.lock().unwrap().clone();
+            let now = Instant::now();
+            let ready = places.ready(&snap.items, now);
+            let next = places.next(now);
+            let for_overlay = ready.clone();
+            shell.overlay.update(move |c, _| c.ready = for_overlay);
+            shell.app.update(move |s, _| s.ready = ready);
+            drop(places);
+            shell.update_tray(&snap);
+            shell.settle_at(next);
         });
     }
 }

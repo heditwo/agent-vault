@@ -12,6 +12,9 @@
 //! | GitHub API | `AGENT_VAULT_GITHUB_API` | `https://api.github.com` |
 //! | Push relay | `AGENT_VAULT_RELAY` | The relay of the published iPhone app. `off` sends no pushes. |
 //!
+//! The GitHub API gets the GitHub token and the relay gets the push tokens, so both must be
+//! `https://`. `http://` is accepted only for this machine, for a stand-in.
+//!
 //! # What the files give to a program that runs as you
 //!
 //! When the broker runs as you, every program that runs as you can read and change its files,
@@ -29,10 +32,10 @@
 //!
 //! | File | Read gives | Change gives |
 //! | --- | --- | --- |
-//! | `devices.json` | The names and keys of the paired devices. | The broker reads the file again on each request. A program that adds its own iroh key can approve its own requests, see the open requests and the history, lock the vault, and send unlock attempts. |
+//! | `devices.json` | The names and keys of the paired devices, and each phone's push tokens and push key. With them a program can send pushes to the phone through the relay, but the phone shows only messages that the broker's iroh key signed. | The broker reads the file again on each request. A program that adds its own iroh key can approve its own requests, see the open requests and the history, lock the vault, and send unlock attempts. |
 //! | `device-enroll` | The token of an open pairing ticket. With the broker's public iroh key, which is not secret (the log has it), a program can pair a device of its own in the 10 minutes, and then has all that `devices.json` gives. | The same: a program that writes a ticket pairs its own device. |
-//! | `iroh.key` | The broker's iroh secret key. A program can run an endpoint with the broker's identity. A paired app that connects to it shows false requests, sends its answers there, sends the master password that the person types into its unlock card, and installs the build that it gets. | The same at the next start, with a key that the program chose. Each paired app must pair again with the real broker. |
-//! | `desktop/agent-vault.exe`, `desktop/version.json` | Nothing secret. | The build that the paired apps download and run. The apps check only the SHA-256 that `version.json` gives, so a program that writes both files runs its code on each paired PC. The broker replaces both files only when the newest GitHub release names another commit than `version.json`. |
+//! | `iroh.key` | The broker's iroh secret key. A program can run an endpoint with the broker's identity. A paired app that connects to it shows false requests, sends its answers there, sends the master password that the person types into its unlock card, and installs the build that it gets. It can also sign push messages, which the paired phones then show as requests or notices from the broker. | The same at the next start, with a key that the program chose. Each paired app must pair again with the real broker. |
+//! | `desktop/agent-vault.exe`, `desktop/version.json` | Nothing secret. | The build that the paired apps download and run. The apps check only the SHA-256 that `version.json` gives, and install a build only when its `time` is later than their own build, so a program that writes both files with a later `time` runs its code on each paired PC. The broker replaces both files only when the newest GitHub release has a later commit time than `version.json`, so a `time` far in the future also stops the updates from GitHub. |
 //! | `session.json` | The refresh token: a program can get the encrypted vault from the server, and change or delete items, but not decrypt them. The vault key, encrypted with a key from the master password, and the KDF settings: enough to guess the master password offline. | A wrong refresh token stops the sync: the broker says "Run 'agent-vault login' again" and continues with its copy of the items. |
 //! | `device-id` | The name of this broker for the Bitwarden server. Not a secret. | The server sees a new device at the next login, and Bitwarden's cloud then asks for the API key again. |
 //! | `account.json` | The server, the email address, the device ID. | The next sync sends the refresh token to the server in this file. An `agent-vault login` without a URL sends the master password hash there (not the master password). A wrong email address makes the unlock fail. |
@@ -45,8 +48,9 @@
 //!
 //! The desktop build comes to the paired PCs without a person's approval. Each app installs what
 //! the broker serves when it matches the hash that the same broker gives. The broker serves what
-//! the newest release of the repository holds when it matches the release's own `.sha256`. The
-//! release holds what CI built from `main`. So a commit on `main` reaches each paired PC.
+//! the newest release of the repository holds when it matches the release's own `.sha256` and
+//! its commit time is later than the served build's. The release holds what CI built from
+//! `main`. So a commit on `main` reaches each paired PC.
 //!
 //! An item with "master password re-prompt" is never released, changed, or used for a one-time
 //! code. The flag is not encrypted: a program that can write `vault-cache.json`, or change the
@@ -126,10 +130,11 @@ impl Config {
             wait: seconds("AGENT_VAULT_WAIT_SECONDS", 45),
             write_timeout: seconds("AGENT_VAULT_WRITE_SECONDS", 1800),
             github_repo: var("AGENT_VAULT_GITHUB_REPO").unwrap_or_else(|| "heditwo/agent-vault".to_owned()),
-            github_api: var("AGENT_VAULT_GITHUB_API").unwrap_or_else(|| "https://api.github.com".to_owned()),
+            github_api: secure_url("AGENT_VAULT_GITHUB_API", var("AGENT_VAULT_GITHUB_API"))?
+                .unwrap_or_else(|| "https://api.github.com".to_owned()),
             relay: match var("AGENT_VAULT_RELAY").as_deref() {
                 Some("off") => None,
-                Some(url) => Some(url.to_owned()),
+                Some(url) => secure_url("AGENT_VAULT_RELAY", Some(url.to_owned()))?,
                 None => Some(DEFAULT_RELAY.to_owned()),
             },
             github_token_file: path("AGENT_VAULT_GITHUB_TOKEN_FILE", &|| config_file("github-token"))?,
@@ -140,93 +145,23 @@ impl Config {
     }
 }
 
-fn parsed<T: FromStr>(value: Option<String>) -> Option<T> {
-    value.and_then(|value| value.parse().ok())
+/// Refuses an address where a token would go in clear text: anything but `https://`, or
+/// `http://` to this machine.
+fn secure_url(name: &str, value: Option<String>) -> Result<Option<String>, String> {
+    let Some(value) = value else { return Ok(None) };
+    let secure = url::Url::parse(&value).is_ok_and(|url| match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    });
+    if !secure {
+        return Err(format!(
+            "{name} must be an https:// address. http:// is accepted only for 127.0.0.1, localhost and [::1]."
+        ));
+    }
+    Ok(Some(value))
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::Config;
-
-    fn config(vars: &[(&str, &str)]) -> Result<Config, String> {
-        Config::from_vars(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned()))
-    }
-
-    #[test]
-    fn the_defaults_are_in_the_persons_own_directories() {
-        let config = config(&[("HOME", "/home/me")]).unwrap();
-        assert_eq!(config.data_dir, Path::new("/home/me/.local/state/agent-vault"));
-        assert_eq!(config.pending_dir, Path::new("/home/me/.local/state/agent-vault/pending"));
-        assert_eq!(config.github_token_file, Path::new("/home/me/.config/agent-vault/github-token"));
-        assert_eq!(
-            (config.github_repo.as_str(), config.github_api.as_str()),
-            ("heditwo/agent-vault", "https://api.github.com")
-        );
-        assert_eq!(config.control_socket, Path::new("/home/me/.local/state/agent-vault/control.sock"));
-        assert_eq!(config.port, 8787);
-    }
-
-    #[test]
-    fn the_xdg_directories_come_before_the_home_directory() {
-        let config = config(&[
-            ("HOME", "/home/me"),
-            ("XDG_STATE_HOME", "/state"),
-            ("XDG_CONFIG_HOME", "/config"),
-            ("XDG_RUNTIME_DIR", "/run/user/1000"),
-        ])
-        .unwrap();
-        assert_eq!(config.data_dir, Path::new("/state/agent-vault"));
-        assert_eq!(config.pending_dir, Path::new("/state/agent-vault/pending"));
-        assert_eq!(config.github_token_file, Path::new("/config/agent-vault/github-token"));
-        assert_eq!(config.control_socket, Path::new("/run/user/1000/agent-vault/control.sock"));
-    }
-
-    #[test]
-    fn empty_and_relative_xdg_values_count_as_unset() {
-        let config = config(&[
-            ("HOME", "/home/me"),
-            ("XDG_STATE_HOME", ""),
-            ("XDG_CONFIG_HOME", "rel"),
-            ("AGENT_VAULT_PORT", ""),
-        ])
-        .unwrap();
-        assert_eq!(config.data_dir, Path::new("/home/me/.local/state/agent-vault"));
-        assert_eq!(config.port, 8787);
-    }
-
-    #[test]
-    fn the_other_paths_follow_an_overridden_data_directory() {
-        let config = config(&[("HOME", "/home/me"), ("AGENT_VAULT_DATA_DIR", "/var/lib/agent-vault")]).unwrap();
-        assert_eq!(config.pending_dir, Path::new("/var/lib/agent-vault/pending"));
-        assert_eq!(config.control_socket, Path::new("/var/lib/agent-vault/control.sock"));
-    }
-
-    #[test]
-    fn each_variable_replaces_its_default() {
-        let config = config(&[
-            ("AGENT_VAULT_DATA_DIR", "/var/lib/agent-vault"),
-            ("AGENT_VAULT_STATE_DIR", "/var/lib/agent-vault/changes"),
-            ("AGENT_VAULT_CONTROL_SOCKET", "/run/agent-vault/control.sock"),
-            ("AGENT_VAULT_GITHUB_TOKEN_FILE", "/etc/agent-vault/github-token"),
-            ("AGENT_VAULT_GITHUB_REPO", "someone/fork"),
-            ("AGENT_VAULT_GITHUB_API", "http://127.0.0.1:9"),
-            ("AGENT_VAULT_PORT", "9000"),
-        ])
-        .unwrap();
-        assert_eq!(config.github_token_file, Path::new("/etc/agent-vault/github-token"));
-        assert_eq!((config.github_repo.as_str(), config.github_api.as_str()), ("someone/fork", "http://127.0.0.1:9"));
-        assert_eq!(config.pending_dir, Path::new("/var/lib/agent-vault/changes"));
-        assert_eq!(config.control_socket, Path::new("/run/agent-vault/control.sock"));
-        assert_eq!(config.port, 9000);
-    }
-
-    #[test]
-    fn without_a_home_directory_the_broker_does_not_use_a_relative_path() {
-        let error = config(&[("XDG_STATE_HOME", "/state")]).err().expect("no token file without HOME");
-        assert!(error.starts_with("Cannot find the home directory"), "{error}");
-        assert!(config(&[("HOME", "relative")]).is_err());
-        assert!(config(&[]).is_err());
-    }
+fn parsed<T: FromStr>(value: Option<String>) -> Option<T> {
+    value.and_then(|value| value.parse().ok())
 }

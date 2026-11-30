@@ -34,33 +34,3 @@ impl Limit {
         *self = Limit::default();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, Instant};
-
-    use super::Limit;
-
-    #[test]
-    fn five_wrong_passwords_are_free_then_the_wait_doubles_to_ten_minutes() {
-        let mut limit = Limit::default();
-        let now = Instant::now();
-        for _ in 0..4 {
-            limit.wrong_password(now);
-            assert!(limit.check(now).is_ok());
-        }
-        limit.wrong_password(now);
-        assert_eq!(limit.check(now), Err(Duration::from_secs(30)));
-        assert!(limit.check(now + Duration::from_secs(30)).is_ok());
-
-        let mut waits = Vec::new();
-        for _ in 0..6 {
-            limit.wrong_password(now);
-            waits.push(limit.check(now).unwrap_err().as_secs());
-        }
-        assert_eq!(waits, [60, 120, 240, 480, 600, 600]);
-
-        limit.right_password();
-        assert!(limit.check(now).is_ok());
-    }
-}

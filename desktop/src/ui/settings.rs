@@ -11,6 +11,7 @@ use crate::{
     net::{Busy, Command, Link, Vault},
     settings::{self, Settings},
     state::{Page, Sends, State},
+    wording,
 };
 
 /// Changes the settings and applies them: the window, the hotkey, the corner card.
@@ -183,8 +184,12 @@ fn vault_group(s: &State, ui: Ui) -> El {
         Vault::LoggedOut => rows.push(line("lock", "Not signed in to Bitwarden", None, el(), ui)),
         Vault::Unknown => {}
     }
-    let (title, note) =
-        if s.confirm_forget { ("Forget this vault?", Some(FORGET_EFFECT)) } else { ("This PC is paired", None) };
+    let fingerprint = wording::fingerprint(&s.snap).map(|fingerprint| format!("Vault fingerprint: {fingerprint}"));
+    let (title, note) = if s.confirm_forget {
+        ("Forget this vault?", Some(FORGET_EFFECT))
+    } else {
+        ("This PC is paired", fingerprint.as_deref())
+    };
     rows.push(line("forget", title, note, forget_control(s, ui), ui));
     group("vault", "Vault", rows, ui)
 }

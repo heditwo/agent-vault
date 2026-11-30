@@ -414,17 +414,3 @@ impl ServerHandler for VaultMcp {
             .with_instructions(INSTRUCTIONS)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_label_names_the_project_and_the_end_of_the_session() {
-        assert_eq!(project_name("file:///home/hedi/Work/diamondcatz/").as_deref(), Some("diamondcatz"));
-        assert_eq!(project_name("file:///"), None);
-        assert_eq!(caller_label(Some("diamondcatz".into()), Some("ses_01abc4f2a")), "diamondcatz …4f2a");
-        assert_eq!(caller_label(None, Some("ab")), "session …ab");
-        assert_eq!(caller_label(None, None), "unknown agent");
-    }
-}

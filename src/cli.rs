@@ -5,13 +5,16 @@
 //! The master password and the GitHub token come from the terminal without echo, or
 //! from stdin with `--password-stdin` (`--stdin` for a token). They never come from an argument or an
 //! environment variable: other processes can read both (in `/proc/PID/cmdline` and
-//! `/proc/PID/environ`, and in `ps`).
+//! `/proc/PID/environ`, and in `ps`). Each copy of the master password that this process makes
+//! is set to zero after use.
 
 use std::{
     fs,
-    io::{self, BufRead as _, Read as _, Write as _},
+    io::{self, Read as _, Write as _},
+    mem::ManuallyDrop,
+    ops::{Deref, DerefMut},
     os::{
-        fd::AsRawFd as _,
+        fd::{AsRawFd as _, FromRawFd as _},
         unix::{net::UnixStream, process::CommandExt as _},
     },
     path::Path,
@@ -19,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use agent_vault_protocol::HistoryEntry;
+use agent_vault_protocol::{HistoryEntry, wipe};
 use serde_json::{Value, json};
 
 use crate::{app, config::Config, files, github, prompt};
@@ -52,6 +55,9 @@ that the command asks for is then one line on stdin. 'pending show' and 'device 
 ask for the master password again.";
 
 const DEFAULT_HISTORY: usize = 20;
+
+/// Larger than each request body that holds a password.
+const BODY_CAPACITY: usize = 16 * 1024;
 
 /// Login can wait for the server and for a slow key derivation.
 const ANSWER_TIME: Duration = Duration::from_secs(180);
@@ -129,13 +135,45 @@ impl Input {
     }
 }
 
-fn stdin_line() -> Result<String, String> {
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line).map_err(|e| format!("Cannot read stdin: {e}"))?;
-    if line.is_empty() {
-        return Err("stdin ended before all values were read.".into());
+/// Reads one line without a buffer of its own, one byte at a time, so that no copy stays in
+/// memory after the caller wipes the line. `None` when the input ends before any byte.
+fn read_line(mut input: impl io::Read) -> io::Result<Option<String>> {
+    let mut line = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        if input.read(&mut byte)? == 0 {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if line.len() == line.capacity() {
+            let mut larger = Vec::with_capacity(line.capacity() * 2);
+            larger.extend_from_slice(&line);
+            wipe(std::mem::replace(&mut line, larger));
+        }
+        line.push(byte[0]);
     }
-    Ok(line.trim_end_matches(['\n', '\r']).to_owned())
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8(line).map(Some).map_err(|e| {
+        let error = e.utf8_error();
+        wipe(e.into_bytes());
+        io::Error::new(io::ErrorKind::InvalidData, error)
+    })
+}
+
+fn stdin_line() -> Result<String, String> {
+    // Not `io::stdin()`: its buffer would keep a copy of each line.
+    // SAFETY: fd 0 stays open for the life of the process, and ManuallyDrop does not close it.
+    let stdin = ManuallyDrop::new(unsafe { fs::File::from_raw_fd(0) });
+    read_line(&*stdin)
+        .map_err(|e| format!("Cannot read stdin: {e}"))?
+        .ok_or_else(|| "stdin ended before all values were read.".into())
 }
 
 /// Reads one line from the terminal. Without `echo`, the terminal does not show what the person
@@ -156,14 +194,51 @@ fn terminal_line(prompt: &str, echo: bool) -> Result<String, String> {
         // SAFETY: `quiet` is a valid `termios` from `tcgetattr`.
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
     }
-    let mut line = String::new();
-    let read = io::BufReader::new(&tty).read_line(&mut line);
+    let read = read_line(&tty);
     if !echo && is_terminal {
         // SAFETY: `saved` is the terminal's own setting from `tcgetattr`.
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
     }
-    read.map_err(|e| format!("Cannot read the terminal: {e}"))?;
-    Ok(line.trim_end_matches(['\n', '\r']).to_owned())
+    Ok(read.map_err(|e| format!("Cannot read the terminal: {e}"))?.unwrap_or_default())
+}
+
+/// A request body that holds a secret. Each text in it is set to zero when it is dropped.
+struct SecretBody(Value);
+
+impl SecretBody {
+    /// Adds a secret without a copy.
+    fn with(mut self, field: &str, secret: String) -> Self {
+        self.0[field] = Value::String(secret);
+        self
+    }
+}
+
+impl Deref for SecretBody {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl DerefMut for SecretBody {
+    fn deref_mut(&mut self) -> &mut Value {
+        &mut self.0
+    }
+}
+
+impl Drop for SecretBody {
+    fn drop(&mut self) {
+        fn wipe_value(value: &mut Value) {
+            match value {
+                Value::String(text) => wipe(std::mem::take(text).into_bytes()),
+                Value::Array(values) => values.iter_mut().for_each(wipe_value),
+                Value::Object(fields) => fields.values_mut().for_each(wipe_value),
+                _ => {}
+            }
+        }
+        wipe_value(&mut self.0);
+    }
 }
 
 /// One HTTP request on the control socket. Returns the status code and the JSON body.
@@ -189,12 +264,19 @@ fn call_ok(method: &str, path: &str, body: Option<&Value>) -> Result<Value, Fail
 fn call_at(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> io::Result<(u16, Value)> {
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(ANSWER_TIME))?;
-    let body = body.map(Value::to_string).unwrap_or_default();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    // The body can hold the master password: one buffer, large enough that it does not grow
+    // and leave a copy behind, and set to zero after use.
+    let mut bytes = Vec::with_capacity(BODY_CAPACITY);
+    if let Some(body) = body {
+        serde_json::to_writer(&mut bytes, body).map_err(io::Error::other)?;
+    }
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
     );
-    stream.write_all(request.as_bytes())?;
+    let written = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&bytes));
+    wipe(bytes);
+    written?;
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer)?;
     let answer = String::from_utf8_lossy(&answer);
@@ -253,10 +335,11 @@ fn login(rest: &[String]) -> Outcome {
         Some(email) => email,
         None => input.line("Email address: ")?,
     };
-    let mut request = json!({ "server": server, "email": email, "password": input.secret("Master password: ")? });
+    let mut request =
+        SecretBody(json!({ "server": server, "email": email })).with("password", input.secret("Master password: ")?);
     let mut registered = false;
     for _ in 0..4 {
-        let (status, answer) = call("POST", "/login", Some(&request))?;
+        let (status, answer) = call("POST", "/login", Some(&*request))?;
         if status == 200 {
             println!("Logged in. {}", describe(&answer));
             return Ok(());
@@ -282,13 +365,13 @@ fn login(rest: &[String]) -> Outcome {
 /// Asks for the personal API key and registers this broker with the server. Bitwarden's cloud
 /// lets a new device log in only after this.
 fn register_device(input: &Input, server: &Value, email: &Value) -> Outcome {
-    let register = json!({
+    let register = SecretBody(json!({
         "server": server,
         "email": email,
         "client_id": input.line("API key client_id: ")?,
-        "client_secret": input.secret("API key client_secret: ")?,
-    });
-    let (status, answer) = call("POST", "/register", Some(&register))?;
+    }))
+    .with("client_secret", input.secret("API key client_secret: ")?);
+    let (status, answer) = call("POST", "/register", Some(&*register))?;
     if status != 200 {
         return Err(error_of(&answer));
     }
@@ -315,7 +398,9 @@ fn unlock(rest: &[String]) -> Outcome {
     if status == 200 && answer["state"] == "logged_out" {
         return Err(Failure::Message(describe(&answer)));
     }
-    let (status, answer) = call("POST", "/unlock", Some(&json!({ "password": input.secret("Master password: ")? })))?;
+    let request = SecretBody(json!({})).with("password", input.secret("Master password: ")?);
+    let (status, answer) = call("POST", "/unlock", Some(&*request))?;
+    drop(request);
     if status != 200 {
         return Err(error_of(&answer));
     }
@@ -335,6 +420,9 @@ fn lock() -> Outcome {
 fn status() -> Outcome {
     let answer = call_ok("GET", "/state", None)?;
     println!("{}", describe(&answer));
+    if let Some(fingerprint) = answer["fingerprint"].as_str() {
+        println!("Broker fingerprint: {}", shown(fingerprint));
+    }
     if answer["login_refused"] == true {
         println!("The server no longer accepts the saved login. Run 'agent-vault login' again.");
     }
@@ -467,6 +555,11 @@ fn github_token(rest: &[String]) -> Outcome {
     if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(Failure::Message("A GitHub token is one word.".into()));
     }
+    if !token.starts_with("github_pat_") {
+        eprintln!(
+            "Warning: this is not a fine-grained token (github_pat_...). A classic token can have more access than the broker needs, and each program that runs as you can read it."
+        );
+    }
     let runtime =
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("Cannot start: {e}"))?;
     runtime.block_on(github::check_token(&app::http_client(), &config.github_api, &config.github_repo, token))?;
@@ -482,6 +575,10 @@ fn desktop_update() -> Outcome {
     let release = text(&answer["release"]);
     if answer["result"] == "fetched" {
         println!("Fetched the desktop build {commit} ({release}). The paired apps install it when no request is open.");
+    } else if answer["result"] == "older" {
+        println!(
+            "The newest release {commit} ({release}) is not later than the served build. The broker keeps the served build."
+        );
     } else {
         println!("The desktop build is up to date: {commit} ({release}).");
     }
@@ -521,8 +618,9 @@ fn pending_list() -> Outcome {
 }
 
 fn pending_show(id: &str, input: Input) -> Outcome {
-    let password = input.secret("Master password: ")?;
-    let change = call_ok("POST", "/pending/show", Some(&json!({ "id": id, "password": password })))?;
+    let request = SecretBody(json!({ "id": id })).with("password", input.secret("Master password: ")?);
+    let change = call_ok("POST", "/pending/show", Some(&*request))?;
+    drop(request);
     for (label, field) in [
         ("Status", "status"),
         ("Operation", "op"),
@@ -569,14 +667,20 @@ fn device_add(rest: &[String]) -> Outcome {
             _ => return Err(Failure::Usage),
         }
     }
-    let password = Input { from_stdin }.secret("Master password: ")?;
-    let request = json!({ "name": name.unwrap_or_default(), "password": password });
-    let answer = call_ok("POST", "/devices/add", Some(&request))?;
+    let request = SecretBody(json!({ "name": name.unwrap_or_default() }))
+        .with("password", Input { from_stdin }.secret("Master password: ")?);
+    let answer = call_ok("POST", "/devices/add", Some(&*request))?;
+    drop(request);
     let ticket = answer["ticket"].as_str().unwrap_or_default();
     println!("Paste this ticket into the agent-vault app on the new device (one device, valid for 10 minutes):");
     println!();
     println!("  {ticket}");
     println!();
+    if let Some(fingerprint) = answer["fingerprint"].as_str() {
+        println!("Broker fingerprint: {}", shown(fingerprint));
+        println!("Before you confirm the pairing, make sure that the app shows the same fingerprint.");
+        println!();
+    }
     show_qr_code(ticket);
     Ok(())
 }
@@ -596,6 +700,9 @@ fn show_qr_code(ticket: &str) {
 fn device_list() -> Outcome {
     let answer = call_ok("GET", "/devices", None)?;
     let devices = answer.as_array().cloned().unwrap_or_default();
+    if let Some(fingerprint) = call_ok("GET", "/state", None)?["fingerprint"].as_str() {
+        println!("Broker fingerprint: {}", shown(fingerprint));
+    }
     if devices.is_empty() {
         println!("No devices.");
         return Ok(());

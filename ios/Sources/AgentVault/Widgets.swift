@@ -119,12 +119,13 @@ struct RequestBody: View {
     var body: some View {
         let words = Words(item: item)
         let idle = model.snap.busy == nil && model.snap.link == "connected"
+        let settled = !model.settling
         let approving = model.isBusy("approve", item.id)
         let denying = model.isBusy("deny", item.id)
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(words.title).font(Theme.title).foregroundStyle(Theme.text).lineLimit(2)
+                    TitleText(words).font(Theme.title).foregroundStyle(Theme.text)
                     Spacer(minLength: 0)
                     if words.oneUse {
                         Text("One use").font(Theme.label).foregroundStyle(Theme.textSecondary)
@@ -133,6 +134,7 @@ struct RequestBody: View {
                 if !words.item.isEmpty {
                     Text(words.item).font(Theme.body).foregroundStyle(Theme.text).lineLimit(3)
                 }
+                FactLines(words.facts)
             }
             if !words.reason.isEmpty {
                 // The agent wrote the reason. A frame of its own keeps it apart from the site and
@@ -148,8 +150,8 @@ struct RequestBody: View {
                 .background(Theme.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             HStack(spacing: 8) {
-                DesktopButton(label: approving ? "Approving…" : "Approve", tone: .primary, enabled: idle, busy: approving) {
-                    Task { await model.approve(item.id) }
+                DesktopButton(label: approving ? "Approving…" : "Approve", tone: .primary, enabled: idle && settled, busy: approving) {
+                    Task { await model.approveTapped(item) }
                 }
                 DesktopButton(label: denying ? "Denying…" : "Deny", enabled: idle, busy: denying) {
                     model.deny(item.id)

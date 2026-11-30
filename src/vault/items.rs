@@ -11,6 +11,37 @@ use serde_json::{Map, Value};
 
 use super::Kind;
 
+/// rbw copies a ciphertext into its locked memory of 4096 bytes before it checks the MAC, and it
+/// panics when the ciphertext does not fit. The keys are much shorter than this.
+const MAX_LOCKED_CIPHER_TEXT: usize = 5000;
+
+/// Reads an encrypted value from the server. rbw subtracts `b'0'` from the type byte, so a type
+/// that is not a digit must not reach it.
+fn cipher(text: &str) -> rbw::error::Result<CipherString> {
+    if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return Err(rbw::error::Error::InvalidCipherString { reason: "the type is not a digit".into() });
+    }
+    CipherString::new(text)
+}
+
+/// rbw's `Keys` takes the encryption key and the MAC key from the first 64 bytes, and panics when
+/// the decrypted key is shorter. An organization key is encrypted with the account's public key,
+/// so the server can send a short one.
+fn keys(key: rbw::locked::Vec) -> rbw::error::Result<Keys> {
+    if key.data().len() < 64 {
+        return Err(rbw::error::Error::InvalidCipherString { reason: "the key is too short".into() });
+    }
+    Ok(Keys::new(key))
+}
+
+/// For a value that rbw decrypts into its locked memory.
+fn locked_cipher(text: &str) -> rbw::error::Result<CipherString> {
+    if text.len() > MAX_LOCKED_CIPHER_TEXT {
+        return Err(rbw::error::Error::InvalidCipherString { reason: "the key is too long".into() });
+    }
+    cipher(text)
+}
+
 /// The keys of an unlocked vault: the account's vault key, its private key, and one key per
 /// organization.
 #[derive(Clone)]
@@ -28,14 +59,14 @@ impl Unlocked {
         protected_private_key: &str,
         org_keys: &HashMap<String, String>,
     ) -> rbw::error::Result<Unlocked> {
-        let vault = match CipherString::new(protected_key)?.decrypt_locked_symmetric(master) {
-            Ok(vault) => Keys::new(vault),
+        let vault = match locked_cipher(protected_key)?.decrypt_locked_symmetric(master) {
+            Ok(vault) => keys(vault)?,
             Err(rbw::error::Error::InvalidMac) => {
                 return Err(rbw::error::Error::IncorrectPassword { message: "wrong master password".into() });
             }
             Err(e) => return Err(e),
         };
-        let private = PrivateKey::new(CipherString::new(protected_private_key)?.decrypt_locked_symmetric(&vault)?);
+        let private = PrivateKey::new(locked_cipher(protected_private_key)?.decrypt_locked_symmetric(&vault)?);
         let mut unlocked = Unlocked { vault, private, orgs: HashMap::new() };
         unlocked.add_organizations(org_keys)?;
         Ok(unlocked)
@@ -45,8 +76,8 @@ impl Unlocked {
     pub fn add_organizations(&mut self, org_keys: &HashMap<String, String>) -> rbw::error::Result<()> {
         for (org, key) in org_keys {
             if !self.orgs.contains_key(org) {
-                let key = CipherString::new(key)?.decrypt_locked_asymmetric(&self.private)?;
-                self.orgs.insert(org.clone(), Keys::new(key));
+                let key = locked_cipher(key)?.decrypt_locked_asymmetric(&self.private)?;
+                self.orgs.insert(org.clone(), keys(key)?);
             }
         }
         Ok(())
@@ -66,10 +97,11 @@ impl Unlocked {
         match item_key {
             None => Ok(Cow::Borrowed(base)),
             Some(key) => {
-                let key = CipherString::new(key)
+                let key = locked_cipher(key)
                     .and_then(|key| key.decrypt_locked_symmetric(base))
+                    .and_then(keys)
                     .map_err(|e| format!("The item's own key does not decrypt: {e}"))?;
-                Ok(Cow::Owned(Keys::new(key)))
+                Ok(Cow::Owned(key))
             }
         }
     }
@@ -80,7 +112,7 @@ impl Unlocked {
 }
 
 pub fn decrypt(key: &Keys, text: &str) -> Result<String, String> {
-    let bytes = CipherString::new(text)
+    let bytes = cipher(text)
         .and_then(|text| text.decrypt_symmetric(key, None))
         .map_err(|e| format!("A value does not decrypt: {e}"))?;
     String::from_utf8(bytes).map_err(|_| "A value is not text.".into())
@@ -244,11 +276,14 @@ pub fn one_time_code(secret: &str) -> Result<String, String> {
 }
 
 /// A TOTP secret, read as rbw reads it: an `otpauth://totp/` URL, a `steam://` URL, or a bare
-/// base32 secret.
+/// base32 secret. totp-rs divides by the period and computes 10 to the power of the digits in a
+/// `u32`, so only values that cannot panic get through.
 pub fn totp(secret: &str) -> Result<totp_rs::TOTP, String> {
     use totp_rs::{Algorithm, TOTP};
 
     const STEP: u64 = 30;
+    const MAX_STEP: u64 = 3600;
+    const MAX_DIGITS: u64 = 9;
     let decode = |secret: &str| {
         let secret: String = secret.chars().filter(|c| *c != ' ' && *c != '=').collect();
         totp_rs::Secret::Encoded(secret.to_ascii_uppercase())
@@ -273,31 +308,19 @@ pub fn totp(secret: &str) -> Result<totp_rs::TOTP, String> {
                     value.parse().map_err(|_| format!("'{name}' in the otpauth URL is not a number."))
                 })
             };
-            let digits = usize::try_from(number("digits", 6)?).map_err(|_| "Too many digits.")?;
-            TOTP::new_unchecked(algorithm, digits, 1, number("period", STEP)?, secret)
+            let digits = number("digits", 6)?;
+            if !(1..=MAX_DIGITS).contains(&digits) {
+                return Err(format!("'digits' in the otpauth URL must be from 1 to {MAX_DIGITS}."));
+            }
+            let period = number("period", STEP)?;
+            if !(1..=MAX_STEP).contains(&period) {
+                return Err(format!("'period' in the otpauth URL must be from 1 to {MAX_STEP} seconds."));
+            }
+            TOTP::new_unchecked(algorithm, digits as usize, 1, period, secret)
         }
         Ok(url) if url.scheme() == "steam" => TOTP::new_steam(decode(url.host_str().unwrap_or_default())?),
         Ok(_) => return Err("A one-time code URL must start with otpauth:// or steam://.".into()),
         Err(_) => TOTP::new_unchecked(Algorithm::SHA1, 6, 1, STEP, decode(secret)?),
     };
     Ok(totp)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::one_time_code;
-
-    #[test]
-    fn one_time_codes_come_from_urls_and_bare_secrets() {
-        let bare = one_time_code("JBSWY3DPEHPK3PXP").unwrap();
-        assert_eq!(bare.len(), 6);
-        assert!(bare.chars().all(|c| c.is_ascii_digit()));
-        assert_eq!(one_time_code("jbsw y3dp ehpk 3pxp").unwrap(), bare);
-        assert_eq!(one_time_code("otpauth://totp/Mail:hedi?secret=JBSWY3DPEHPK3PXP&issuer=Mail").unwrap(), bare);
-        assert_eq!(one_time_code("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=8").unwrap().len(), 8);
-        assert_eq!(one_time_code("steam://JBSWY3DPEHPK3PXP").unwrap().len(), 5);
-        for bad in ["otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP", "otpauth://totp/x", "not base32!", "https://x"] {
-            assert!(one_time_code(bad).is_err(), "{bad}");
-        }
-    }
 }

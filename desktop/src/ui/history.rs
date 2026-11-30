@@ -6,7 +6,7 @@ use rune::{
     tok::{radius, space, type_},
 };
 
-use super::widgets::{Ui, quiet, separator};
+use super::widgets::{Ui, facts, quiet, separator};
 use crate::{net::Link, state::State, wording::Words};
 
 fn ago(time: u64) -> String {
@@ -55,9 +55,10 @@ fn history_row(entry: &HistoryEntry, i: usize, ui: Ui) -> El {
             row()
                 .w_full()
                 .gap(space::S3)
-                .child(text(words.title).font(type_::TITLE).color(t.text).truncate().grow(1.0).shrink().min_w(0.0))
+                .child(text(words.title).font(type_::TITLE).color(t.text).wrap_anywhere().grow(1.0).shrink().min_w(0.0))
                 .child(text(ago(entry.time)).font(type_::LABEL).color(t.text_secondary)),
         )
+        .children(facts(&format!("history-{i}"), &words.facts, ui))
         .children(
             (!detail.is_empty()).then(|| text(detail).font(type_::BODY).color(t.text_secondary).wrap().max_lines(2)),
         )

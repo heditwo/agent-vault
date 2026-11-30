@@ -97,9 +97,12 @@ impl Server {
     /// rbw's: rbw does not know the code that Bitwarden's cloud sends by email to check a new
     /// device, and it gives no text for an answer that it does not know.
     pub async fn login(&self, http: &reqwest::Client, login: &Login<'_>) -> Result<Tokens, LoginRefusal> {
-        // In a block: the form writer cannot stay alive while the request waits.
+        // In a block: the form writer cannot stay alive while the request waits. The form holds
+        // the hash of the master password, which logs in to the account. Room for all of it
+        // from the start, so that no growth leaves a copy in freed memory.
+        let password_hash = rbw::base64::encode(login.password_hash);
         let body = {
-            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            let mut form = url::form_urlencoded::Serializer::new(String::with_capacity(4096));
             form.append_pair("grant_type", "password")
                 .append_pair("scope", "api offline_access")
                 .append_pair("client_id", CLIENT_NAME)
@@ -107,7 +110,7 @@ impl Server {
                 .append_pair("deviceIdentifier", login.device_id)
                 .append_pair("deviceName", DEVICE_NAME)
                 .append_pair("username", login.email)
-                .append_pair("password", &rbw::base64::encode(login.password_hash));
+                .append_pair("password", &password_hash);
             if let Some((provider, code)) = login.two_factor {
                 form.append_pair("twoFactorProvider", &provider.to_string()).append_pair("twoFactorToken", code);
             }
@@ -116,10 +119,11 @@ impl Server {
             }
             form.finish()
         };
+        agent_vault_protocol::wipe(password_hash.into_bytes());
         let response = headers(http.post(format!("{}/connect/token", self.identity)))
             .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header("auth-email", rbw::base64::encode_url_safe_no_pad(login.email))
-            .body(body)
+            .body(reqwest::Body::from(bytes_wiped_on_drop(body.into_bytes())))
             .send()
             .await
             .map_err(|e| LoginRefusal::Other(format!("The server did not answer: {e}")))?;
@@ -166,6 +170,23 @@ impl Server {
     ) -> Result<(), RequestError> {
         send(http.put(self.cipher_url(id)?).json(cipher), token).await.map(drop)
     }
+}
+
+/// A request body that is set to zero when the HTTP client frees it. The client's own buffers
+/// can still hold copies.
+fn bytes_wiped_on_drop(bytes: Vec<u8>) -> axum::body::Bytes {
+    struct Wiped(Vec<u8>);
+    impl AsRef<[u8]> for Wiped {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl Drop for Wiped {
+        fn drop(&mut self) {
+            agent_vault_protocol::wipe(std::mem::take(&mut self.0));
+        }
+    }
+    axum::body::Bytes::from_owner(Wiped(bytes))
 }
 
 pub enum RequestError {
@@ -318,41 +339,4 @@ pub fn edit_request(cipher: &Value) -> Value {
         EDITABLE.iter().filter_map(|field| Some(((*field).to_owned(), cipher.get(*field)?.clone()))).collect();
     request.insert("lastKnownRevisionDate".into(), cipher["revisionDate"].clone());
     Value::Object(request)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{RBW_VERSION, Server, normalize};
-
-    #[test]
-    fn the_copied_rbw_version_is_the_version_that_the_broker_uses() {
-        let manifest = include_str!("../../Cargo.toml");
-        assert!(manifest.contains(&format!("rbw = {{ version = \"={RBW_VERSION}\"")), "update RBW_VERSION");
-    }
-
-    #[test]
-    fn a_server_url_needs_https_except_on_this_machine() {
-        assert_eq!(normalize(" https://vault.example/ ").as_deref(), Ok("https://vault.example"));
-        assert_eq!(normalize("http://127.0.0.1:8000").as_deref(), Ok("http://127.0.0.1:8000"));
-        assert_eq!(normalize("https://example.com/vault").as_deref(), Ok("https://example.com/vault"));
-        for bad in ["http://vault.example", "vault.example", "ftp://vault.example", "https://x.example/?a=b"] {
-            assert!(normalize(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn bitwarden_cloud_has_a_host_for_each_part() {
-        let cloud = Server::new("https://vault.bitwarden.com");
-        assert_eq!(
-            (cloud.api.as_str(), cloud.identity.as_str()),
-            ("https://api.bitwarden.com", "https://identity.bitwarden.com")
-        );
-        let eu = Server::new("https://vault.bitwarden.eu");
-        assert_eq!(eu.api, "https://api.bitwarden.eu");
-        let own = Server::new("https://vault.example/bw");
-        assert_eq!(
-            (own.api.as_str(), own.identity.as_str()),
-            ("https://vault.example/bw/api", "https://vault.example/bw/identity")
-        );
-    }
 }

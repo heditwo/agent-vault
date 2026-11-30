@@ -30,6 +30,11 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
+# The broker's memory holds the vault keys and the decrypted items: keep it out of swap and
+# zswap, and write no core dump of it.
+MemorySwapMax=0
+MemoryZSwapMax=0
+LimitCORE=0
 
 [Install]
 WantedBy=default.target

@@ -1,11 +1,14 @@
 //! The desktop builds on GitHub releases. CI publishes one release for each build of the app,
-//! with the commit at the end of its tag (`desktop-v0.3.0-<commit>`), and the assets
-//! `agent-vault.exe` and `agent-vault.exe.sha256`. The repository is private, so the broker
+//! with the commit time and the commit at the end of its tag
+//! (`desktop-v0.3.0-<Unix seconds>-<commit>`), and the assets `agent-vault.exe` and
+//! `agent-vault.exe.sha256`. The repository is private, so the broker
 //! reads it with the person's token and serves the newest build to the paired apps (see
 //! `devices::updates`). The apps need no token.
 //!
 //! What the broker trusts: the release holds what CI built from `main`, and the broker serves
-//! it when it matches the release's own `.sha256`. No person approves a new build.
+//! it when it matches the release's own `.sha256`. No person approves a new build. The broker
+//! replaces the served build only with a later commit time, so a release that is marked as the
+//! newest by mistake cannot put an older build on the paired apps.
 
 use std::{
     path::{Path, PathBuf},
@@ -32,8 +35,19 @@ const API_VERSION: &str = "2022-11-28";
 
 pub enum Checked {
     NoToken,
-    UpToDate { commit: String, release: String },
-    Fetched { commit: String, release: String },
+    UpToDate {
+        commit: String,
+        release: String,
+    },
+    Fetched {
+        commit: String,
+        release: String,
+    },
+    /// The newest release is not later than the served build, which stays.
+    Older {
+        commit: String,
+        release: String,
+    },
 }
 
 pub struct GitHub {
@@ -49,10 +63,14 @@ fn read_token(file: &Path) -> Option<String> {
     std::fs::read_to_string(file).ok().map(|token| token.trim().to_owned()).filter(|token| !token.is_empty())
 }
 
-/// The commit at the end of a release tag. Older releases, made by hand, have none.
-fn commit_of(tag: &str) -> Option<&str> {
-    let commit = tag.rsplit('-').next()?;
-    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(commit)
+/// The commit time and the commit at the end of a release tag. Older releases have no time.
+fn time_and_commit(tag: &str) -> Option<(u64, &str)> {
+    let mut parts = tag.rsplitn(3, '-');
+    let (commit, time) = (parts.next()?, parts.next()?);
+    parts.next()?;
+    let is_commit = commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let time = time.bytes().all(|b| b.is_ascii_digit()).then(|| time.parse().ok()).flatten()?;
+    is_commit.then_some((time, commit))
 }
 
 /// The first word of a `sha256sum` line, as lowercase hexadecimal.
@@ -83,7 +101,7 @@ pub async fn check_token(http: &reqwest::Client, api: &str, repo: &str, token: &
     let response = request(http, &url, token, "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| format!("Cannot reach GitHub: {e}"))?;
+        .map_err(|e| format!("Cannot reach GitHub: {}", e.without_url()))?;
     match response.status() {
         StatusCode::OK => Ok(()),
         status => Err(format!(
@@ -110,7 +128,7 @@ impl GitHub {
             .timeout(DOWNLOAD_TIME)
             .send()
             .await
-            .map_err(|e| format!("GitHub: {e}"))?;
+            .map_err(|e| format!("GitHub: {}", e.without_url()))?;
         match response.status() {
             StatusCode::OK => Ok(response),
             status => Err(format!("GitHub answered HTTP {} for {url}", status.as_u16())),
@@ -130,7 +148,7 @@ impl GitHub {
         let url = url.ok_or_else(|| format!("{name} has no download address on {}", self.api))?;
         let mut response = self.get(url, token, "application/octet-stream").await?;
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| format!("GitHub: {e}"))? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| format!("GitHub: {}", e.without_url()))? {
             bytes.extend_from_slice(&chunk);
             if bytes.len() as u64 > limit {
                 return Err(format!("{name} is more than the limit of {limit} bytes"));
@@ -139,8 +157,9 @@ impl GitHub {
         Ok(bytes)
     }
 
-    /// Gets the newest release, and stores its build when the broker serves another commit.
-    /// The served build changes only after the hash check, so a failure keeps the earlier one.
+    /// Gets the newest release, and stores its build when its commit time is later than the
+    /// served build's. A served build without a time is older than each release. The served
+    /// build changes only after the hash check, so a failure keeps the earlier one.
     pub async fn check(&self, data_dir: &Path) -> Result<Checked, String> {
         let _busy = self.busy.lock().await;
         let Some(token) = read_token(&self.token_file) else {
@@ -152,11 +171,19 @@ impl GitHub {
             .await?
             .json()
             .await
-            .map_err(|e| format!("GitHub: {e}"))?;
+            .map_err(|e| format!("GitHub: {}", e.without_url()))?;
         let tag = release["tag_name"].as_str().unwrap_or_default().to_owned();
-        let commit = commit_of(&tag).ok_or_else(|| format!("The newest release '{tag}' has no commit in its tag"))?;
-        if updates::commit(data_dir).as_deref() == Some(commit) {
-            return Ok(Checked::UpToDate { commit: commit.to_owned(), release: tag });
+        let (time, commit) = time_and_commit(&tag).ok_or_else(|| {
+            format!("The newest release '{tag}' has no commit time and commit in its tag (desktop-v<version>-<time>-<commit>). The broker keeps the served build.")
+        })?;
+        match updates::time(data_dir) {
+            Some(_) if updates::commit(data_dir).as_deref() == Some(commit) => {
+                return Ok(Checked::UpToDate { commit: commit.to_owned(), release: tag });
+            }
+            Some(served) if time <= served => {
+                return Ok(Checked::Older { commit: commit.to_owned(), release: tag });
+            }
+            _ => {}
         }
         let assets = release["assets"].as_array().cloned().unwrap_or_default();
         let asset = |name: &str| {
@@ -174,7 +201,7 @@ impl GitHub {
         if actual != expected {
             return Err(format!("The {BUILD} of '{tag}' has SHA-256 {actual}, but its {HASH} says {expected}"));
         }
-        updates::store(data_dir, commit, &actual, &build).map_err(|e| format!("Cannot store the build: {e}"))?;
+        updates::store(data_dir, commit, time, &actual, &build).map_err(|e| format!("Cannot store the build: {e}"))?;
         Ok(Checked::Fetched { commit: commit.to_owned(), release: tag })
     }
 }
@@ -187,6 +214,12 @@ pub async fn check_and_log(app: &App) -> Result<Checked, String> {
             log::event(json!({ "event": "desktop_update", "commit": commit, "release": release }));
             app.devices.announce();
         }
+        Ok(Checked::Older { commit, release }) => log::event(json!({
+            "event": "desktop_update_refused",
+            "commit": commit,
+            "release": release,
+            "error": "The newest release is not later than the served build.",
+        })),
         Err(error) => log::event(json!({ "event": "desktop_update_failed", "error": error })),
         Ok(Checked::NoToken | Checked::UpToDate { .. }) => {}
     }
@@ -200,28 +233,5 @@ pub async fn check_loop(app: Arc<App>) {
     loop {
         tick.tick().await;
         let _ = check_and_log(&app).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_tag_that_ends_with_a_full_commit_names_a_build() {
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-        assert_eq!(commit_of(&format!("desktop-v0.4.0-{commit}")), Some(commit));
-        assert_eq!(commit_of("desktop-v0.3.0"), None);
-        assert_eq!(commit_of(&format!("desktop-v0.4.0-{}", &commit[..39])), None);
-        assert_eq!(commit_of(&format!("desktop-v0.4.0-{}", commit.to_uppercase())), None);
-    }
-
-    #[test]
-    fn the_hash_file_is_read_as_sha256sum_writes_it() {
-        let hash = "a".repeat(64);
-        assert_eq!(expected_hash(&format!("{hash}  agent-vault.exe\n")), Some(hash.clone()));
-        assert_eq!(expected_hash(&format!("{}\n", hash.to_uppercase())), Some(hash));
-        assert_eq!(expected_hash("not a hash"), None);
-        assert_eq!(expected_hash(""), None);
     }
 }

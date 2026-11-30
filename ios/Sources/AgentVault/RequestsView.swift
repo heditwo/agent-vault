@@ -44,11 +44,59 @@ struct SetupPanel: View {
     @State private var scanning = false
     @State private var photo: PhotosPickerItem?
     @State private var photoError: String?
+    /// A ticket that waits until the person compares its fingerprint with the vault machine.
+    @State private var checking: String?
 
     var body: some View {
+        if let checking, let print = fingerprint(ticket: checking) {
+            confirm(checking, print)
+        } else {
+            entry
+        }
+    }
+
+    /// A false ticket connects the app to another broker, which can then ask for the master
+    /// password. The fingerprint lets the person see that the ticket is from their vault.
+    private func confirm(_ code: String, _ print: String) -> some View {
+        Panel {
+            VStack(alignment: .leading, spacing: 2) {
+                Heading("Compare the fingerprint")
+                Text("Make sure that this fingerprint is the same as the one that agent-vault device add shows on the vault machine. If it is not the same, do not pair.")
+                    .font(Theme.body)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            Text(print)
+                .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.text)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(Theme.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            HStack(spacing: 8) {
+                DesktopButton(label: "Cancel") { checking = nil }
+                DesktopButton(label: "Pair", tone: .primary, enabled: model.snap.busy == nil, grow: true) {
+                    checking = nil
+                    model.pair(code)
+                }
+            }
+        }
+    }
+
+    /// Shows the fingerprint of the ticket. The app pairs only after the person confirms it.
+    private func check(_ code: String) {
+        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        ticket = code
+        guard fingerprint(ticket: code) != nil else {
+            photoError = "This is not an agent-vault ticket (av1.…)."
+            return
+        }
+        photoError = nil
+        checking = code
+    }
+
+    private var entry: some View {
         let busy = model.isBusy("pair")
         let ready = model.snap.busy == nil && !ticket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        Panel {
+        return Panel {
             VStack(alignment: .leading, spacing: 2) {
                 Heading("Pair with your vault")
                 Text("Run this command on the vault machine, then paste the ticket that it prints.")
@@ -61,7 +109,7 @@ struct SetupPanel: View {
                     TextField("Ticket", text: $ticket)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .onSubmit { if ready { model.pair(ticket) } }
+                        .onSubmit { if ready { check(ticket) } }
                     Button { scanning = true } label: {
                         Image(systemName: "qrcode.viewfinder").foregroundStyle(Theme.accent)
                     }
@@ -73,8 +121,8 @@ struct SetupPanel: View {
                 }
             }
             Problem(message: photoError ?? model.snap.pairError)
-            DesktopButton(label: busy ? "Pairing…" : "Pair", tone: .primary, enabled: ready, busy: busy, grow: true) {
-                model.pair(ticket)
+            DesktopButton(label: busy ? "Pairing…" : "Next", tone: .primary, enabled: ready, busy: busy, grow: true) {
+                check(ticket)
             }
         }
         .onChange(of: photo) { _, item in
@@ -86,16 +134,13 @@ struct SetupPanel: View {
                     photoError = "No ticket in this photo."
                     return
                 }
-                photoError = nil
-                ticket = code
-                model.pair(code)
+                check(code)
             }
         }
         .sheet(isPresented: $scanning) {
             ScannerView { code in
-                ticket = code
                 scanning = false
-                model.pair(code)
+                check(code)
             }
             .ignoresSafeArea()
         }
@@ -111,10 +156,17 @@ struct UnlockPanel: View {
         let busy = model.isBusy("unlock")
         let ready = model.snap.busy == nil && !password.isEmpty
         Panel {
-            Heading("Vault locked")
+            VStack(alignment: .leading, spacing: 2) {
+                Heading("Vault locked")
+                if let print = model.snap.broker.flatMap({ fingerprint(broker: $0) }) {
+                    Text("Vault fingerprint: \(print)").font(Theme.mono).foregroundStyle(Theme.textSecondary)
+                }
+            }
             FieldFrame {
+                // No content type: iOS must not offer to save the master password in iCloud.
                 SecureField("Master password", text: $password)
-                    .textContentType(.password)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
                     .focused($focused)
                     .submitLabel(.go)
                     .onSubmit { if ready { unlock() } }

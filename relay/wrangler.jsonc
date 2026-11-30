@@ -13,7 +13,11 @@
     // The TestFlight and App Store build.
     "BUNDLE_ID_PRODUCTION": "dev.heditwo.agentvault"
   },
-  // 30 pushes a minute for each phone: a burst of requests, never a stream.
-  "ratelimits": [{ "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } }]
+  // 30 pushes a minute for each phone: a burst of requests, never a stream. 120 pushes a minute
+  // from each sender address, whatever tokens it sends. Without both limits the relay sends nothing.
+  "ratelimits": [
+    { "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } },
+    { "name": "SENDER_LIMITER", "namespace_id": "1002", "simple": { "limit": 120, "period": 60 } }
+  ]
   // The APNs key is a secret: see README.md.
 }

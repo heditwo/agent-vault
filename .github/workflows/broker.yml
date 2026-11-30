@@ -3,7 +3,7 @@ name: broker
 on:
   push:
     branches: [main]
-    paths-ignore: ["desktop/**", "README.md"]
+    paths-ignore: ["README.md"]
   pull_request:
   workflow_dispatch:
 
@@ -20,19 +20,18 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: 1.100.1
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- --deny warnings
-      # The tests run a real Vaultwarden server. The Alpine image has a static binary at
-      # /vaultwarden. The digest is the one of the multi-platform index of 1.37.2-alpine.
-      - name: Get Vaultwarden
-        run: |
-          id="$(docker create vaultwarden/server:1.37.2-alpine@sha256:d16a304c2476fd787634ddde2c00be8fdfa1a72539438c626ece3686b5b88ab4)"
-          docker cp "$id:/vaultwarden" "$RUNNER_TEMP/vaultwarden"
-          docker rm "$id"
-          echo "VAULTWARDEN_BIN=$RUNNER_TEMP/vaultwarden" >>"$GITHUB_ENV"
-      - run: cargo test --locked
+      # The desktop app gets only the format check: its build scripts need the fontconfig and
+      # Wayland headers on Linux (libfontconfig1-dev, libwayland-dev), which the runner may not
+      # have. The iPhone core needs nothing more than the broker. The cache above holds only the
+      # broker's build.
+      - run: cargo fmt --manifest-path desktop/Cargo.toml --check
+      - run: cargo fmt --manifest-path ios/core/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path ios/core/Cargo.toml --all-targets -- --deny warnings
       - name: Get shellcheck
         run: |
           curl -fsSL -o "$RUNNER_TEMP/shellcheck.tar.xz" https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz

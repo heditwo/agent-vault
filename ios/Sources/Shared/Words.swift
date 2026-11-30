@@ -3,37 +3,97 @@ import SwiftUI
 /// The words for a request, as the desktop app shows them (`desktop/src/wording.rs`).
 public struct Words: Hashable, Sendable {
     public var title: String
+    /// The title without the host, for example `Password for`.
+    public var lead: String
     public var host: String
     public var item: String
     public var caller: String
     public var reason: String
     public var oneUse: Bool
+    /// What the approval also gives, one sentence each. Each one shows on a line of its own.
+    public var facts: [String]
 
-    public init(title: String, kind: String, host: String, item: String, caller: String, reason: String) {
+    public init(title: String, kind: String, host: String, item: String, caller: String, reason: String, facts: [String] = []) {
         self.host = host
         self.item = item
         self.caller = caller
         self.reason = reason
+        self.facts = facts
         oneUse = kind == "card"
-        self.title = switch kind {
-        case "password": "Password for \(host)"
-        case "card": "Card for \(host)"
-        case "identity": "Identity for \(host)"
-        case "change": "Change the password for \(host)"
-        case "create": "Save a new login for \(host)"
-        case "totp": "Save a TOTP key for \(host)"
-        default: "\(title): \(host)"
+        lead = switch kind {
+        case "password": "Password for"
+        case "card": "Card for"
+        case "identity": "Identity for"
+        case "change": "Change the password for"
+        case "create": "Save a new login for"
+        case "totp": "Save a TOTP key for"
+        case "totp_replace": "REPLACE the TOTP key for"
+        default: "\(title):"
         }
+        self.title = "\(lead) \(host)"
     }
 
     /// A request from a broker older than `parts`: only its one line.
     public init(title: String, prompt: String) {
         self.title = title
+        lead = title
         host = ""
         item = prompt
         caller = ""
         reason = ""
         oneUse = false
+        facts = []
+    }
+
+    /// The title in at most `limit` characters, for a place that cuts text at its end. A long
+    /// host loses its start: its end says who owns the site.
+    public func title(limit: Int) -> String {
+        guard title.count > limit, !host.isEmpty else { return title }
+        return "\(lead) …\(host.suffix(max(16, limit - lead.count - 2)))"
+    }
+}
+
+/// A request's title. A host that does not fit goes on a line of its own and loses its start,
+/// not its end: the end says who owns the site.
+public struct TitleText: View {
+    let words: Words
+
+    public init(_ words: Words) { self.words = words }
+
+    public var body: some View {
+        if words.host.isEmpty {
+            Text(words.title).lineLimit(2)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                Text(words.title).lineLimit(1)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(words.lead).lineLimit(1)
+                    Text(words.host).lineLimit(1).truncationMode(.head)
+                }
+            }
+        }
+    }
+}
+
+/// The facts of a request, each on a line of its own in the warning color. A fact is never cut.
+public struct FactLines: View {
+    let facts: [String]
+
+    public init(_ facts: [String]) { self.facts = facts }
+
+    public var body: some View {
+        if !facts.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(facts, id: \.self) { fact in
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text(fact).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .font(Theme.label)
+            .foregroundStyle(Theme.warning)
+        }
     }
 }
 

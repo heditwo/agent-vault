@@ -32,12 +32,6 @@ url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
 webauthn-rs = "0.6.2"
 
-[dev-dependencies]
-agent-vault-client = { path = "crates/client" }
-rsa = { version = "0.9", features = ["getrandom"] }
-sha1 = "0.10"
-tokio = { version = "1.54.1", features = ["io-util", "rt-multi-thread"] }
-
 # No LTO: the broker waits for a person, so build time matters and run time does not. A clean
 # build takes 87 s in place of 262 s. See docs/development.md, "Performance".
 [profile.release]

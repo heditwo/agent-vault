@@ -12,6 +12,8 @@ struct Snapshot: Decodable, Equatable {
     var history: [HistoryEntry]?
     var unlockError: String?
     var pairError: String?
+    /// The paired broker's key, 64 hexadecimal characters.
+    var broker: String?
 
     static let initial = Snapshot(link: "connecting", vault: "unknown", items: [])
 }
@@ -22,6 +24,7 @@ struct Parts: Decodable, Equatable {
     var host: String
     var item: String
     var reason: String
+    var facts: [String]?
 }
 
 struct Item: Decodable, Equatable, Identifiable {
@@ -57,8 +60,8 @@ struct Notice: Decodable, Equatable {
 final class Core {
     private let handle: OpaquePointer
 
-    /// `publish` runs on a background thread.
-    init?(directory: URL, deviceName: String, publish: @escaping (Snapshot) -> Void) {
+    /// `publish` runs on a background thread. `deviceKey` is the 32 bytes from the keychain.
+    init?(directory: URL, deviceName: String, deviceKey: Data, publish: @escaping (Snapshot) -> Void) {
         let box = Unmanaged.passRetained(PublishBox(publish)).toOpaque()
         let callback: vc_publish_fn = { json, context in
             guard let json, let context else { return }
@@ -70,7 +73,9 @@ final class Core {
                 box.publish(snapshot)
             }
         }
-        guard let handle = vc_start(directory.path, deviceName, callback, box) else { return nil }
+        guard deviceKey.count == 32,
+              let handle = deviceKey.withUnsafeBytes({ vc_start(directory.path, deviceName, $0.bindMemory(to: UInt8.self).baseAddress, callback, box) })
+        else { return nil }
         self.handle = handle
     }
 
@@ -81,10 +86,11 @@ final class Core {
 
     @discardableResult
     func sendJSON(_ command: [String: Any]) -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: command),
-              let text = String(data: data, encoding: .utf8)
-        else { return false }
-        return vc_send(handle, text)
+        guard var data = try? JSONSerialization.data(withJSONObject: command) else { return false }
+        // The unlock command holds the master password: no String copy, and zeros after the call.
+        data.append(0)
+        defer { data.resetBytes(in: 0 ..< data.count) }
+        return data.withUnsafeBytes { vc_send(handle, $0.bindMemory(to: CChar.self).baseAddress) }
     }
 }
 

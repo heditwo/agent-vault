@@ -46,10 +46,11 @@ struct HistoryRow: View {
         let (result, color) = outcome
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(words.title).font(Theme.title).foregroundStyle(Theme.text).lineLimit(1)
+                TitleText(words).font(Theme.title).foregroundStyle(Theme.text)
                 Spacer(minLength: 0)
                 Text(ago).font(Theme.label).foregroundStyle(Theme.textSecondary)
             }
+            FactLines(words.facts)
             if !detail.isEmpty {
                 Text(detail).font(Theme.body).foregroundStyle(Theme.textSecondary).lineLimit(2)
             }
@@ -120,6 +121,10 @@ struct SettingsView: View {
                     Text("Vault").font(Theme.section).foregroundStyle(Theme.textSecondary).padding(.leading, 12)
                     VStack(spacing: 0) {
                         if let vaultRow { vaultRow; Rectangle().fill(Theme.separator).frame(height: 1) }
+                        if let print = model.snap.broker.flatMap({ fingerprint(broker: $0) }) {
+                            SettingLine(title: "Vault fingerprint") { Text(print).font(Theme.mono).foregroundStyle(Theme.text).textSelection(.enabled) }
+                            Rectangle().fill(Theme.separator).frame(height: 1)
+                        }
                         SettingLine(
                             title: model.confirmForget ? "Forget this vault?" : "This iPhone is paired",
                             note: model.confirmForget ? forgetEffect : nil

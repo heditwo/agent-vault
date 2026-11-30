@@ -13,6 +13,7 @@
 
 use std::{fs, io, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
 
+use agent_vault_protocol::Password;
 use axum::{
     Router,
     body::Bytes,
@@ -38,7 +39,7 @@ use crate::{
 struct LoginRequest {
     server: Option<String>,
     email: String,
-    password: String,
+    password: Password,
     two_factor_method: Option<String>,
     two_factor_code: Option<String>,
     new_device_code: Option<String>,
@@ -54,13 +55,13 @@ struct RegisterRequest {
 
 #[derive(Deserialize)]
 struct UnlockRequest {
-    password: String,
+    password: Password,
 }
 
 #[derive(Deserialize)]
 struct ShowRequest {
     id: String,
-    password: String,
+    password: Password,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +75,7 @@ struct ClearRequest {
 struct AddDeviceRequest {
     #[serde(default)]
     name: String,
-    password: String,
+    password: Password,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +91,14 @@ fn either(result: Result<Reply, Reply>) -> Reply {
     result.unwrap_or_else(|reply| reply)
 }
 
+/// Sets a request body that can hold a secret to zero. This is possible only when no other part
+/// of the server shares its buffer. A shared buffer keeps the bytes until the server uses it again.
+fn wipe_body(body: Bytes) {
+    if let Ok(mut body) = body.try_into_mut() {
+        body.fill(0);
+    }
+}
+
 async fn state(app: &App) -> Reply {
     let (server, email) = app.vault.account().unzip();
     Reply::ok(json!({
@@ -98,6 +107,7 @@ async fn state(app: &App) -> Reply {
         "email": email,
         "login_refused": app.vault.login_refused(),
         "github": app.github.has_token(),
+        "fingerprint": app.devices.fingerprint(),
         "devices": app.devices.paired().into_iter().map(|device| device.name).collect::<Vec<_>>(),
     }))
 }
@@ -144,7 +154,7 @@ async fn login(app: &Arc<App>, body: &Bytes) -> Result<Reply, Reply> {
     let server = server_of(app, request.server);
     let new_device_code = request.new_device_code.as_deref().map(str::trim).filter(|code| !code.is_empty());
     app.vault
-        .login(&server, &request.email, &request.password, two_factor, new_device_code)
+        .login(&server, &request.email, request.password.expose(), two_factor, new_device_code)
         .await
         .map_err(login_refused)?;
     Ok(state(app).await)
@@ -176,7 +186,7 @@ fn unlock_refused(error: UnlockError) -> Reply {
 
 async fn unlock(app: &Arc<App>, body: &Bytes) -> Result<Reply, Reply> {
     let request: UnlockRequest = parse(body, "Send 'password'.")?;
-    app.vault.unlock(&request.password).await.map_err(unlock_refused)?;
+    app.vault.unlock(request.password.expose()).await.map_err(unlock_refused)?;
     let sync = app.clone();
     tokio::spawn(async move { sync.vault.sync().await });
     Ok(state(app).await)
@@ -207,6 +217,9 @@ async fn desktop_update(app: &App) -> Reply {
         Ok(Checked::Fetched { commit, release }) => {
             Reply::ok(json!({ "result": "fetched", "commit": commit, "release": release }))
         }
+        Ok(Checked::Older { commit, release }) => {
+            Reply::ok(json!({ "result": "older", "commit": commit, "release": release }))
+        }
         Err(message) => Reply::error(StatusCode::BAD_GATEWAY, &message),
     }
 }
@@ -219,7 +232,8 @@ async fn show_pending(app: &App, body: &Bytes) -> Result<Reply, Reply> {
             "The vault is locked. Run 'agent-vault unlock' first: the passwords are encrypted with the vault key.",
         ));
     }
-    app.vault.check_password(&request.password).await.map_err(unlock_refused)?;
+    app.vault.check_password(request.password.expose()).await.map_err(unlock_refused)?;
+    drop(request.password);
     let shown = app.writes.show(&app.vault, request.id.trim())?;
     log::event(json!({ "event": "pending_shown", "write_id": shown["id"] }));
     Ok(Reply::ok(shown))
@@ -238,13 +252,14 @@ fn clear_pending(app: &App, body: &Bytes) -> Result<Reply, Reply> {
 
 async fn add_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
     let request: AddDeviceRequest = parse(body, "Send 'password', and 'name' for the device.")?;
-    app.vault.check_password(&request.password).await.map_err(unlock_refused)?;
+    app.vault.check_password(request.password.expose()).await.map_err(unlock_refused)?;
+    drop(request.password);
     let ticket = app
         .devices
         .issue_ticket(&request.name)
         .await
         .map_err(|message| Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
-    Ok(Reply::ok(json!({ "ticket": ticket, "valid_minutes": 10 })))
+    Ok(Reply::ok(json!({ "ticket": ticket, "fingerprint": app.devices.fingerprint(), "valid_minutes": 10 })))
 }
 
 async fn remove_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
@@ -301,15 +316,27 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
         .route("/state", get(|State(app): State<Arc<App>>| async move { state(&app).await }))
         .route(
             "/login",
-            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(login(&app, &body).await) }),
+            post(|State(app): State<Arc<App>>, body: Bytes| async move {
+                let reply = either(login(&app, &body).await);
+                wipe_body(body);
+                reply
+            }),
         )
         .route(
             "/register",
-            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(register(&app, &body).await) }),
+            post(|State(app): State<Arc<App>>, body: Bytes| async move {
+                let reply = either(register(&app, &body).await);
+                wipe_body(body);
+                reply
+            }),
         )
         .route(
             "/unlock",
-            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(unlock(&app, &body).await) }),
+            post(|State(app): State<Arc<App>>, body: Bytes| async move {
+                let reply = either(unlock(&app, &body).await);
+                wipe_body(body);
+                reply
+            }),
         )
         .route("/lock", post(|State(app): State<Arc<App>>| async move { lock(&app).await }))
         .route("/sync", post(|State(app): State<Arc<App>>| async move { sync(&app).await }))
@@ -318,7 +345,11 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
         .route("/pending", get(|State(app): State<Arc<App>>| async move { Reply::ok(app.writes.list().into()) }))
         .route(
             "/pending/show",
-            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(show_pending(&app, &body).await) }),
+            post(|State(app): State<Arc<App>>, body: Bytes| async move {
+                let reply = either(show_pending(&app, &body).await);
+                wipe_body(body);
+                reply
+            }),
         )
         .route(
             "/pending/clear",
@@ -327,7 +358,11 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
         .route("/devices", get(|State(app): State<Arc<App>>| async move { list_devices(&app) }))
         .route(
             "/devices/add",
-            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(add_device(&app, &body).await) }),
+            post(|State(app): State<Arc<App>>, body: Bytes| async move {
+                let reply = either(add_device(&app, &body).await);
+                wipe_body(body);
+                reply
+            }),
         )
         .route(
             "/devices/remove",

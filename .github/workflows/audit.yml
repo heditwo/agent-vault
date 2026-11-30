@@ -1,0 +1,97 @@
+name: audit
+
+# Checks the lock files against the advisory databases: each day, because a new advisory can
+# name a crate in a lock file that did not change, and at each change to a lock file.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  push:
+    branches: [main]
+    paths: ["Cargo.lock", "desktop/Cargo.lock", "ios/core/Cargo.lock", "relay/bun.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.lock", "desktop/Cargo.lock", "ios/core/Cargo.lock", "relay/bun.lock", ".github/workflows/audit.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Each lock file has its own list of advisories to ignore, so that an exception for the broker
+  # does not hide the same advisory in an app. Each step runs also when one before it failed.
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Get cargo-audit
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/cargo-audit.tgz" https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-musl-v0.23.0" >>"$GITHUB_PATH"
+      # --deny warnings: an unmaintained, unsound or yanked crate also fails the job.
+      - name: Broker (Cargo.lock)
+        if: ${{ !cancelled() }}
+        run: |
+          ignore=(
+            # rsa 0.9 has no repaired 0.9 release, and comes with rbw, which is pinned. The copy
+            # from webauthn-rs is 0.10.0-rc.19, a pre-release of the repaired 0.10 series that the
+            # database does not count as repaired.
+            --ignore RUSTSEC-2023-0071
+            # crypto-bigint 0.5 comes with rbw (ssh-key, p256), which is pinned.
+            --ignore RUSTSEC-2026-0387
+            # curve25519-dalek 4 comes with rbw (ssh-key, ed25519-dalek 2), which is pinned, and the
+            # broker uses it for the push encryption. It has no repaired 4.x release. The error is
+            # only in the AVX-512 backend, which a 4.x build uses only with a nightly compiler and
+            # a --cfg flag. This also hides a 5.x copy older than 5.1.0 in this file: the apps'
+            # lock files check it.
+            --ignore RUSTSEC-2026-0620
+            # Unmaintained, and rbw, which is pinned, depends on them.
+            --ignore RUSTSEC-2025-0069 # daemonize
+            --ignore RUSTSEC-2026-0542 # humantime
+            # Unmaintained, with no release that repairs it. It comes with rmcp and schemars.
+            --ignore RUSTSEC-2026-0543 # chrono
+          )
+          cargo-audit audit --deny warnings --file Cargo.lock "${ignore[@]}"
+      - name: Desktop app (desktop/Cargo.lock)
+        if: ${{ !cancelled() }}
+        run: |
+          ignore=(
+            # Unmaintained, with no release that repairs them. chrono comes with iroh. The other
+            # three come with Rune's accessibility code for Linux, which the Windows app does
+            # not have.
+            --ignore RUSTSEC-2026-0543 # chrono
+            --ignore RUSTSEC-2026-0371 # zbus_names
+            --ignore RUSTSEC-2026-0370 # zvariant
+            --ignore RUSTSEC-2026-0372 # zvariant_derive
+          )
+          cargo-audit audit --deny warnings --file desktop/Cargo.lock "${ignore[@]}"
+      - name: iPhone core (ios/core/Cargo.lock)
+        if: ${{ !cancelled() }}
+        run: |
+          ignore=(
+            # Unmaintained, with no release that repairs it. It comes with iroh.
+            --ignore RUSTSEC-2026-0543 # chrono
+          )
+          cargo-audit audit --deny warnings --file ios/core/Cargo.lock "${ignore[@]}"
+
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Get Bun
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/bun.zip" https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+          echo "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb  $RUNNER_TEMP/bun.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/bun-linux-x64" >>"$GITHUB_PATH"
+      # bun audit reads bun.lock and asks the npm registry. It installs nothing and runs no
+      # package scripts.
+      - name: Relay (relay/bun.lock)
+        working-directory: relay
+        run: bun audit
