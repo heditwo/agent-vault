@@ -1,0 +1,83 @@
+# The Xcode project for TestFlight builds on a Mac (GitHub's macOS runners): `xcodegen`, then
+# `xcodebuild archive`. It builds the same sources as Package.swift, which xtool builds on Linux.
+# Xcode also makes the App Intents metadata, so the Live Activity's Deny button works here.
+name: AgentVault
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: 7Z5R3BPD67
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_INTENTS"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: Apple Distribution
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+targets:
+  Shared:
+    type: framework
+    platform: iOS
+    sources: [Sources/Shared]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.heditwo.agentvault.shared
+      GENERATE_INFOPLIST_FILE: "YES"
+      APPLICATION_EXTENSION_API_ONLY: "YES"
+      CODE_SIGN_IDENTITY: ""
+      CODE_SIGNING_ALLOWED: "NO"
+  AgentVault:
+    type: application
+    platform: iOS
+    scheme: {}
+    sources:
+      - Sources/AgentVault
+      - Sources/Intents
+      - Resources/Assets.xcassets
+    dependencies:
+      - target: Shared
+      - target: AgentVaultWidget
+      - target: AgentVaultNotifications
+    settings:
+      PRODUCT_NAME: AgentVault
+      PRODUCT_BUNDLE_IDENTIFIER: dev.heditwo.agentvault
+      INFOPLIST_FILE: Info.plist
+      GENERATE_INFOPLIST_FILE: "YES"
+      INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+      INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: "NO"
+      CODE_SIGN_ENTITLEMENTS: AgentVault.Release.entitlements
+      PROVISIONING_PROFILE_SPECIFIER: Agent Vault App Store
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      SWIFT_INCLUDE_PATHS: $(SRCROOT)/Sources/VaultCore/include
+      LIBRARY_SEARCH_PATHS: $(SRCROOT)/core/target/aarch64-apple-ios/release
+      OTHER_LDFLAGS: -lvaultcore -lresolv -framework SystemConfiguration -framework Security
+  AgentVaultWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Sources/AgentVaultWidget
+      - Sources/Intents
+    dependencies:
+      - target: Shared
+        embed: false
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.heditwo.agentvault.widget
+      INFOPLIST_FILE: Widget-Info.plist
+      GENERATE_INFOPLIST_FILE: "YES"
+      CODE_SIGN_ENTITLEMENTS: Extension.entitlements
+      PROVISIONING_PROFILE_SPECIFIER: Agent Vault Widget App Store
+  AgentVaultNotifications:
+    type: app-extension
+    platform: iOS
+    sources: [Sources/AgentVaultNotifications]
+    dependencies:
+      - target: Shared
+        embed: false
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.heditwo.agentvault.notifications
+      INFOPLIST_FILE: Notifications-Info.plist
+      GENERATE_INFOPLIST_FILE: "YES"
+      CODE_SIGN_ENTITLEMENTS: Extension.entitlements
+      PROVISIONING_PROFILE_SPECIFIER: Agent Vault Notifications App Store

@@ -11,7 +11,13 @@ beforeAll(async () => {
   publicKey = pair.publicKey;
   const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
   const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der))}\n-----END PRIVATE KEY-----`;
-  env = { APNS_KEY: pem, APNS_KEY_ID: "KEY1234567", TEAM_ID: "TEAM123456", BUNDLE_ID: "dev.example.vault" };
+  env = {
+    APNS_KEY: pem,
+    APNS_KEY_ID: "KEY1234567",
+    TEAM_ID: "TEAM123456",
+    BUNDLE_ID_SANDBOX: "XTL-1.dev.example.vault",
+    BUNDLE_ID_PRODUCTION: "dev.example.vault",
+  };
 });
 
 afterEach(() => {
@@ -111,6 +117,7 @@ describe("fetch", () => {
     const answer = await push({ token: TOKEN, environment: "production", type: "alert", data: "YWJj" });
     expect(answer.status).toBe(200);
     expect(sent[0].url).toBe(`https://api.push.apple.com/3/device/${TOKEN}`);
+    expect(sent[0].headers.get("apns-topic")).toBe("dev.example.vault");
     expect(sent[0].headers.get("authorization")).toStartWith("bearer ");
   });
 

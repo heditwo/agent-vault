@@ -43,6 +43,7 @@ final class Model {
         core = Core(directory: dir, deviceName: UIDevice.current.name) { [weak self] snap in
             Task { @MainActor in self?.apply(snap) }
         }
+        IntentBridge.deny = { [weak self] id in await self?.denyFromLockScreen(id) ?? false }
         watchActivities()
     }
 

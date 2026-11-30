@@ -1,0 +1,4 @@
+module VaultCore {
+    header "vaultcore.h"
+    export *
+}

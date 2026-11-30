@@ -6,7 +6,9 @@ export interface Env {
   APNS_KEY: string;
   APNS_KEY_ID: string;
   TEAM_ID: string;
-  BUNDLE_ID: string;
+  /** The app of each environment: a development build from xtool, and the TestFlight build. */
+  BUNDLE_ID_SANDBOX: string;
+  BUNDLE_ID_PRODUCTION: string;
   LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
 
@@ -140,7 +142,8 @@ export default {
     }
 
     const now = Math.floor(Date.now() / 1000);
-    const { headers, payload } = apnsRequest(push, env.BUNDLE_ID, now);
+    const bundleId = push.environment === "production" ? env.BUNDLE_ID_PRODUCTION : env.BUNDLE_ID_SANDBOX;
+    const { headers, payload } = apnsRequest(push, bundleId, now);
     const answer = await fetch(`https://${HOSTS[push.environment]}/3/device/${push.token}`, {
       method: "POST",
       headers: { ...headers, authorization: `bearer ${await providerToken(env, now)}`, "content-type": "application/json" },

@@ -33,6 +33,17 @@ xtool auth          # one time: sign in to your Apple developer account
 ./build.sh run      # builds, signs, and installs on the iPhone that is plugged in
 ```
 
+## TestFlight
+
+`.github/workflows/ios.yml` builds the app with Xcode on a GitHub macOS runner and uploads it to TestFlight, at each push to `ios/` on `main` or `ios`. It uses `project.yml` (XcodeGen) on the same sources. Only this build has the App Intents metadata, so only it denies from the Live Activity without opening the app.
+
+| Part | Where |
+| --- | --- |
+| Bundle IDs | `dev.heditwo.agentvault`, `.widget`, `.notifications`. The xtool build has its own `XTL-…` IDs, so both can be on one phone. |
+| Distribution certificate and App Store profiles | Repository secrets `IOS_DISTRIBUTION_P12`, `IOS_DISTRIBUTION_P12_PASSWORD`, `IOS_PROFILE_*`. The files are in `~/.config/agent-vault/ios-signing` on the machine that made them. |
+| App Store Connect API key | Repository secret `ASC_KEY_P8`. |
+| App record | "Agent Vault Approvals" in App Store Connect. The name "Agent Vault" was taken. On the phone the app is "Agent Vault". |
+
 ## Pair
 
 1. On the vault computer, run `agent-vault device add "iPhone"`. Install `qrencode` to also see a QR code.

@@ -52,4 +52,4 @@ npx wrangler deploy
 npx wrangler secret put APNS_KEY < AuthKey_XXXXXXXXXX.p8
 ```
 
-`wrangler.jsonc` has the team ID, the key ID and the bundle ID. Change them for another Apple developer account.
+`wrangler.jsonc` has the team ID, the key ID, and the bundle ID of each environment: `sandbox` for a development build, `production` for TestFlight and the App Store. Change them for another Apple developer account.

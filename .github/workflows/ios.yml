@@ -1,0 +1,101 @@
+name: ios
+
+# Builds the iPhone app with Xcode and uploads it to TestFlight. Xcode also makes the App Intents
+# metadata that the Live Activity's Deny button needs, which a build from xtool on Linux lacks.
+on:
+  push:
+    branches: [main, ios]
+    paths: ["ios/**", "crates/protocol/**", "crates/client/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      ASC_KEY_ID: 8YG735P3J2
+      ASC_ISSUER_ID: a6afe655-9aad-4c16-92fc-5cb8021d8618
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Xcode
+        run: xcodebuild -version
+      - name: Rust core
+        working-directory: ios/core
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        run: cargo build --release --locked --target aarch64-apple-ios
+      - name: Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen
+      # A keychain of its own for the distribution certificate, removed at the end.
+      - name: Signing
+        env:
+          P12: ${{ secrets.IOS_DISTRIBUTION_P12 }}
+          P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+          PROFILE_APP: ${{ secrets.IOS_PROFILE_APP }}
+          PROFILE_WIDGET: ${{ secrets.IOS_PROFILE_WIDGET }}
+          PROFILE_NOTIFICATIONS: ${{ secrets.IOS_PROFILE_NOTIFICATIONS }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/distribution.p12"
+          security import "$RUNNER_TEMP/distribution.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          rm "$RUNNER_TEMP/distribution.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$dir"
+            for profile in "$PROFILE_APP" "$PROFILE_WIDGET" "$PROFILE_NOTIFICATIONS"; do
+              echo "$profile" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+              uuid=$(security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" | plutil -extract UUID raw -)
+              cp "$RUNNER_TEMP/profile.mobileprovision" "$dir/$uuid.mobileprovision"
+            done
+          done
+          mkdir -p "$RUNNER_TEMP/keys"
+          echo "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8"
+      - name: Archive
+        run: |
+          xcodebuild -project ios/AgentVault.xcodeproj -scheme AgentVault -configuration Release \
+            -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/AgentVault.xcarchive" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} archive | tail -n 200
+          test -d "$RUNNER_TEMP/AgentVault.xcarchive"
+      - name: App Intents metadata
+        run: |
+          app="$RUNNER_TEMP/AgentVault.xcarchive/Products/Applications/AgentVault.app"
+          ls -d "$app/Metadata.appintents" "$app/PlugIns/AgentVaultWidget.appex/Metadata.appintents"
+          mkdir -p "$RUNNER_TEMP/metadata/app" "$RUNNER_TEMP/metadata/widget"
+          cp -R "$app/Metadata.appintents" "$RUNNER_TEMP/metadata/app/"
+          cp -R "$app/PlugIns/AgentVaultWidget.appex/Metadata.appintents" "$RUNNER_TEMP/metadata/widget/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: appintents-metadata
+          path: ${{ runner.temp }}/metadata
+      - name: Upload to TestFlight
+        run: |
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/AgentVault.xcarchive" \
+            -exportOptionsPlist ios/ExportOptions.plist -exportPath "$RUNNER_TEMP/export" \
+            -authenticationKeyPath "$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+      - name: Clean up
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -rf "$RUNNER_TEMP/keys"

@@ -153,9 +153,16 @@ struct Buttons: View {
             Link(destination: Links.approve(id)) {
                 ButtonFace(label: "Approve", fill: Theme.accent, color: .white)
             }
+            #if APP_INTENTS
+            Button(intent: DenyIntent(id: id)) {
+                ButtonFace(label: "Deny", fill: Theme.controlTrack, color: Theme.text)
+            }
+            .buttonStyle(.plain)
+            #else
             Link(destination: Links.deny(id)) {
                 ButtonFace(label: "Deny", fill: Theme.controlTrack, color: Theme.text)
             }
+            #endif
         }
     }
 }

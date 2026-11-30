@@ -33,3 +33,8 @@ public enum Links {
         return id.isEmpty || id == "/" ? nil : (action, id)
     }
 }
+
+/// The app sets this when it starts. iOS runs a Live Activity intent in the app's process.
+public enum IntentBridge {
+    @MainActor public static var deny: ((String) async -> Bool)?
+}

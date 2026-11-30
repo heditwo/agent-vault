@@ -8,8 +8,10 @@
   "vars": {
     "TEAM_ID": "7Z5R3BPD67",
     "APNS_KEY_ID": "XPXS84U8WU",
-    // xtool adds a prefix to the app's bundle ID when it registers the app.
-    "BUNDLE_ID": "XTL-A6AFE655.dev.heditwo.agentvault"
+    // A development build from xtool: xtool adds a prefix to the bundle ID that it registers.
+    "BUNDLE_ID_SANDBOX": "XTL-A6AFE655.dev.heditwo.agentvault",
+    // The TestFlight and App Store build.
+    "BUNDLE_ID_PRODUCTION": "dev.heditwo.agentvault"
   },
   // 30 pushes a minute for each phone: a burst of requests, never a stream.
   "ratelimits": [{ "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } }]
