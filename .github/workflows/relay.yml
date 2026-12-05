@@ -1,0 +1,68 @@
+name: relay
+
+# Deploys the push relay with SST. sst.config.ts holds all of the Worker, and SST keeps its state,
+# with the APNs key, in R2 in the Cloudflare account.
+on:
+  push:
+    branches: [main]
+    paths: ["relay/**", ".github/workflows/relay.yml"]
+  pull_request:
+    paths: ["relay/**", ".github/workflows/relay.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-deploy
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Get Bun
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/bun.zip" https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+          echo "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb  $RUNNER_TEMP/bun.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/bun-linux-x64" >>"$GITHUB_PATH"
+      - working-directory: relay
+        run: |
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
+
+  # A job of its own in the relay environment, so that only this job gets the Cloudflare token.
+  # On GitHub Free, a private repository does not enforce the environment's branch rule: the
+  # "if" below and the access to push to this repository are what keep the token on main.
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: relay
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Get Bun
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/bun.zip" https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+          echo "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb  $RUNNER_TEMP/bun.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/bun-linux-x64" >>"$GITHUB_PATH"
+      # The token is only in the deploy step, not in the install.
+      - working-directory: relay
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Deploy
+        working-directory: relay
+        env:
+          CLOUDFLARE_DEFAULT_ACCOUNT_ID: 63f120dd3b28ce3ddd6a3f7bcc193c37
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: bunx sst deploy --stage production
+      - name: Health
+        run: curl -fsS --retry 5 --retry-delay 3 --retry-all-errors https://agent-vault-relay.itshediog.workers.dev/health

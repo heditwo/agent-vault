@@ -3,11 +3,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "deploy": "wrangler deploy"
+    "diff": "sst diff --stage production",
+    "deploy": "sst deploy --stage production"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "4.20260702.1",
-    "typescript": "7.0.2",
-    "wrangler": "4.169.1"
+    "sst": "4.17.2",
+    "typescript": "7.0.2"
   }
 }

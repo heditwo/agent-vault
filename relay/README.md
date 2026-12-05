@@ -68,11 +68,18 @@ The relay does not know who sends a push. Anyone who knows its address can call 
 
 ## Deploy
 
+SST deploys the relay. `sst.config.ts` has all of the Worker: the team ID, the key ID, the bundle ID of each environment (`sandbox` for a development build, `production` for TestFlight and the App Store), the two rate limits (`LIMITER` for each token, `SENDER_LIMITER` for each sender address) and the APNs key secret. Change the IDs for another Apple developer account. SST keeps its state in your Cloudflare account.
+
+The `relay` workflow (`.github/workflows/relay.yml`) deploys the `production` stage at each push to main that changes `relay/`. Its Cloudflare token is in the `relay` GitHub environment, and only the deploy step gets it. On GitHub Free, a private repository does not enforce the environment's rule that only main can deploy, so a person who can push to this repository can get the token. The token can edit Workers Scripts and R2 in this account, and nothing more.
+
+To deploy from your computer, set `CLOUDFLARE_API_TOKEN` (with the same permissions) and `CLOUDFLARE_DEFAULT_ACCOUNT_ID`.
+
 ```sh
 bun install --frozen-lockfile
 bunx tsc --noEmit
-npx wrangler deploy
-npx wrangler secret put APNS_KEY < AuthKey_XXXXXXXXXX.p8
+bunx sst secret set ApnsKey --stage production < AuthKey_XXXXXXXXXX.p8
+bun run diff
+bun run deploy
 ```
 
-`wrangler.jsonc` has the team ID, the key ID, the bundle ID of each environment (`sandbox` for a development build, `production` for TestFlight and the App Store), and the two rate limits (`LIMITER` for each token, `SENDER_LIMITER` for each sender address). Change the IDs for another Apple developer account.
+The `production` stage deploys the Worker `agent-vault-relay`, which is the default relay of the broker. Other stages deploy a Worker with a generated name and rate limit namespaces of their own. Use `bunx sst remove --stage <stage>` to remove a stage. The `production` stage is protected.
