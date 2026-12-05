@@ -1,0 +1,14 @@
+version: 2
+# Security updates only: a limit of 0 stops the version update pull requests, but not the ones
+# for advisories.
+updates:
+  - package-ecosystem: cargo
+    directories: ["/", "/desktop", "/ios/core"]
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 0
+  - package-ecosystem: bun
+    directory: /relay
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 0
