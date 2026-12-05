@@ -34,7 +34,7 @@ jobs:
       - working-directory: relay
         run: |
           bun install --frozen-lockfile
-          bunx tsc --noEmit
+          bun x tsc --noEmit
 
   # A job of its own in the relay environment, so that only this job gets the Cloudflare token.
   # On GitHub Free, a private repository does not enforce the environment's branch rule: the
@@ -63,6 +63,6 @@ jobs:
         env:
           CLOUDFLARE_DEFAULT_ACCOUNT_ID: 63f120dd3b28ce3ddd6a3f7bcc193c37
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bunx sst deploy --stage production
+        run: bun x sst deploy --stage production
       - name: Health
         run: curl -fsS --retry 5 --retry-delay 3 --retry-all-errors https://agent-vault-relay.itshediog.workers.dev/health
