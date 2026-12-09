@@ -45,7 +45,7 @@ Prompts:
 - Each part has its own length limit, so a long value from the agent cannot push another part out. A long site name is cut at its start, because its end says who owns it.
 - Text from an agent cannot hold line breaks, control characters, or characters that show nothing (format characters, default-ignorable characters and blank fillers). An emoji sequence shows as its separate parts. A name or user name for a new login must be plain: the broker refuses one with a line separator or another hidden character.
 - A card shows only its last 4 digits.
-- Facts that an approval gives beyond the item show on lines of their own, and an app never cuts them: the one-time codes of a login, the current password that a change fills, a TOTP key that replaces the saved key, a TOTP key saved with a new login, and a page that is not encrypted (`http`).
+- Facts that an approval gives beyond the item show on lines of their own, and an app never cuts them: the one-time codes of a login, the current password that a change fills, a TOTP key that replaces the saved key, a TOTP key saved with a new login, a page that is not encrypted (`http`), and the frames of a card fill.
 - A TOTP key that replaces a saved key has its own prompt title. The old key stays in the pending file until the change is saved.
 - `change_password` does not accept a TOTP key. A key is saved only through `save_totp` or `save_new_login`, each with its own prompt.
 - The apps keep the end of a long site name in view, and show the broker's fingerprint before they pair.
@@ -99,7 +99,7 @@ Where a value may go:
 | --- | --- |
 | Login, change of a password | The URL of the top page must be covered by a website saved in the login, and it must be on the origin of the request: the same scheme and host, and the same port only when the request URL names a port that is not the default. The origin of the frame of each field, and of each frame between it and the top page, must be covered by a website saved in the login. The match rules are the same as in "What the broker gives and fills". A change keeps the list of websites that the item had when the change started. |
 | New login | The origin of the request is the only website, with the match type Host: the same scheme and host, and the port of the request when it is not the default. An `https` request covers only `https` pages and frames. |
-| Card | The URL of the top page must be covered by the approved site, with the match type Host: the same scheme and host, and any port. The frame of each field, and each frame between it and the top page, must be the origin of the top page, or an origin of a payment provider in the fixed list below. |
+| Card | The URL of the top page must be covered by the approved site, with the match type Host: the same scheme and host, and any port. The frame of each field must be the top origin, or an `https` origin without a port. Each frame between it and the top page must be the top origin or the origin of the field's frame. The prompt shows the other frames, at most 3: `Card fields in: flex.cybersource.com`. The approval is for these frames only. |
 | Identity | The URL of the top page must be covered by the approved site, with the match type Host on scheme and host. The frame of each field, and each frame between it and the top page, must have exactly the origin of the top page. No payment provider and no subdomain is allowed. |
 
 A frame must have a known chain of parent origins (`ancestorOrigins`). A frame without a chain is refused. A sandboxed frame (origin `null`) is refused. A frame deeper than 3 is refused with `origin_mismatch`, because the clear of a failed fill searches frames only to that depth.
@@ -110,17 +110,6 @@ Exact and StartsWith in a fill:
 - A field in the top frame: the check script reads the URL of its document before any value is set. This URL must pass the real rule. In the fill, the same `evaluate` call that sets the value first compares the URL of the document with this URL, and stops with `page_changed` if it is different. So a page that goes to another path of the same site before the fill gets no value. The script also compares the URL of the tab with it before each field.
 - A field in a subframe: the browser gives the broker only the origin of the frame, not its URL. So for a subframe, an Exact or StartsWith website covers only its own origin (scheme, host and port). The top page URL must still pass the real rule.
 - Domain and Host need only the origin. With these match types, the broker does not compare URLs.
-
-The payment providers (`PAYMENT_ORIGINS` in `src/fill.rs`), all with `https`. The list has only origins that the provider's own documentation names as the origin of its frames, or that a test showed:
-
-| Origin | Meaning | Source |
-| --- | --- | --- |
-| `https://js.stripe.com` | This host only. | The card frames of the Stripe Payment Element on <https://docs.stripe.com/payments/payment-element> (test on 2026-12-08). `frame-src` for Stripe.js on <https://docs.stripe.com/security/guide>. |
-| `https://assets.braintreegateway.com` | This host only. | `frame-src` for Braintree hosted fields on <https://braintree.github.io/braintree-web/current/> ("Content Security Policy"). |
-| `https://web.squarecdn.com` | This host only (production, not the sandbox). | `frame-src` for production on <https://developer.squareup.com/docs/web-payments/content-security-policy>. |
-| `https://*.paypal.com` | Any subdomain, not `paypal.com` itself. | `frame-src` of the PayPal JavaScript SDK on <https://developer.paypal.com/sdk/js/best-practices>. |
-
-Adyen, Mollie and Checkout.com are not in the list: their documentation does not name one origin for the card frames. A card frame of another provider gets `origin_mismatch`.
 
 What each kind of value goes into:
 
@@ -212,7 +201,7 @@ The TestFlight job that holds the signing keys runs no build code from outside t
 ## Other limits
 
 - The session ID comes from the agent. It keeps different sessions apart, but a hostile local process can send the ID of another session. All requests without an OpenCode session ID share one scope, `mcp`.
-- Cards and identities have no saved website. The broker checks that the top page is on the site that the agent names, which is what the agent says. The phone prompt shows this site. For a card, a frame of the top origin, or of a payment provider in the fixed list, can get the card if the agent sends the ref of a field in it. For an identity, only a frame with the exact top origin can get the values. The PayPal entry is a whole subdomain group (`*.paypal.com`), because PayPal names it so. The broker trusts all pages there.
+- Cards and identities have no saved website. The broker checks that the top page is on the site that the agent names, which is what the agent says. The phone prompt shows this site. For a card, the top origin and each frame that the prompt shows can get the card. You decide from the prompt if a frame is a real payment provider. For an identity, only a frame with the exact top origin can get the values.
 - A filled field is a normal field. The page, and the scripts in it (also scripts of third parties), can read its value. The broker cannot prevent this.
 - The agent can read a filled field with `browse` while the page still shows the form: when it sent no `submit_ref`, or before the page leaves the form. A snapshot of a password input does not show the value, but `eval` can read it. The instructions tell the agent never to read a value, and nothing prevents it.
 - After the fill, the page can put a value in its URL or in a dialog (`alert`). browse then shows this in the result of the agent's later tool calls (`navigate`, `snapshot`, dialog). This is inherent: a hostile page can send the value anywhere anyway. A dialog with the value can also make browse write the text to its log (`relay.log`).

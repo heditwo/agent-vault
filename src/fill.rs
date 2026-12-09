@@ -71,15 +71,8 @@ const SCRUB_WINDOW: usize = 8;
 /// Shorter secrets (a card code of 3 digits) match too much other text to be checked.
 const MIN_SCRUBBED: usize = 4;
 
-/// The payment providers whose frames can get a card. A card has no saved website, so only the
-/// shop (the top page) and these frames can get it. `*.` is any subdomain. docs/security.md gives
-/// the source of each entry.
-const PAYMENT_ORIGINS: [&str; 4] = [
-    "https://js.stripe.com",
-    "https://assets.braintreegateway.com",
-    "https://web.squarecdn.com",
-    "https://*.paypal.com",
-];
+/// The prompt shows each frame of a card fill, and the apps never cut a fact line.
+const MAX_CARD_FRAMES: usize = 3;
 
 /// A field that the broker can fill.
 #[derive(Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
@@ -280,9 +273,9 @@ pub enum Rule {
     /// the match type Host. The frame of each field, and each frame between it and the top page,
     /// must be covered by a website of the item.
     Login { site: Website, websites: Vec<Website> },
-    /// A card: the top page must be the approved site. The fields can be in the frame of a
-    /// payment provider in `PAYMENT_ORIGINS`.
-    Card(Website),
+    /// A card: the top page must be the approved site. A field can also be in an `https` frame
+    /// without a port. After the approval, `frames` holds the frames that the prompt showed.
+    Card { site: Website, frames: Option<Vec<String>> },
     /// An identity: the top page must be the approved site, and each field must be in a frame of
     /// the top origin.
     Identity(Website),
@@ -317,26 +310,31 @@ fn has_url_match(website: &Website) -> bool {
     matches!(website.match_type, Some(UriMatchType::Exact | UriMatchType::StartsWith))
 }
 
-fn is_payment_origin(origin: &str) -> bool {
-    let Some(site) = web_site(origin).filter(|site| site.origin == format!("https://{}", site.host)) else {
-        return false;
-    };
-    let host = site.host.as_str();
-    PAYMENT_ORIGINS.iter().any(|pattern| {
-        let pattern = pattern.trim_start_matches("https://");
-        match pattern.strip_prefix("*.") {
-            Some(parent) => host.strip_suffix(parent).is_some_and(|rest| rest.ends_with('.') && rest.len() > 1),
-            None => host == pattern,
-        }
-    })
+/// An `https` origin without a port. The prompt shows only the host, so the host must name it.
+fn is_secure_frame(origin: &str) -> bool {
+    web_site(origin).is_some_and(|site| site.origin == format!("https://{}", site.host))
 }
 
 impl Rule {
+    pub fn card(site: Website) -> Rule {
+        Rule::Card { site, frames: None }
+    }
+
+    /// The card rule after the approval: only the frames that the prompt showed.
+    pub fn approved(self, shown: &[String]) -> Rule {
+        match self {
+            Rule::Card { site, .. } => Rule::Card { site, frames: Some(shown.to_vec()) },
+            other => other,
+        }
+    }
+
     /// For the URL of the top page, or of a document in the top frame.
     pub(crate) fn allows_top(&self, url: &str) -> bool {
         match self {
             Rule::Login { site, websites } => covers_url(websites, url) && covers_url(std::slice::from_ref(site), url),
-            Rule::Card(website) | Rule::Identity(website) => covers_url(std::slice::from_ref(website), url),
+            Rule::Card { site: website, .. } | Rule::Identity(website) => {
+                covers_url(std::slice::from_ref(website), url)
+            }
         }
     }
 
@@ -345,13 +343,30 @@ impl Rule {
         matches!(self, Rule::Login { websites, .. } if websites.iter().any(has_url_match))
     }
 
-    /// For the frame of a field, or a frame around it.
+    /// For the frame of a field.
     fn allows_frame(&self, top: &str, origin: &str) -> bool {
         match self {
             Rule::Login { websites, .. } => covers_origin(websites, origin),
-            Rule::Card(_) => web_site(origin).is_some() && (origin == top || is_payment_origin(origin)),
+            Rule::Card { frames, .. } => {
+                (web_site(origin).is_some() && origin == top)
+                    || (is_secure_frame(origin)
+                        && frames.as_ref().is_none_or(|frames| frames.iter().any(|f| f == origin)))
+            }
             Rule::Identity(_) => web_site(origin).is_some() && origin == top,
         }
+    }
+
+    /// For a frame between the frame of a field (`own`) and the top page.
+    fn allows_ancestor(&self, top: &str, own: &str, origin: &str) -> bool {
+        match self {
+            Rule::Card { .. } => origin == top || origin == own,
+            _ => self.allows_frame(top, origin),
+        }
+    }
+
+    /// A card frame may sit only in its own origin or in the top page.
+    fn own_chain(&self) -> bool {
+        matches!(self, Rule::Card { .. })
     }
 }
 
@@ -789,6 +804,7 @@ const SET: &str = r#"(el, a) => {
   const origin = String(doc.location.origin);
   const ancestors = Array.from(doc.location.ancestorOrigins || [], String);
   if (!a.allowed.includes(origin) || !ancestors.every((o) => a.allowed.includes(o)) || (win !== win.top && ancestors.length === 0)) return "origin_mismatch";
+  if (a.ownChain && !ancestors.every((o) => o === a.top || o === origin)) return "origin_mismatch";
   if (a.pinned !== null && win === win.top && String(doc.location.href) !== a.pinned) return "page_changed";
   const isSelect = el instanceof win.HTMLSelectElement;
   const isArea = el instanceof win.HTMLTextAreaElement;
@@ -854,6 +870,7 @@ const BUTTON: &str = r#"(el, a) => {
   const origin = String(doc.location.origin);
   const ancestors = Array.from(doc.location.ancestorOrigins || [], String);
   if (!a.allowed.includes(origin) || !ancestors.every((o) => a.allowed.includes(o)) || (win !== win.top && ancestors.length === 0)) return "origin_mismatch";
+  if (a.ownChain && !ancestors.every((o) => o === a.top || o === origin)) return "origin_mismatch";
   const tag = String(el.tagName).toLowerCase();
   const type = el instanceof win.HTMLInputElement ? String(el.type).toLowerCase() : "";
   const button = tag === "button" || (tag === "input" && ["submit", "button", "image"].includes(type)) || el.getAttribute("role") === "button";
@@ -869,9 +886,16 @@ const BUTTON: &str = r#"(el, a) => {
 /// name of a field when it gets a value. So a filled field gets the random `mark`, and the script
 /// finds it again by the mark, in the page or in its frames, to clear it or to remove the mark.
 /// `pinned` is the URL that a top-frame field must have, when the rule needs the whole URL.
+/// Where the fill script may put values.
+struct Origins<'a> {
+    top: &'a str,
+    allowed: &'a [String],
+    /// A card frame may sit only in its own origin or in the top page.
+    own_chain: bool,
+}
+
 fn fill_script(
-    top: &str,
-    allowed: &[String],
+    Origins { top, allowed, own_chain }: &Origins,
     pinned: Option<&str>,
     mark: &str,
     planned: &[Planned],
@@ -883,6 +907,7 @@ fn fill_script(
 const plan = {plan};
 const top = {top};
 const allowed = {allowed};
+const ownChain = {own_chain};
 const pinned = {pinned};
 const mark = {mark};
 const submit = {submit};
@@ -936,7 +961,7 @@ try {{
     let code;
     let threw = false;
     try {{
-      code = await target.evaluate({SET}, {{ value: f.value, allowed, pinned, mark, password: f.password, types: f.types, select: f.select, textarea: f.textarea, options: f.options, loose: f.loose }}, opts);
+      code = await target.evaluate({SET}, {{ value: f.value, allowed, top, ownChain, pinned, mark, password: f.password, types: f.types, select: f.select, textarea: f.textarea, options: f.options, loose: f.loose }}, opts);
     }} catch (e) {{
       threw = true;
       code = classify(e);
@@ -951,7 +976,7 @@ try {{
   if (!out.error && topOrigin() !== top) await stop("page_changed", "verify", null);
   if (!out.error && submit !== null) {{
     let code;
-    try {{ code = await ref(submit).evaluate({BUTTON}, {{ allowed }}, opts); }} catch (e) {{ code = classify(e); }}
+    try {{ code = await ref(submit).evaluate({BUTTON}, {{ allowed, top, ownChain }}, opts); }} catch (e) {{ code = classify(e); }}
     if (code !== "ok") {{
       await stop(code, "submit", null);
     }} else {{
@@ -1079,14 +1104,15 @@ fn check_fields(
     let mut allowed = BTreeSet::from([top.to_owned()]);
     let mut frames_of = |info: &FieldInfo| {
         let framed_without_chain = info.framed && info.ancestors.is_empty();
-        let mut origins = std::iter::once(&info.origin).chain(&info.ancestors);
+        let origins = std::iter::once(&info.origin).chain(&info.ancestors);
         if framed_without_chain
             || info.ancestors.len() > MAX_FRAME_DEPTH
-            || !origins.clone().all(|origin| rule.allows_frame(top, origin))
+            || !rule.allows_frame(top, &info.origin)
+            || !info.ancestors.iter().all(|origin| rule.allows_ancestor(top, &info.origin, origin))
         {
             return false;
         }
-        allowed.extend(origins.by_ref().cloned());
+        allowed.extend(origins.cloned());
         true
     };
     for ((kind, reference), probed) in target.refs.iter().zip(&checked.fields) {
@@ -1136,6 +1162,9 @@ fn check_fields(
         if info.disabled {
             return Err(fail(Code::FieldDisabled));
         }
+    }
+    if rule.own_chain() && allowed.len() > MAX_CARD_FRAMES + 1 {
+        return Err(fail(Code::OriginMismatch));
     }
     Ok(allowed.into_iter().collect())
 }
@@ -1263,17 +1292,18 @@ fn uncertain(target: &Target, failure: Failure) -> Failure {
 
 /// Runs only the check, before the person approves, so that a wrong ref or a wrong page does not
 /// use an approval. With `values`, it also checks that each field gets a value and that the value
-/// fits. The values stay in the broker.
+/// fits. The values stay in the broker. Returns the frame origins that are not the top page.
 pub async fn precheck(
     program: Option<&Path>,
     target: &Target,
     rule: &Rule,
     values: Option<&Values>,
-) -> Result<(), Failure> {
+) -> Result<Vec<String>, Failure> {
     let mut browse = start(program).await?;
     let checked = check(&mut browse, target).await?;
-    check_fields(target, rule, &checked, values, Length::Skip)?;
-    pinned_url(target, rule, &checked).map(|_| ())
+    let allowed = check_fields(target, rule, &checked, values, Length::Skip)?;
+    pinned_url(target, rule, &checked)?;
+    Ok(allowed.into_iter().filter(|origin| *origin != checked.top).collect())
 }
 
 /// Checks the fields again and fills them.
@@ -1287,8 +1317,7 @@ pub async fn run(program: Option<&Path>, target: &Target, rule: &Rule, values: &
         target.refs.keys().zip(&infos).map(|(kind, info)| fitted(*kind, &values.0[kind], info)).collect();
     let marker = new_marker();
     let script = fill_script(
-        &checked.top,
-        &allowed,
+        &Origins { top: &checked.top, allowed: &allowed, own_chain: rule.own_chain() },
         pinned.as_deref(),
         &files::random_id(),
         &plan(target, &infos, &fitted),
@@ -1506,7 +1535,7 @@ mod tests {
     }
 
     fn card_rule() -> Rule {
-        Rule::Card(website("https://shop.example", Some(UriMatchType::Host)))
+        Rule::card(website("https://shop.example", Some(UriMatchType::Host)))
     }
 
     fn info(tag: &str, input_type: &str) -> FieldInfo {
@@ -1852,7 +1881,7 @@ mod tests {
 
         fn fill_plan_script(top: &str, allowed: &[&str], plan: &[Planned], submit: Option<&str>) -> String {
             let allowed: Vec<String> = allowed.iter().map(|origin| (*origin).to_owned()).collect();
-            fill_script(top, &allowed, None, "mark1", plan, submit, TEST_MARKER)
+            fill_script(&Origins { top, allowed: &allowed, own_chain: false }, None, "mark1", plan, submit, TEST_MARKER)
         }
 
         #[test]
@@ -1889,7 +1918,14 @@ mod tests {
         fn the_fill_script_escapes_the_top_origin_the_allowed_origins_the_mark_and_the_submit_ref() {
             let plan = [planned(FieldKind::Password, "e1", "pw")];
             let allowed = [NASTY.to_owned()];
-            let script = fill_script(NASTY, &allowed, Some(NASTY), NASTY, &plan, Some(NASTY), TEST_MARKER);
+            let script = fill_script(
+                &Origins { top: NASTY, allowed: &allowed, own_chain: false },
+                Some(NASTY),
+                NASTY,
+                &plan,
+                Some(NASTY),
+                TEST_MARKER,
+            );
             assert_encoded_safely(&script, NASTY);
             assert_eq!(script.matches(&encoded(NASTY)).count(), 5);
         }
@@ -2560,42 +2596,40 @@ mod tests {
         #[test]
         fn a_card_rule_allows_the_top_origin_as_a_frame() {
             assert!(shop_allows("https://shop.example"));
-            assert!(!shop_allows("https://other.example"));
         }
 
         #[test]
-        fn a_card_rule_allows_a_payment_frame() {
+        fn a_card_rule_allows_any_https_frame_before_the_approval() {
             assert!(shop_allows("https://js.stripe.com"));
-            assert!(shop_allows("https://www.paypal.com"));
-            assert!(shop_allows("https://web.squarecdn.com"));
+            assert!(shop_allows("https://flex.cybersource.com"));
+            assert!(shop_allows("https://pay.unknown-provider.example"));
         }
 
         #[test]
-        fn a_card_rule_refuses_a_look_alike_of_a_payment_frame() {
-            assert!(!shop_allows("https://evil-js.stripe.com"));
-            assert!(!shop_allows("https://js.stripe.com.evil.com"));
-            assert!(!shop_allows("https://stripe.com"));
+        fn a_card_rule_refuses_http_port_and_opaque_frames() {
+            assert!(!shop_allows("http://js.stripe.com"));
+            assert!(!shop_allows("https://js.stripe.com:444"));
+            assert!(!shop_allows("https://js.stripe.com:443/"));
+            assert!(!shop_allows("null"));
+            assert!(!shop_allows("https://js.stripe.com/path"));
         }
 
         #[test]
-        fn a_card_rule_allows_a_subdomain_pattern_only_below_the_parent() {
-            assert!(shop_allows("https://assets.braintreegateway.com"));
-            assert!(shop_allows("https://a.b.paypal.com"));
-            assert!(!shop_allows("https://paypal.com"));
-            assert!(!shop_allows("https://braintreegateway.com"));
-            assert!(!shop_allows("https://evilbraintreegateway.com"));
-            assert!(!shop_allows("https://braintreegateway.com.evil.com"));
+        fn an_approved_card_rule_allows_only_the_shown_frames() {
+            let rule = card_rule().approved(&["https://flex.cybersource.com".to_owned()]);
+            assert!(rule.allows_frame("https://shop.example", "https://shop.example"));
+            assert!(rule.allows_frame("https://shop.example", "https://flex.cybersource.com"));
+            assert!(!rule.allows_frame("https://shop.example", "https://js.stripe.com"));
+            let none = card_rule().approved(&[]);
+            assert!(!none.allows_frame("https://shop.example", "https://js.stripe.com"));
         }
 
         #[test]
-        fn a_card_rule_refuses_providers_that_are_not_in_the_list() {
-            assert!(!shop_allows("https://checkoutshopper-live.adyen.com"));
-            assert!(!shop_allows("https://js.mollie.com"));
-            assert!(!shop_allows("https://frames.checkout.com"));
-            assert!(!shop_allows("https://js.braintreegateway.com"));
-            assert!(!shop_allows("https://sandbox.web.squarecdn.com"));
+        fn approving_keeps_a_login_or_identity_rule_as_it_is() {
+            let rule = login_rule().approved(&["https://evil.example".to_owned()]);
+            assert!(!allows(&rule, "https://evil.example"));
+            assert!(allows(&rule, "https://github.com"));
         }
-
         #[test]
         fn a_card_rule_refuses_an_http_frame_or_one_with_a_port() {
             assert!(!shop_allows("http://js.stripe.com"));
@@ -2610,7 +2644,7 @@ mod tests {
 
         #[test]
         fn a_card_rule_for_an_http_site_allows_only_secure_payment_frames() {
-            let rule = Rule::Card(website("http://shop.example", Some(UriMatchType::Host)));
+            let rule = Rule::card(website("http://shop.example", Some(UriMatchType::Host)));
             assert!(rule.allows_top("http://shop.example"));
             assert!(rule.allows_frame("http://shop.example", "http://shop.example"));
             assert!(rule.allows_frame("http://shop.example", "https://js.stripe.com"));
@@ -2766,8 +2800,12 @@ mod tests {
             assert_eq!(allowed, ["https://gist.github.com", "https://github.com"]);
         }
 
+        fn card_result(shop: &str, fields: Vec<Probed>) -> CheckResult {
+            CheckResult { top: shop.to_owned(), ..checked(fields) }
+        }
+
         #[test]
-        fn a_card_in_a_payment_frame_allows_the_frame_and_the_shop() {
+        fn a_card_in_a_stripe_frame_allows_the_frame_and_the_shop() {
             let refs = [(FieldKind::CardholderName, "e1"), (FieldKind::Number, "e2"), (FieldKind::Code, "e3")];
             let shop = "https://shop.example";
             let stripe = "https://js.stripe.com";
@@ -2776,23 +2814,108 @@ mod tests {
                 probed(in_frame(stripe, &[shop])),
                 probed(in_frame(stripe, &[shop])),
             ];
-            let result = CheckResult { top: shop.to_owned(), ..checked(fields) };
-            let allowed = check_fields(&target(&refs), &card_rule(), &result, None, Length::Check).expect("allowed");
+            let allowed = check_fields(&target(&refs), &card_rule(), &card_result(shop, fields), None, Length::Check)
+                .expect("allowed");
             assert_eq!(allowed, [stripe, shop]);
         }
 
         #[test]
-        fn a_card_field_in_a_frame_that_is_not_a_payment_provider_is_refused() {
-            let shop = "https://shop.example";
-            let result =
-                CheckResult { top: shop.to_owned(), ..checked(vec![probed(in_frame("https://ads.example", &[shop]))]) };
-            let failure =
-                check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None, Length::Check);
-            assert_eq!(failure.expect_err("failed").code, Code::OriginMismatch);
+        fn a_card_number_in_a_cybersource_frame_and_the_rest_on_the_shop_page_is_allowed() {
+            let refs = [(FieldKind::Number, "e1"), (FieldKind::Exp, "e2"), (FieldKind::Code, "e3")];
+            let shop = "https://shop.lululemon.com";
+            let flex = "https://flex.cybersource.com";
+            let fields = vec![
+                probed(in_frame(flex, &[shop])),
+                probed(FieldInfo { origin: shop.to_owned(), ..text_input() }),
+                probed(FieldInfo { origin: shop.to_owned(), ..text_input() }),
+            ];
+            let rule = Rule::card(website(shop, Some(UriMatchType::Host)));
+            let allowed = check_fields(&target(&refs), &rule, &card_result(shop, fields), None, Length::Check);
+            assert_eq!(allowed.expect("allowed"), [flex, shop]);
         }
 
         #[test]
-        fn a_payment_frame_inside_a_frame_of_another_site_is_refused() {
+        fn a_card_field_in_an_unknown_https_frame_is_allowed_and_shown_in_the_prompt() {
+            let shop = "https://shop.example";
+            let frame = "https://pay.unknown-provider.example";
+            let result = card_result(shop, vec![probed(in_frame(frame, &[shop]))]);
+            let allowed =
+                check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None, Length::Check);
+            let frames: Vec<String> = allowed.expect("allowed").into_iter().filter(|origin| origin != shop).collect();
+            assert_eq!(frames, [frame]);
+            assert_eq!(
+                crate::prompt::card_frames(&frames).as_deref(),
+                Some("Card fields in: pay.unknown-provider.example")
+            );
+        }
+
+        #[test]
+        fn a_card_frame_nested_in_its_own_origin_is_allowed() {
+            let shop = "https://shop.example";
+            let stripe = "https://js.stripe.com";
+            let result = card_result(shop, vec![probed(in_frame(stripe, &[stripe, shop]))]);
+            assert!(
+                check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None, Length::Check).is_ok()
+            );
+        }
+
+        #[test]
+        fn a_card_field_in_an_http_port_or_opaque_frame_is_refused() {
+            let shop = "https://shop.example";
+            for frame in ["http://js.stripe.com", "https://js.stripe.com:8443", "null"] {
+                let result = card_result(shop, vec![probed(in_frame(frame, &[shop]))]);
+                let failure =
+                    check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None, Length::Check)
+                        .unwrap_err();
+                assert_eq!(failure.code, Code::OriginMismatch, "{frame}");
+            }
+        }
+
+        #[test]
+        fn a_card_fill_in_a_frame_that_the_approval_did_not_show_is_refused() {
+            let shop = "https://shop.example";
+            let rule = card_rule().approved(&["https://flex.cybersource.com".to_owned()]);
+            let result = card_result(shop, vec![probed(in_frame("https://js.stripe.com", &[shop]))]);
+            let failure =
+                check_fields(&target(&[(FieldKind::Number, "e1")]), &rule, &result, None, Length::Check).unwrap_err();
+            assert_eq!(failure.code, Code::OriginMismatch);
+            let shown = card_result(shop, vec![probed(in_frame("https://flex.cybersource.com", &[shop]))]);
+            assert!(check_fields(&target(&[(FieldKind::Number, "e1")]), &rule, &shown, None, Length::Check).is_ok());
+        }
+
+        #[test]
+        fn a_card_fill_with_more_frames_than_a_prompt_shows_is_refused() {
+            let shop = "https://shop.example";
+            let frames = ["https://a.example", "https://b.example", "https://c.example", "https://d.example"];
+            let refs = [
+                (FieldKind::Number, "e1"),
+                (FieldKind::Exp, "e2"),
+                (FieldKind::Code, "e3"),
+                (FieldKind::CardholderName, "e4"),
+            ];
+            let fields = frames.iter().map(|frame| probed(in_frame(frame, &[shop]))).collect();
+            let failure = check_fields(&target(&refs), &card_rule(), &card_result(shop, fields), None, Length::Check)
+                .unwrap_err();
+            assert_eq!(failure.code, Code::OriginMismatch);
+        }
+
+        #[test]
+        fn the_fill_script_keeps_a_card_frame_in_its_own_chain() {
+            let plan = [planned(FieldKind::Number, "e1", "4242424242424242")];
+            let script = fill_script(
+                &Origins { top: "https://shop.example", allowed: &[], own_chain: true },
+                None,
+                "m",
+                &plan,
+                None,
+                TEST_MARKER,
+            );
+            assert!(script.contains("const ownChain = true;"));
+            assert_eq!(script.matches("a.ownChain && !ancestors.every((o) => o === a.top || o === origin)").count(), 2);
+        }
+
+        #[test]
+        fn a_card_frame_nested_in_a_third_site_is_refused() {
             let shop = "https://shop.example";
             let nested = in_frame("https://js.stripe.com", &["https://ads.example", shop]);
             let result = CheckResult { top: shop.to_owned(), ..checked(vec![probed(nested)]) };
@@ -3570,8 +3693,11 @@ mod tests {
 
             fn plan_script(plan: &[Planned]) -> String {
                 fill_script(
-                    "https://github.com",
-                    &["https://github.com".to_owned()],
+                    &Origins {
+                        top: "https://github.com",
+                        allowed: &["https://github.com".to_owned()],
+                        own_chain: false,
+                    },
                     None,
                     "mark1",
                     plan,
@@ -4017,8 +4143,14 @@ mod tests {
         #[test]
         fn the_fill_script_checks_the_pinned_url_before_it_sets_a_value() {
             let plan = [planned(FieldKind::Password, "e1", "pw")];
-            let script =
-                fill_script("https://github.com", &[], Some("https://github.com/login"), "m", &plan, None, TEST_MARKER);
+            let script = fill_script(
+                &Origins { top: "https://github.com", allowed: &[], own_chain: false },
+                Some("https://github.com/login"),
+                "m",
+                &plan,
+                None,
+                TEST_MARKER,
+            );
             assert!(script.contains(r#"const pinned = "https://github.com/login";"#));
             let check = script.find("String(doc.location.href) !== a.pinned").unwrap();
             assert!(check < script.find("set.call(el, a.value)").unwrap());
@@ -4088,7 +4220,7 @@ mod live_tests {
             (
                 "precheck",
                 match precheck(program, &both, &home(), None).await {
-                    Ok(()) => "ok".to_owned(),
+                    Ok(_) => "ok".to_owned(),
                     Err(failure) => failure.code.as_str().to_owned(),
                 },
             ),
@@ -4158,7 +4290,7 @@ mod live_tests {
             submit: None,
         };
         let shop =
-            |host: &str| Rule::Card(Website { uri: format!("https://{host}"), match_type: Some(UriMatchType::Host) });
+            |host: &str| Rule::card(Website { uri: format!("https://{host}"), match_type: Some(UriMatchType::Host) });
         let program = crate::browse::program(None);
         let wrong = run(program.as_deref(), &target, &shop("example.com"), &values).await;
         println!("other site: {}", outcome_code(&wrong));

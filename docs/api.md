@@ -123,7 +123,7 @@ Fills a card. Each approval is for one use, so send all card refs in one call.
 | `exp_ref` | One input for the expiry date, MM/YY. |
 | `submit_ref` | The pay button. |
 
-The top page must be on the site of `url` (match type Host). The frame of each field, and each frame between it and the top page, must be the top origin or an origin of a payment provider in a fixed list. A frame without a known chain of parent origins is refused.
+The top page must be on the site of `url` (match type Host). The frame of each field must be the top origin or an `https` origin without a port. Each frame between it and the top page must be the top origin or the field's own origin. The prompt shows each card frame that is not the shop, and the approval is for these frames only. A frame without a known chain of parent origins is refused.
 
 ### fill_identity
 

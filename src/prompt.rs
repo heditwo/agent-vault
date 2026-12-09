@@ -141,7 +141,40 @@ pub fn compose(
     }
 }
 
+/// The fact line for the frames of a card fill. The frame origin comes from the page, so each
+/// host gets the same cleaning and limit as the site.
+pub fn card_frames(origins: &[String]) -> Option<String> {
+    let hosts: Vec<String> = origins
+        .iter()
+        .map(|origin| keep_end(&clean(origin.strip_prefix("https://").unwrap_or(origin), usize::MAX), MAX_HOST))
+        .collect();
+    (!hosts.is_empty()).then(|| format!("Card fields in: {}", hosts.join(", ")))
+}
+
 pub fn last4(number: &str) -> String {
     let digits: Vec<char> = number.chars().filter(char::is_ascii_digit).collect();
     digits[digits.len().saturating_sub(4)..].iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_frames_show_each_host_on_one_line() {
+        let origins = ["https://flex.cybersource.com".to_owned(), "https://js.stripe.com".to_owned()];
+        assert_eq!(card_frames(&origins).as_deref(), Some("Card fields in: flex.cybersource.com, js.stripe.com"));
+        assert_eq!(card_frames(&[]), None);
+    }
+
+    #[test]
+    fn card_frames_clean_and_limit_each_host() {
+        let long = format!("https://{}.pay.example", "a".repeat(100));
+        let line = card_frames(&[long, "https://x\u{202e}y.example".to_owned()]).unwrap();
+        assert!(is_plain(&line));
+        let hosts: Vec<&str> = line.trim_start_matches("Card fields in: ").split(", ").collect();
+        assert_eq!(hosts[0].chars().count(), MAX_HOST);
+        assert!(hosts[0].starts_with('…') && hosts[0].ends_with(".pay.example"));
+        assert_eq!(hosts[1], "xy.example");
+    }
 }

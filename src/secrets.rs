@@ -120,12 +120,16 @@ async fn find(app: &Arc<App>, request: &SecretRequest) -> Result<Found, Reply> {
 }
 
 /// Asks the person, or uses a grant that covers the request.
-async fn approve(app: &Arc<App>, caller: &Caller, kind: Kind, found: &Found) -> Result<(), Reply> {
+/// `frames` are the card frames that are not the shop. The approval is for them only.
+async fn approve(app: &Arc<App>, caller: &Caller, kind: Kind, found: &Found, frames: &[String]) -> Result<(), Reply> {
     let Found { entry, site, reason, item } = found;
     let mut wanted = wanted(kind, entry);
     if !site.is_encrypted() {
         wanted.facts.push(prompt::NOT_ENCRYPTED);
     }
+    let frames_line = prompt::card_frames(frames);
+    let mut facts: Vec<&str> = wanted.facts.clone();
+    facts.extend(frames_line.as_deref());
     let ask = Ask {
         title: wanted.title.into(),
         shown: prompt::compose(
@@ -135,12 +139,16 @@ async fn approve(app: &Arc<App>, caller: &Caller, kind: Kind, found: &Found) -> 
             &wanted.summary,
             &wanted.item,
             reason,
-            &wanted.facts,
+            &facts,
         ),
         single_use: kind == Kind::Card,
         log: caller.tag(item.clone()),
     };
-    approvals::request(app, Subject::new(caller, site.target(), entry.id()), ask).await.refusal()?;
+    let subject = match frames {
+        [] => entry.id().to_owned(),
+        _ => json!([entry.id(), frames]).to_string(),
+    };
+    approvals::request(app, Subject::new(caller, site.target(), subject), ask).await.refusal()?;
     // The vault can lock while the request waits for the person.
     if !app.vault.is_unlocked().await {
         return Err(Reply::vault_locked());
@@ -239,7 +247,7 @@ pub async fn fill(app: &Arc<App>, caller: &Caller, request: SecretRequest, targe
     let found = find(app, &request).await?;
     let rule = match kind {
         Kind::Login => login_rule(&found.site, &app.vault.login_websites(found.entry.id()).await),
-        Kind::Card => Rule::Card(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
+        Kind::Card => Rule::card(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
         Kind::Identity => Rule::Identity(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
     };
     let entry = &found.entry;
@@ -255,11 +263,13 @@ pub async fn fill(app: &Arc<App>, caller: &Caller, request: SecretRequest, targe
     // usual length.
     let stand_in = entry.has_one_time_code().then_some("000000");
     let program = browse::program(app.config.browse.as_deref());
-    fill::precheck(program.as_deref(), &target, &rule, Some(&values(stand_in)))
+    let frames = fill::precheck(program.as_deref(), &target, &rule, Some(&values(stand_in)))
         .await
         .map_err(|failure| failure.reply())?;
+    let frames = if kind == Kind::Card { frames } else { Vec::new() };
     drop(place);
-    approve(app, caller, kind, &found).await?;
+    approve(app, caller, kind, &found, &frames).await?;
+    let rule = rule.approved(&frames);
 
     let code = match target.refs.contains_key(&FieldKind::Totp) {
         true => app.vault.one_time_code(entry.id()).await,

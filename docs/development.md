@@ -20,7 +20,7 @@ The broker's modules:
 | `http`, `mcp` | The ways in for programs. `http` serves only `/mcp` on 127.0.0.1. |
 | `control`, `cli` | The control socket and the subcommands that use it. The master password goes only here. |
 | `secrets`, `writes` | Fill a login, a card or an identity. Change a password, save a new login, or save a TOTP key. No secret or identity value goes to the agent. |
-| `fill`, `browse` | `browse` is the client for the `browse mcp` program, which the broker starts for each check and each fill. `fill` has the self-check of browse, the scripts, the origin rules (with the list of payment providers), the fixed error codes and the scrub of results. |
+| `fill`, `browse` | `browse` is the client for the `browse mcp` program, which the broker starts for each check and each fill. `fill` has the self-check of browse, the scripts, the origin rules, the fixed error codes and the scrub of results. |
 | `codes` | The code for a TOTP key from the agent, and the accounts of a Google Authenticator export. |
 | `approvals`, `prompt` | Who may get what, and the text that the person decides from. |
 | `vault/` | The Bitwarden vault, on rbw's library: `store`, `server`, `items`, `limit`. |
@@ -101,7 +101,7 @@ Card test:
      cargo test live_card -- --ignored --nocapture
    ```
 
-The test tries the card with the wrong site (`origin_mismatch`), and then it fills the card on the right site. The card rule is the payment-origin rule: the top page must be the site, and the Stripe frame (`https://js.stripe.com`) is in the fixed list of payment providers.
+The test tries the card with the wrong site (`origin_mismatch`), and then it fills the card on the right site. The top page must be the site. The Stripe frame (`https://js.stripe.com`) is an `https` frame without a port.
 
 Identity test:
 

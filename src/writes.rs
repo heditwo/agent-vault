@@ -681,7 +681,7 @@ fn new_login_rule(site: &Site) -> Rule {
 
 async fn precheck(app: &App, target: &Target, rule: &Rule) -> Result<(), Reply> {
     let program = browse::program(app.config.browse.as_deref());
-    fill::precheck(program.as_deref(), target, rule, None).await.map_err(|failure| failure.reply())
+    fill::precheck(program.as_deref(), target, rule, None).await.map(|_| ()).map_err(|failure| failure.reply())
 }
 
 /// The answer to a started write, with the result of its first fill. A failed fill keeps the
