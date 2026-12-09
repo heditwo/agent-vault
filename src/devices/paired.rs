@@ -2,7 +2,11 @@
 //! to `devices.json` or to the ticket goes through one lock, so a pairing, a removal and a
 //! passkey update at the same time cannot lose one another.
 
-use std::{fs, io, path::PathBuf, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use agent_vault_protocol::PushRegistration;
 use iroh::EndpointId;
@@ -16,6 +20,10 @@ const TICKET_LIFETIME: Duration = Duration::from_secs(600);
 const MIN_TOKEN_LENGTH: usize = 20;
 const MAX_NAME: usize = 60;
 const DEFAULT_NAME: &str = "device";
+/// The values that the history shows for who answered. A device name must not look like one of
+/// them: the broker writes `earlier approval` and `vault lock` in `by`, and the desktop and
+/// iPhone apps show a device named `phone` as "on the phone".
+const RESERVED_NAMES: [&str; 3] = ["phone", "earlier approval", "vault lock"];
 pub const BAD_TICKET: &str = "This ticket is not valid or expired. Run 'agent-vault device add' again.";
 
 #[derive(Serialize, Deserialize)]
@@ -58,6 +66,21 @@ impl PairedDevices {
         self.all().into_iter().find(|device| device.endpoint == endpoint)
     }
 
+    /// The list on disk. A file that is missing or empty pairs nothing: there is no device to
+    /// lose. A file that is damaged must not become an empty list: the next save would lose every
+    /// device.
+    fn read(&self) -> Result<Vec<Device>, String> {
+        let text = match fs::read_to_string(&self.file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("Cannot read the device list: {e}")),
+        };
+        if text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str(&text).map_err(|_| "The device list is damaged. Nothing was changed.".to_owned())
+    }
+
     fn save(&self, devices: &[Device]) -> std::io::Result<()> {
         files::replace_private(&self.file, serde_json::to_string_pretty(devices)?.as_bytes())
     }
@@ -72,7 +95,6 @@ impl PairedDevices {
         let path = self.ticket_file();
         let age = fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
         if age > TICKET_LIFETIME {
-            let _ = fs::remove_file(&path);
             return None;
         }
         let text = fs::read_to_string(&path).ok()?;
@@ -104,11 +126,12 @@ impl PairedDevices {
         if self.check_ticket(token).is_none() {
             return Err(BAD_TICKET.into());
         }
-        let mut devices = self.all();
+        let mut devices = self.read()?;
         devices.retain(|device| device.endpoint != endpoint);
-        devices.push(Device { name: name.to_owned(), endpoint, created: log::timestamp(), passkey, push: None });
+        let name = unique_name(name, &devices);
+        devices.push(Device { name: name.clone(), endpoint, created: log::timestamp(), passkey, push: None });
         self.save(&devices).map_err(|e| format!("Could not save the device: {e}"))?;
-        let _ = fs::remove_file(self.ticket_file());
+        remove_ticket(&self.ticket_file());
         log::event(
             json!({ "event": "device_added", "name": name, "endpoint": endpoint.fmt_short().to_string(), "method": method }),
         );
@@ -147,14 +170,8 @@ impl PairedDevices {
     /// Removes each device that `gone` names. Returns how many it removed.
     pub async fn remove_where(&self, gone: impl Fn(&Device) -> bool) -> Result<usize, String> {
         let _guard = self.change.lock().await;
-        let text = match fs::read_to_string(&self.file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(format!("Cannot read the device list: {e}")),
-        };
         // A damaged list must stay as it is: an empty file would remove every device.
-        let mut devices: Vec<Device> =
-            serde_json::from_str(&text).map_err(|_| "The device list is damaged. Nothing was changed.".to_owned())?;
+        let mut devices = self.read()?;
         let before = devices.len();
         let name = devices.iter().find(|device| gone(device)).map(|device| device.name.clone());
         devices.retain(|device| !gone(device));
@@ -166,10 +183,37 @@ impl PairedDevices {
         Ok(removed)
     }
 
+    /// Removes every device. A damaged file goes aside, so that a damaged device list does not
+    /// block the logout.
+    pub async fn remove_all(&self) -> Result<usize, String> {
+        let _guard = self.change.lock().await;
+        // The ticket goes first: when the list cannot be saved, no ticket may pair a device
+        // after the logout.
+        remove_ticket(&self.ticket_file());
+        let removed = match self.read() {
+            Ok(devices) => {
+                let removed = devices.len();
+                if removed > 0 {
+                    self.save(&[]).map_err(|e| format!("Cannot save the device list: {e}"))?;
+                    log::event(json!({ "event": "device_removed", "name": "all", "count": removed }));
+                }
+                removed
+            }
+            Err(error) => {
+                let damaged = self.file.with_file_name("devices.json.damaged");
+                let _ = fs::remove_file(&damaged);
+                let moved = fs::rename(&self.file, &damaged);
+                log::event(json!({ "event": "device_list_damaged", "error": error, "moved": moved.is_ok() }));
+                0
+            }
+        };
+        Ok(removed)
+    }
+
     /// Saves where the broker sends this device's push notifications.
     pub async fn set_push(&self, endpoint: EndpointId, push: PushRegistration) -> Result<(), String> {
         let _guard = self.change.lock().await;
-        let mut devices = self.all();
+        let mut devices = self.read()?;
         let device =
             devices.iter_mut().find(|device| device.endpoint == endpoint).ok_or(agent_vault_protocol::NOT_PAIRED)?;
         device.push = Some(push);
@@ -180,12 +224,7 @@ impl PairedDevices {
     /// token left is removed.
     pub async fn forget_push_token(&self, token: &str) {
         let _guard = self.change.lock().await;
-        // A list that cannot be read stays as it is: saving an empty one would unpair every device.
-        let Some(mut devices) =
-            fs::read_to_string(&self.file).ok().and_then(|text| serde_json::from_str::<Vec<Device>>(&text).ok())
-        else {
-            return;
-        };
+        let Ok(mut devices) = self.read() else { return };
         let mut changed = Vec::new();
         for device in &mut devices {
             let Some(push) = device.push.as_mut() else { continue };
@@ -210,7 +249,7 @@ impl PairedDevices {
     /// Saves a passkey after use: its signature counter changed.
     pub async fn update_passkey(&self, endpoint: EndpointId, update: impl Fn(&mut Passkey)) {
         let _guard = self.change.lock().await;
-        let mut devices = self.all();
+        let Ok(mut devices) = self.read() else { return };
         for device in devices.iter_mut().filter(|device| device.endpoint == endpoint) {
             if let Some(passkey) = device.passkey.as_mut() {
                 update(passkey);
@@ -218,6 +257,43 @@ impl PairedDevices {
         }
         let _ = self.save(&devices);
     }
+}
+
+/// A name that no other device has and that the broker does not use itself. Two devices with
+/// one name cannot be told apart, and `device remove NAME` would remove both.
+fn unique_name(name: &str, devices: &[Device]) -> String {
+    let taken = |candidate: &str| {
+        devices.iter().any(|device| device.name.to_lowercase() == candidate.to_lowercase())
+            || RESERVED_NAMES.iter().any(|reserved| *reserved == candidate.to_lowercase())
+    };
+    let name: String = name.chars().take(MAX_NAME).collect();
+    if !taken(&name) {
+        return name;
+    }
+    for count in 2.. {
+        let suffix = format!(" ({count})");
+        let room = MAX_NAME.saturating_sub(suffix.chars().count());
+        let mut candidate: String = name.chars().take(room).collect();
+        candidate.push_str(&suffix);
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Removes the used ticket, so that one ticket pairs one device. When the file cannot be
+/// removed, an empty file in its place makes the token useless.
+fn remove_ticket(path: &Path) {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => clear_ticket(path, &e),
+        _ => {}
+    }
+}
+
+fn clear_ticket(path: &Path, error: &io::Error) {
+    let cleared = files::replace_private(path, b"").is_ok();
+    log::event(json!({ "event": "ticket_remove_failed", "error": error.to_string(), "cleared": cleared }));
 }
 
 /// The name for a new device: the one from the ticket, or else the one the device sent.

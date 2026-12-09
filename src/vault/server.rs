@@ -10,6 +10,9 @@ use url::Url;
 
 pub const DEFAULT_SERVER: &str = "https://vault.bitwarden.com";
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest answer that the broker reads into memory. A vault with 10 000 long items is far
+/// below this.
+const MAX_ANSWER: usize = 16 * 1024 * 1024;
 /// The values that rbw 1.15.0 sends (`src/api.rs`, `reqwest_client` and `sync`), so that the
 /// requests that the broker makes itself and the requests that rbw makes look like one client
 /// to the server. rbw keeps them private. rbw sends its own version on most requests and
@@ -27,6 +30,11 @@ pub const RBW_VERSION: &str = "1.15.0";
 /// to any other host it would send the login without encryption.
 pub fn normalize(raw: &str) -> Result<String, String> {
     let raw = raw.trim().trim_end_matches('/');
+    // The URL parser removes or encodes a tab and a line break. The raw text is stored and
+    // printed, so the check is on the raw text.
+    if raw.chars().any(char::is_control) {
+        return Err("The server URL must not have control characters.".into());
+    }
     let url = Url::parse(raw).map_err(|_| format!("'{raw}' is not a URL. Use https://your.server."))?;
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     match url.scheme() {
@@ -34,10 +42,48 @@ pub fn normalize(raw: &str) -> Result<String, String> {
         "http" if local => {}
         _ => return Err("The server URL must start with https://.".into()),
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("The server URL must not have a user name or a password.".into());
+    }
     if url.host_str().is_none() || url.query().is_some() || url.fragment().is_some() {
         return Err(format!("'{raw}' is not a server URL. Use https://your.server."));
     }
     Ok(raw.to_owned())
+}
+
+/// The two host names of Bitwarden's cloud, for each region. A login for either name goes to
+/// the same account.
+fn cloud_region(host: &str) -> Option<&'static str> {
+    match host {
+        "vault.bitwarden.com" | "bitwarden.com" => Some("com"),
+        "vault.bitwarden.eu" | "bitwarden.eu" => Some("eu"),
+        _ => None,
+    }
+}
+
+/// True when two server texts name the same server. The person can write one server in more
+/// than one way: with another case in the host, with the default port, with a final slash, or
+/// with the other name of Bitwarden's cloud.
+pub fn same_server(one: &str, other: &str) -> bool {
+    let (Ok(one), Ok(other)) = (Url::parse(one.trim()), Url::parse(other.trim())) else {
+        return false;
+    };
+    if one.scheme() != other.scheme() {
+        return false;
+    }
+    let host = |url: &Url| url.host_str().map(str::to_lowercase);
+    let same_host = match (host(&one), host(&other)) {
+        (Some(one), Some(other)) => {
+            one == other
+                || matches!(
+                    (cloud_region(&one), cloud_region(&other)),
+                    (Some(one_region), Some(other_region)) if one_region == other_region
+                )
+        }
+        _ => false,
+    };
+    let path = |url: &Url| url.path().trim_end_matches('/').to_owned();
+    same_host && one.port_or_known_default() == other.port_or_known_default() && path(&one) == path(&other)
 }
 
 /// The addresses of one server. Bitwarden's own cloud has a host for each part; a self-hosted
@@ -56,11 +102,12 @@ impl Server {
             identity: format!("https://identity.bitwarden.{region}"),
             ui: format!("https://vault.bitwarden.{region}"),
         };
-        let host = Url::parse(server).ok().and_then(|url| url.host_str().map(str::to_owned));
-        match host.as_deref() {
-            Some("vault.bitwarden.com" | "bitwarden.com") => cloud("com"),
-            Some("vault.bitwarden.eu" | "bitwarden.eu") => cloud("eu"),
-            _ => Server { api: format!("{server}/api"), identity: format!("{server}/identity"), ui: server.to_owned() },
+        let host = Url::parse(server).ok().and_then(|url| url.host_str().map(str::to_lowercase));
+        match host.as_deref().and_then(cloud_region) {
+            Some(region) => cloud(region),
+            None => {
+                Server { api: format!("{server}/api"), identity: format!("{server}/identity"), ui: server.to_owned() }
+            }
         }
     }
 
@@ -83,10 +130,7 @@ impl Server {
             StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => return Err(RequestError::Unauthorized),
             status => return Err(RequestError::Failed(format!("The server did not renew the login ({status})."))),
         }
-        let answer: Value = response
-            .json()
-            .await
-            .map_err(|_| RequestError::Failed("The server sent a login that is not JSON.".into()))?;
+        let answer = read_json(response, MAX_ANSWER).await.map_err(RequestError::Failed)?;
         answer["access_token"]
             .as_str()
             .map(str::to_owned)
@@ -128,10 +172,7 @@ impl Server {
             .await
             .map_err(|e| LoginRefusal::Other(format!("The server did not answer: {e}")))?;
         let status = response.status();
-        let answer: Value = response
-            .json()
-            .await
-            .map_err(|_| LoginRefusal::Other(format!("The server answered HTTP {} without JSON.", status.as_u16())))?;
+        let answer = read_json(response, MAX_ANSWER).await.map_err(LoginRefusal::Other)?;
         if status == StatusCode::OK {
             let text = |name: &str| answer[name].as_str().map(str::to_owned);
             return match (text("access_token"), text("refresh_token"), text("Key").or(text("key"))) {
@@ -158,7 +199,7 @@ impl Server {
 
     pub async fn get_cipher(&self, http: &reqwest::Client, token: &str, id: &str) -> Result<Value, RequestError> {
         let response = send(http.get(self.cipher_url(id)?), token).await?;
-        response.json().await.map_err(|_| RequestError::Failed("The server sent an item that is not JSON.".into()))
+        read_json(response, MAX_ANSWER).await.map_err(RequestError::Failed)
     }
 
     pub async fn put_cipher(
@@ -239,7 +280,7 @@ fn refusal(answer: &Value, status: u16) -> LoginRefusal {
         answer["ErrorModel"]["Message"].as_str().or(answer["errorModel"]["message"].as_str()).unwrap_or_default();
     let providers = answer["TwoFactorProviders"].as_array().or(answer["twoFactorProviders"].as_array());
     match (text("error"), text("error_description")) {
-        ("invalid_grant", "invalid_username_or_password") => LoginRefusal::WrongPassword(message.to_owned()),
+        ("invalid_grant", "invalid_username_or_password") => LoginRefusal::WrongPassword(clean(message)),
         ("invalid_grant", "Captcha required.") => LoginRefusal::Registration,
         ("device_error", "New device verification required") => LoginRefusal::NewDeviceCode,
         ("device_error", "Invalid New Device OTP") => LoginRefusal::WrongNewDeviceCode,
@@ -258,13 +299,19 @@ fn refusal(answer: &Value, status: u16) -> LoginRefusal {
         },
         // Vaultwarden sends no error name for a wrong password or a wrong code.
         ("", "") if message.starts_with("Username or password is incorrect") => {
-            LoginRefusal::WrongPassword(message.to_owned())
+            LoginRefusal::WrongPassword(clean(message))
         }
         _ => LoginRefusal::Other(match refusal_text(answer) {
             Some(said) => format!("The server refused the login (HTTP {status}). It said: {said}"),
             None => format!("The server refused the login (HTTP {status}), and gave no reason."),
         }),
     }
+}
+
+/// Text from the server, before it goes to a terminal or into the result of the agent. A
+/// control character can act on the terminal, and a long text can push other text away.
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
 /// The parts of a refused login that say why, in the server's words. Only these parts: the
@@ -279,7 +326,7 @@ fn refusal_text(answer: &Value) -> Option<String> {
     .flatten()
     .filter(|part| !part.is_empty())
     .collect();
-    let text: String = parts.join(" / ").chars().filter(|c| !c.is_control()).take(300).collect();
+    let text = clean(&parts.join(" / "));
     (!text.is_empty()).then_some(text)
 }
 
@@ -295,6 +342,20 @@ fn headers(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         .timeout(TIMEOUT)
 }
 
+/// Reads the answer of the server in parts. `limit` bounds the memory that a false server can
+/// make the broker use with an endless answer.
+async fn read_json(mut response: reqwest::Response, limit: usize) -> Result<Value, String> {
+    let status = response.status();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| format!("The server did not answer: {e}"))? {
+        if body.len() + chunk.len() > limit {
+            return Err("The server sent an answer that is too large.".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| format!("The server answered HTTP {} without JSON.", status.as_u16()))
+}
+
 async fn send(request: reqwest::RequestBuilder, token: &str) -> Result<reqwest::Response, RequestError> {
     let response = headers(request.bearer_auth(token))
         .send()
@@ -304,16 +365,19 @@ async fn send(request: reqwest::RequestBuilder, token: &str) -> Result<reqwest::
         StatusCode::OK => Ok(response),
         StatusCode::UNAUTHORIZED => Err(RequestError::Unauthorized),
         status => {
-            let body: Value = response.json().await.unwrap_or_default();
-            let message = body["message"].as_str().or(body["errorModel"]["message"].as_str()).unwrap_or("no reason");
+            let body: Value = read_json(response, MAX_ANSWER).await.unwrap_or_default();
+            let message =
+                clean(body["message"].as_str().or(body["errorModel"]["message"].as_str()).unwrap_or("no reason"));
             Err(RequestError::Failed(format!("The server refused the change ({status}): {message}")))
         }
     }
 }
 
 /// The fields of an item that the servers accept in a change. The other fields of a read item
-/// (attachments, permissions, dates) have other formats or are the server's own, and the
-/// servers keep them when a change does not send them.
+/// (attachments, permissions, the creation and revision dates) have other formats or are the
+/// server's own, and the servers keep them when a change does not send them. `archivedDate` is
+/// different: the Bitwarden server sets the archive flag of the item from the request, so a
+/// change without it clears the flag.
 const EDITABLE: &[&str] = &[
     "type",
     "folderId",
@@ -330,6 +394,7 @@ const EDITABLE: &[&str] = &[
     "favorite",
     "reprompt",
     "passwordHistory",
+    "archivedDate",
 ];
 
 /// The change request for a read item: all of its fields as they are, and the revision date

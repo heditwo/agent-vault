@@ -4,8 +4,6 @@ use rbw::api::UriMatchType;
 use url::Url;
 
 pub struct Site {
-    /// The URL as the agent sent it, with `https://` before a bare host name.
-    pub url: String,
     /// `http` or `https`.
     pub scheme: String,
     /// Lower case, without a trailing dot.
@@ -26,13 +24,7 @@ impl Site {
             return None;
         }
         let host = normalize(parsed.host_str()?)?;
-        Some(Site {
-            origin: parsed.origin().ascii_serialization(),
-            scheme: parsed.scheme().to_owned(),
-            url,
-            host,
-            parsed,
-        })
+        Some(Site { origin: parsed.origin().ascii_serialization(), scheme: parsed.scheme().to_owned(), host, parsed })
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -64,19 +56,42 @@ impl Site {
         };
         scheme_covers
             && match match_type {
-                None | Some(UriMatchType::Domain) => {
-                    self.host == saved_host
-                        || self.host.strip_suffix(&saved_host).is_some_and(|rest| rest.ends_with('.'))
-                }
+                None | Some(UriMatchType::Domain) => domain_covers(&self.host, &saved, &saved_host),
                 Some(UriMatchType::Host) => {
                     self.host == saved_host
-                        && saved.port().is_none_or(|port| self.parsed.port_or_known_default() == Some(port))
+                        && named_port(saved_uri).is_none_or(|port| self.parsed.port_or_known_default() == Some(port))
                 }
                 Some(UriMatchType::Exact) => self.parsed.as_str() == saved.as_str(),
                 Some(UriMatchType::StartsWith) => self.parsed.as_str().starts_with(saved.as_str()),
                 Some(UriMatchType::RegularExpression | UriMatchType::Never) => false,
             }
     }
+}
+
+/// A Domain match is a suffix match on labels, but `localhost`, an IP address and a host of one
+/// label have no parent domain on another machine: each `*.localhost` name is the local machine.
+fn domain_covers(page_host: &str, saved: &Url, saved_host: &str) -> bool {
+    if page_host == saved_host {
+        return true;
+    }
+    let parent_is_another_host = !matches!(saved.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+        && saved_host != "localhost"
+        && saved_host.contains('.');
+    parent_is_another_host && page_host.strip_suffix(saved_host).is_some_and(|rest| rest.ends_with('.'))
+}
+
+/// The port that the saved text names, also when it is the default port of its scheme. The parsed
+/// URL drops a default port, so the text is the only place that names it.
+fn named_port(uri: &str) -> Option<u16> {
+    let uri = uri.trim();
+    let authority = match uri.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => rest,
+        _ => uri,
+    };
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let after_host = host.rsplit_once(']').map_or(host, |(_, rest)| rest);
+    after_host.rsplit_once(':')?.1.parse().ok()
 }
 
 fn normalize(host: &str) -> Option<String> {

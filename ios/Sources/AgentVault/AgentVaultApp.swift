@@ -91,9 +91,9 @@ struct RootView: View {
         .background(Theme.bg.ignoresSafeArea())
         .overlay(alignment: .bottom) { NoticeBar() }
         .overlay {
-            // The app switcher keeps a picture of the screen. Face ID also makes the app inactive,
-            // and the person must see the request while it asks.
-            if phase != .active && !model.authenticating {
+            // The app switcher keeps a picture of the screen. The Face ID sheet itself names the
+            // request, its facts and the reason, so the person still sees what they approve.
+            if phase != .active {
                 ZStack {
                     Theme.bg
                     Image(systemName: "lock.fill").font(.system(size: 28, weight: .semibold)).foregroundStyle(Theme.accent)

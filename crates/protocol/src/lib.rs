@@ -10,7 +10,6 @@ use serde_json::Value;
 
 pub const ALPN: &[u8] = b"agent-vault/approvals/1";
 pub const MAX_MESSAGE: usize = 256 * 1024;
-pub const MAX_DOWNLOAD: usize = 256 * 1024 * 1024;
 /// The WebAuthn relying party for device passkeys. Apps are native, so no web page serves it.
 pub const RP_ID: &str = "agent-vault.local";
 pub const ORIGIN: &str = "https://agent-vault.local";
@@ -30,21 +29,39 @@ pub enum Request {
         #[serde(default)]
         passkey: bool,
     },
-    PairFinish { token: String, ceremony: String, credential: Value },
+    PairFinish {
+        token: String,
+        ceremony: String,
+        credential: Value,
+    },
     /// Waits up to `wait` seconds for the list to change from version `since`. The answer has
     /// `version`, `items` ([Item]), `update` (a commit or `null`), `update_time` (the commit
     /// time of that build in Unix seconds, or `null`), and `vault`: `logged_out`,
     /// `locked` or `unlocked`. A broker older than `vault` does not send it: the state is then
     /// not known.
-    Pending { since: u64, wait: u64 },
-    Deny { id: String },
+    Pending {
+        since: u64,
+        wait: u64,
+    },
+    Deny {
+        id: String,
+    },
     /// Approves for a device paired without a passkey: the paired device key is the proof.
-    Approve { id: String },
+    Approve {
+        id: String,
+    },
     /// Answers with passkey authentication options (`ceremony`, `options`).
-    ApproveStart { id: String },
-    ApproveFinish { ceremony: String, credential: Value },
+    ApproveStart {
+        id: String,
+    },
+    ApproveFinish {
+        ceremony: String,
+        credential: Value,
+    },
     /// The newest finished requests first: `{"entries": [HistoryEntry]}`.
-    History { limit: u32 },
+    History {
+        limit: u32,
+    },
     /// The desktop build the broker serves: `{"update": {"commit", "sha256", "size", "time"}}`
     /// or `null`. `time` is the commit time in Unix seconds. An older broker does not send it.
     UpdateInfo,
@@ -55,7 +72,9 @@ pub enum Request {
     /// travels only inside the iroh connection, which is encrypted and authenticated end to end
     /// with the keys of the two devices. A broker older than this request answers "The request
     /// is not valid.".
-    VaultUnlock { password: Password },
+    VaultUnlock {
+        password: Password,
+    },
     /// Removes the vault's keys from memory: `{}`. Only a paired device may send it.
     VaultLock,
     /// Removes the device that sends it from the paired devices: `{}`. A broker older than this
@@ -63,10 +82,15 @@ pub enum Request {
     Unpair,
     /// Where the broker sends push notifications for this device, through the push relay: `{}`.
     /// A new registration replaces the old one.
-    RegisterPush { push: PushRegistration },
+    RegisterPush {
+        push: PushRegistration,
+    },
     /// The token of a Live Activity that the device shows for the open request `id`, so the
     /// broker can show the answer on it and end it: `{}`.
-    RegisterActivity { id: String, token: String },
+    RegisterActivity {
+        id: String,
+        token: String,
+    },
 }
 
 /// How the broker reaches a phone through the push relay. The relay sees the tokens and an
@@ -205,11 +229,54 @@ impl FromStr for Ticket {
             return Err("This is not an agent-vault ticket (av1.…).".into());
         };
         let broker = broker.parse().map_err(|_| "The ticket has a bad broker key.".to_owned())?;
-        if token.len() < 20 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        if !(20..=128).contains(&token.len())
+            || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
             return Err("The ticket has a bad token.".into());
         }
         Ok(Ticket { broker, token: token.to_owned() })
     }
+}
+
+/// Makes a broker's text safe to show: at most 300 characters, no control or hidden
+/// characters, and each run of white space as one space. The pairing screen shows a broker's
+/// error before the app trusts that broker, so the text must not change the layout or the
+/// direction of what it says.
+pub fn safe_text(text: &str) -> String {
+    const LIMIT: usize = 300;
+    let mut safe = String::with_capacity(text.len().min(LIMIT));
+    let mut length = 0;
+    let mut space = false;
+    for c in text.chars() {
+        if hidden(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            space = !safe.is_empty();
+            continue;
+        }
+        if space && length < LIMIT {
+            safe.push(' ');
+            length += 1;
+        }
+        space = false;
+        if length >= LIMIT {
+            break;
+        }
+        safe.push(c);
+        length += 1;
+    }
+    safe
+}
+
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{AD}' | '\u{61C}' | '\u{FEFF}')
+        || ('\u{200B}'..='\u{200F}').contains(&c)
+        || ('\u{2028}'..='\u{202E}').contains(&c)
+        || ('\u{2060}'..='\u{206F}').contains(&c)
+        || ('\u{FFF9}'..='\u{FFFB}').contains(&c)
+        || ('\u{E0000}'..='\u{E007F}').contains(&c)
 }
 
 /// Sends one request on a new stream and reads the answer. Errors are the broker's `error` text.
@@ -225,15 +292,15 @@ pub async fn call(connection: &Connection, request: &Request) -> Result<Value, S
     if answer["ok"].as_bool() == Some(true) {
         Ok(answer)
     } else {
-        Err(answer["error"].as_str().unwrap_or("The broker refused the request.").to_owned())
+        Err(safe_text(answer["error"].as_str().unwrap_or("The broker refused the request.")))
     }
 }
 
-/// Sends one request and reads a raw answer, for `UpdateDownload`.
-pub async fn fetch(connection: &Connection, request: &Request) -> Result<Vec<u8>, String> {
+/// Sends one request and reads a raw answer, for `UpdateDownload`, at most `limit` bytes.
+pub async fn fetch(connection: &Connection, request: &Request, limit: usize) -> Result<Vec<u8>, String> {
     let (mut send, mut recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
     let body = serde_json::to_vec(request).map_err(|e| e.to_string())?;
     send.write_all(&body).await.map_err(|e| e.to_string())?;
     send.finish().map_err(|e| e.to_string())?;
-    recv.read_to_end(MAX_DOWNLOAD).await.map_err(|e| e.to_string())
+    recv.read_to_end(limit).await.map_err(|e| e.to_string())
 }

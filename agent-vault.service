@@ -35,6 +35,11 @@ SystemCallErrorNumber=EPERM
 MemorySwapMax=0
 MemoryZSwapMax=0
 LimitCORE=0
+# The key derivation (Argon2id, up to 1 GiB) and a sync of a large vault need much less than
+# this. The cap keeps a peer or a server that makes the broker use much memory from using the
+# memory that another program of the person needs, so that the kernel stops the broker, not
+# that program.
+MemoryMax=3G
 
 [Install]
 WantedBy=default.target

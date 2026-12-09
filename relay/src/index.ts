@@ -54,7 +54,11 @@ export function check(body: unknown, now: number): PushRequest | string {
     return "'event' is start, update or end.";
   }
   for (const field of ["stale", "dismiss", "expires"] as const) {
-    if (r[field] !== undefined && !Number.isInteger(r[field])) return `'${field}' is unix seconds.`;
+    const value = r[field];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > now + 7 * 86400) {
+      return `'${field}' is unix seconds, from 0 to 7 days after now.`;
+    }
   }
   if (typeof r.expires === "number" && r.expires < now) return "'expires' is in the past.";
   return r as PushRequest;
@@ -71,7 +75,6 @@ export function apnsRequest(push: PushRequest, bundleId: string, now: number) {
         aps: {
           alert: { title: "Vault request", body: "Open to review the request." },
           sound: "default",
-          category: "REQUEST",
           "mutable-content": 1,
           "interruption-level": "time-sensitive",
         },
@@ -95,7 +98,7 @@ export function apnsRequest(push: PushRequest, bundleId: string, now: number) {
     event: push.event,
     "content-state": { e: push.data },
   };
-  if (push.stale) aps["stale-date"] = push.stale;
+  if (push.stale !== undefined) aps["stale-date"] = push.stale;
   if (push.event === "start") {
     aps["attributes-type"] = "RequestAttributes";
     aps.attributes = {};
@@ -119,7 +122,8 @@ const b64url = (bytes: ArrayBuffer | Uint8Array) =>
 
 let cached: { jwt: string; made: number } | undefined;
 
-/** APNs accepts a token for an hour and refuses one that changes more often than every 20 minutes. */
+/** APNs accepts a token for an hour. Apple: "APNs report an error if you use a new token more
+ * than once every 20 minutes on the same connection." */
 export async function providerToken(env: Env, now: number): Promise<string> {
   if (cached && now - cached.made < 50 * 60) return cached.jwt;
   const pem = env.APNS_KEY.replace(/-----[A-Z ]+-----/g, "").replace(/\s+/g, "");
@@ -168,9 +172,20 @@ const json = (status: number, body: unknown) => Response.json(body, { status, he
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/health") return json(200, { ok: true });
+    if (url.pathname === "/health") {
+      const ok = Boolean(env.LIMITER && env.SENDER_LIMITER && env.APNS_KEY);
+      return json(ok ? 200 : 503, { ok });
+    }
     if (url.pathname !== "/v1/push") return json(404, { error: "Not found." });
     if (request.method !== "POST") return json(405, { error: "Use POST." });
+    // A page can send a simple cross-origin POST from the person's address, and the sender limit
+    // counts it. The broker sends JSON and no Origin.
+    if (request.headers.has("origin") || request.headers.has("sec-fetch-mode")) {
+      return json(403, { error: "Send the push from a program, not a web page." });
+    }
+    if (!(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) {
+      return json(415, { error: "Use Content-Type: application/json." });
+    }
     // Without the limits, each request could make a signed call to APNs.
     if (!env.LIMITER || !env.SENDER_LIMITER) return json(503, { error: "The relay has no rate limit. It sends no pushes." });
     const sender = request.headers.get("cf-connecting-ip") ?? "unknown";

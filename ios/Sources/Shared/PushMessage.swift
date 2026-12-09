@@ -99,13 +99,21 @@ public enum PushKey {
     public static var publicKeyBase64: String? {
         UserDefaults(suiteName: SharedGroup.id)?.removeObject(forKey: oldDefaultsKey)
         let key: Curve25519.KeyAgreement.PrivateKey
+        let made: Bool
         if let saved = read().flatMap({ try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0) }) {
             key = saved
+            made = false
         } else {
             key = Curve25519.KeyAgreement.PrivateKey()
             guard save(key.rawRepresentation) else { return nil }
+            made = true
         }
-        writeFile(key.rawRepresentation)
+        if !writeFile(key.rawRepresentation), made {
+            // A new key in the keychain that the file does not have would let the app check a
+            // card that the widget cannot, so the app would end a real card.
+            SecItemDelete(query() as CFDictionary)
+            return nil
+        }
         return key.publicKey.rawRepresentation.base64EncodedString()
     }
 
@@ -116,14 +124,24 @@ public enum PushKey {
         let key = Curve25519.KeyAgreement.PrivateKey()
         SecItemDelete(query() as CFDictionary)
         guard save(key.rawRepresentation) else { return false }
-        writeFile(key.rawRepresentation)
+        guard writeFile(key.rawRepresentation) else {
+            // A key in the keychain that the file does not have would let the app check a card
+            // that the widget cannot, so the app would end a real card.
+            SecItemDelete(query() as CFDictionary)
+            return false
+        }
         return true
     }
 
-    private static func writeFile(_ data: Data) {
-        if SharedGroup.read(fileName) == data { return }
+    /// Writes the key for the Live Activity. False when the file does not have the key after the
+    /// write.
+    @discardableResult
+    private static func writeFile(_ data: Data) -> Bool {
+        if SharedGroup.read(fileName) == data { return true }
         SharedGroup.write(data, to: fileName)
+        guard SharedGroup.read(fileName) == data else { return false }
         log.notice("push key file written for the Live Activity")
+        return true
     }
 
     private static func query() -> [String: Any] {
@@ -232,7 +250,7 @@ public enum PushCrypto {
     }
 
     /// A message from the broker to the person: `{"notice": text, "sent": unix seconds}`. A
-    /// notice older than 24 hours is refused.
+    /// notice older than 24 hours, or more than one hour ahead, is refused.
     public static func openNotice(_ base64: String) -> String? {
         struct Notice: Decodable {
             var notice: String
@@ -241,8 +259,9 @@ public enum PushCrypto {
         guard let body = body(base64, kind: .notice),
               let notice = try? JSONDecoder().decode(Notice.self, from: body)
         else { return nil }
-        guard Date().timeIntervalSince1970 - notice.sent <= 86400 else {
-            log.error("notice refused: it is older than 24 hours")
+        let now = Date().timeIntervalSince1970
+        guard now - notice.sent <= 86400, notice.sent - now <= 3600 else {
+            log.error("notice refused: its time is not in the accepted range")
             return nil
         }
         return notice.notice
@@ -281,6 +300,10 @@ public enum PushCrypto {
               let box = try? AES.GCM.SealedBox(combined: bytes.dropFirst(32))
         else {
             log.error("push message is not valid: \(base64.count, privacy: .public) characters")
+            return nil
+        }
+        guard !shared.withUnsafeBytes({ $0.allSatisfy { $0 == 0 } }) else {
+            log.error("push message refused: the shared secret is all zero")
             return nil
         }
         let salt = Data(bytes.prefix(32)) + key.publicKey.rawRepresentation

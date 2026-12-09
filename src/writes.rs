@@ -15,7 +15,10 @@ use std::{
     collections::HashMap,
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -26,7 +29,7 @@ use serde_json::{Value, json};
 use rbw::api::UriMatchType;
 
 use crate::{
-    app::App,
+    app::{self, App},
     approvals::{self, Ask, Caller, Subject},
     browse, files,
     fill::{self, FieldKind, Rule, Target, Values, Website},
@@ -68,6 +71,8 @@ enum Status {
     Cancelled,
     SaveFailed,
     Unconfirmed,
+    /// A lock ended the change. The pending file stays, so the person can read the new password.
+    Locked,
 }
 
 /// The fields of a pending file that hold secrets.
@@ -112,6 +117,10 @@ struct PendingWrite {
     scope: String,
     #[serde(skip)]
     expires: Instant,
+    /// The websites that the item had when the change started. A sync after the approval must
+    /// not widen the fill.
+    #[serde(skip)]
+    websites: Vec<Website>,
 }
 
 impl PendingWrite {
@@ -162,10 +171,10 @@ const CREATE_FIELDS: [FieldKind; 3] = [FieldKind::Username, FieldKind::Password,
 struct Fillable {
     op: Op,
     url: String,
-    entry_id: Option<String>,
     username: Option<String>,
     old_password: Option<String>,
     new_password: Option<String>,
+    websites: Vec<Website>,
 }
 
 #[derive(Deserialize)]
@@ -178,17 +187,25 @@ pub struct Writes {
     open: Mutex<HashMap<String, PendingWrite>>,
     /// One save to Bitwarden at a time: a change reads the item and then writes all of it.
     saving: tokio::sync::Mutex<()>,
+    /// Goes up at each lock, so a request can see that a lock came after it started.
+    locks: AtomicU64,
 }
 
 impl Writes {
     pub fn new(dir: PathBuf) -> Self {
-        Writes { dir, open: Mutex::default(), saving: tokio::sync::Mutex::new(()) }
+        Writes { dir, open: Mutex::default(), saving: tokio::sync::Mutex::new(()), locks: AtomicU64::new(0) }
     }
 
     /// Makes the directory and returns how many changes an earlier run left in it.
     pub fn prepare(&self) -> std::io::Result<usize> {
         files::create_private_dir(&self.dir)?;
         Ok(records(&self.dir).len())
+    }
+
+    /// Waits for a save that runs, and holds off the next one. A logout holds this while it clears
+    /// the changes, so a change that it reports as deleted is not saved at the same time.
+    pub async fn hold_saves(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.saving.lock().await
     }
 
     fn file(&self, id: &str) -> PathBuf {
@@ -216,26 +233,34 @@ impl Writes {
         Ok(())
     }
 
-    /// The ID of an open write of this kind for the same item (`change`, `totp`) or user
-    /// (`create`).
-    fn open_for(&self, op: Op, host: &str, target: &str) -> Option<String> {
+    /// An open write of this kind for the same item (`change`, `totp`) or user (`create`), with
+    /// its scope. An item can have several saved hosts, so a change for an item matches on any
+    /// host.
+    fn open_for(&self, op: Op, host: &str, target: &str) -> Option<(String, String)> {
         let now = Instant::now();
         let open = self.open.lock().unwrap();
         open.values()
             .find(|w| {
                 (w.op == op || (w.op.edits_item() && op.edits_item()))
-                    && w.host == host
                     && w.expires > now
-                    && (w.entry_id.as_deref() == Some(target) || w.username.as_deref() == Some(target))
+                    && if op.edits_item() {
+                        w.entry_id.as_deref() == Some(target)
+                    } else {
+                        w.host == host && w.username.as_deref() == Some(target)
+                    }
             })
-            .map(|w| w.id.clone())
+            .map(|w| (w.id.clone(), w.scope.clone()))
     }
 
-    /// Only the caller that started a write can finish it.
-    fn take(&self, caller: &Caller, id: &str) -> Result<PendingWrite, Reply> {
+    /// Only the caller that started a write can finish it. A write that a lock ended can still
+    /// be cancelled.
+    fn take(&self, caller: &Caller, id: &str, allow_locked: bool) -> Result<PendingWrite, Reply> {
         let mut open = self.open.lock().unwrap();
         match open.get(id) {
             Some(write) if write.expires > Instant::now() && write.scope == caller.scope => {
+                if write.status == Status::Locked && !allow_locked {
+                    return Err(locked_reply());
+                }
                 Ok(open.remove(id).unwrap())
             }
             _ => Err(Reply::error(
@@ -250,19 +275,55 @@ impl Writes {
     fn fillable(&self, caller: &Caller, id: &str) -> Result<Fillable, Reply> {
         let open = self.open.lock().unwrap();
         match open.get(id) {
-            Some(write) if write.expires > Instant::now() && write.scope == caller.scope => Ok(Fillable {
-                op: write.op,
-                url: write.url.clone(),
-                entry_id: write.entry_id.clone(),
-                username: write.username.clone(),
-                old_password: write.old_password.clone(),
-                new_password: write.new_password.clone(),
-            }),
+            Some(write) if write.expires > Instant::now() && write.scope == caller.scope => {
+                if write.status == Status::Locked {
+                    return Err(locked_reply());
+                }
+                Ok(Fillable {
+                    op: write.op,
+                    url: write.url.clone(),
+                    username: write.username.clone(),
+                    old_password: write.old_password.clone(),
+                    new_password: write.new_password.clone(),
+                    websites: write.websites.clone(),
+                })
+            }
             _ => Err(Reply::error(
                 StatusCode::NOT_FOUND,
                 "No open change has this write_id for this session. It was finished, it expired, or another session started it.",
             )),
         }
+    }
+
+    /// Ends every open write by a lock: the plain text secrets leave memory, and a fill or a
+    /// confirm is refused. The sealed file stays, so the person can still read the new password.
+    pub fn locked(&self) {
+        let mut open = self.open.lock().unwrap();
+        self.locks.fetch_add(1, Ordering::SeqCst);
+        for write in open.values_mut().filter(|write| write.status == Status::Pending) {
+            self.end_locked(write);
+        }
+    }
+
+    fn locks(&self) -> u64 {
+        self.locks.load(Ordering::SeqCst)
+    }
+
+    /// Ends one write by a lock, when the hook may have run before the write reached the map.
+    fn end_one(&self, id: &str) {
+        let mut open = self.open.lock().unwrap();
+        if let Some(write) = open.get_mut(id).filter(|write| write.status == Status::Pending) {
+            self.end_locked(write);
+        }
+    }
+
+    fn end_locked(&self, write: &mut PendingWrite) {
+        write.old_password = None;
+        write.new_password = None;
+        write.notes = None;
+        write.old_totp = None;
+        write.new_totp = None;
+        self.keep_as(write, Status::Locked);
     }
 
     fn take_expired(&self) -> Vec<PendingWrite> {
@@ -273,10 +334,24 @@ impl Writes {
     }
 }
 
-fn busy(id: String) -> Reply {
+/// The write ID goes only to the session that started the open write: another session must not
+/// learn it.
+fn busy(open: (String, String), caller: &Caller) -> Reply {
+    let mut body = json!({ "error": "A change for this item waits for confirm or cancel." });
+    if open.1 == caller.scope {
+        body["write_id"] = open.0.into();
+    }
+    Reply::new(StatusCode::CONFLICT, body)
+}
+
+/// A write that a lock ended. The pending file is sealed and stays, so the person can still read
+/// the new password.
+fn locked_reply() -> Reply {
     Reply::new(
         StatusCode::CONFLICT,
-        json!({ "error": "A change for this item waits for confirm or cancel.", "write_id": id }),
+        json!({
+            "error": "The vault was locked after this change started. The new password is in the pending file: the user can read it with 'agent-vault pending show', or start a new change.",
+        }),
     )
 }
 
@@ -347,18 +422,28 @@ pub async fn set_totp(app: &Arc<App>, caller: &Caller, request: WriteRequest) ->
     edit(app, caller, request, Op::Totp).await
 }
 
+/// The facts of a change prompt: what the approval gives that the item and the site do not say.
+fn edit_facts(op: Op, has_password: bool, has_totp: bool) -> Vec<&'static str> {
+    match op {
+        Op::Totp if has_totp => vec![prompt::REPLACES_KEY],
+        Op::Totp => Vec::new(),
+        _ if has_password => vec![prompt::GIVES_CURRENT],
+        _ => Vec::new(),
+    }
+}
+
 /// What the prompt says about a change of an existing login: the title, the kind, the item and
 /// the facts.
 fn edit_ask(op: Op, entry: &Entry) -> (&'static str, &'static str, String, Vec<&'static str>) {
     let shown_user = prompt::name(entry.field("username").unwrap_or("no username"));
     let item = format!("{} ({shown_user})", prompt::name(entry.name()));
-    match op {
-        Op::Totp if entry.has_one_time_code() => {
-            ("Agent wants to REPLACE a TOTP key", "totp_replace", item, vec![prompt::REPLACES_KEY])
-        }
-        Op::Totp => ("Agent wants to SAVE a TOTP key", "totp", item, Vec::new()),
-        _ => ("Agent wants to CHANGE a password", "change", item, Vec::new()),
-    }
+    let (title, kind) = match op {
+        Op::Totp if entry.has_one_time_code() => ("Agent wants to REPLACE a TOTP key", "totp_replace"),
+        Op::Totp => ("Agent wants to SAVE a TOTP key", "totp"),
+        _ => ("Agent wants to CHANGE a password", "change"),
+    };
+    let has_password = entry.password().is_some_and(|password| !password.is_empty());
+    (title, kind, item, edit_facts(op, has_password, entry.has_one_time_code()))
 }
 
 async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) -> Result<Reply, Reply> {
@@ -371,14 +456,15 @@ async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) ->
     }
     app.vault.sync().await;
     let entry = app.vault.find_login(&checked.site, given(&request.user)).await?;
+    let websites = app.vault.login_websites(entry.id()).await;
     let host = checked.site.host.as_str();
     let name = entry.name().to_owned();
-    if let Some(id) = app.writes.open_for(op, host, entry.id()) {
-        return Err(busy(id));
+    if let Some(open) = app.writes.open_for(op, host, entry.id()) {
+        return Err(busy(open, caller));
     }
     if let Some(target) = &request.fill {
-        let rule = Rule::Login(app.vault.login_websites(entry.id()).await);
-        precheck(app, target, &rule).await?;
+        let _place = app::fill_place(&app.fills)?;
+        precheck(app, target, &login_rule(&checked.site, &websites)).await?;
     }
     let kind = if op == Op::Totp { "totp" } else { "change" };
     log::event(json!({ "event": "request", "type": kind, "host": host, "entry": name, "reason": checked.reason }));
@@ -398,8 +484,10 @@ async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) ->
         _ => json!([entry.id(), checked.length, checked.symbols]),
     };
     let subject = Subject::new(caller, format!("{kind}:{}", checked.site.target()), saved.to_string());
+    let locks = app.writes.locks();
     approvals::request(app, subject, ask).await.refusal()?;
-    // The vault can lock while the request waits for the person.
+    // The vault can lock while the request waits for the person. The approvals already refuse an
+    // answer that crossed a lock; the count also catches a lock and an unlock.
     if !app.vault.is_unlocked().await {
         return Err(Reply::vault_locked());
     }
@@ -411,7 +499,7 @@ async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) ->
         op,
         status: Status::Pending,
         host: host.to_owned(),
-        url: checked.site.url.clone(),
+        url: checked.site.origin.clone(),
         name: name.clone(),
         username: entry.username().map(str::to_owned),
         entry_id: Some(entry.id().to_owned()),
@@ -425,9 +513,16 @@ async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) ->
         sealed: Sealed::default(),
         scope: caller.scope.clone(),
         expires: Instant::now() + app.config.write_timeout,
+        websites,
     };
     let id = write.id.clone();
     app.writes.start(&app.vault, write)?;
+    // A lock can come between the approval and this point. The hook may have run before the write
+    // reached the map, so end it here too.
+    if app.writes.locks() != locks || !app.vault.is_unlocked().await {
+        app.writes.end_one(&id);
+        return Err(locked_reply());
+    }
     log::event(json!({ "event": format!("{kind}_started"), "write_id": id, "host": host, "entry": name }));
     let mut started = json!({
         "write_id": id,
@@ -477,11 +572,12 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
             "A login for this site and user already exists. Use change_password to change its password.",
         ));
     }
-    if let Some(id) = app.writes.open_for(Op::Create, host, &user) {
-        return Err(busy(id));
+    if let Some(open) = app.writes.open_for(Op::Create, host, &user) {
+        return Err(busy(open, caller));
     }
     if let Some(target) = &request.fill {
-        precheck(app, target, &new_login_rule(&checked.site.origin)).await?;
+        let _place = app::fill_place(&app.fills)?;
+        precheck(app, target, &new_login_rule(&checked.site)).await?;
     }
     log::event(json!({ "event": "request", "type": "create", "host": host, "entry": name, "reason": checked.reason }));
 
@@ -509,7 +605,10 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     };
     let saved = json!([user, name, checked.totp, checked.length, checked.symbols]);
     let subject = Subject::new(caller, format!("create:{}", checked.site.origin), saved.to_string());
+    let locks = app.writes.locks();
     approvals::request(app, subject, ask).await.refusal()?;
+    // The vault can lock while the request waits for the person. The approvals already refuse an
+    // answer that crossed a lock; the count also catches a lock and an unlock.
     if !app.vault.is_unlocked().await {
         return Err(Reply::vault_locked());
     }
@@ -535,9 +634,16 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
         sealed: Sealed::default(),
         scope: caller.scope.clone(),
         expires: Instant::now() + app.config.write_timeout,
+        websites: Vec::new(),
     };
     let id = write.id.clone();
     app.writes.start(&app.vault, write)?;
+    // A lock can come between the approval and this point. The hook may have run before the write
+    // reached the map, so end it here too.
+    if app.writes.locks() != locks || !app.vault.is_unlocked().await {
+        app.writes.end_one(&id);
+        return Err(locked_reply());
+    }
     log::event(json!({ "event": "create_started", "write_id": id, "host": host, "entry": name }));
     let mut started = json!({
         "write_id": id,
@@ -557,9 +663,20 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     started_with_fill(app, caller, &id, started, request.fill).await
 }
 
-/// A new login has no item yet: the site of the request is its only website.
-fn new_login_rule(origin: &str) -> Rule {
-    Rule::Login(vec![Website { uri: origin.to_owned(), match_type: Some(UriMatchType::Host) }])
+/// A change of a login: the site of the request, and the websites that the item had when the
+/// change started. A sync after the approval must not add a website to this fill. The match type
+/// `Host` compares only the scheme, the host and a named port, so the path does not count.
+fn login_rule(site: &Site, websites: &[Website]) -> Rule {
+    Rule::Login {
+        site: Website { uri: site.origin.clone(), match_type: Some(UriMatchType::Host) },
+        websites: websites.to_vec(),
+    }
+}
+
+/// A new login has no item yet: the origin of the request is its only website.
+fn new_login_rule(site: &Site) -> Rule {
+    let website = Website { uri: site.origin.clone(), match_type: Some(UriMatchType::Host) };
+    Rule::Login { site: website.clone(), websites: vec![website] }
 }
 
 async fn precheck(app: &App, target: &Target, rule: &Rule) -> Result<(), Reply> {
@@ -603,12 +720,16 @@ pub async fn fill_write(app: &Arc<App>, caller: &Caller, request: WriteFill) -> 
 
 async fn fill_open(app: &Arc<App>, caller: &Caller, id: &str, target: &Target) -> Result<Reply, Reply> {
     let write = app.writes.fillable(caller, id)?;
+    let invalid_site = || Reply::error(StatusCode::INTERNAL_SERVER_ERROR, "The saved site of this write is not valid.");
     let (allowed, rule): (&[FieldKind], Rule) = match write.op {
         Op::Change => {
-            let entry = write.entry_id.as_deref().unwrap_or_default();
-            (&CHANGE_FIELDS, Rule::Login(app.vault.login_websites(entry).await))
+            let Some(site) = Site::parse(&write.url) else { return Err(invalid_site()) };
+            (&CHANGE_FIELDS, login_rule(&site, &write.websites))
         }
-        Op::Create => (&CREATE_FIELDS, new_login_rule(&write.url)),
+        Op::Create => {
+            let Some(site) = Site::parse(&write.url) else { return Err(invalid_site()) };
+            (&CREATE_FIELDS, new_login_rule(&site))
+        }
         Op::Totp => return Err(Reply::bad_request("A TOTP key has no fill. Give the 'code' to the site.")),
     };
     target.validate(allowed)?;
@@ -622,6 +743,11 @@ async fn fill_open(app: &Arc<App>, caller: &Caller, id: &str, target: &Target) -
         .with(FieldKind::NewPassword, new)
         .with(FieldKind::Password, new)
         .with(FieldKind::ConfirmPassword, new);
+    // The vault can lock while this call waits for a free place.
+    let _place = app::wait_fill_place(&app.fills).await;
+    if !app.vault.is_unlocked().await {
+        return Err(Reply::vault_locked());
+    }
     let program = browse::program(app.config.browse.as_deref());
     let outcome = fill::run(program.as_deref(), target, &rule, &values).await;
     let mut line = json!({ "event": "write_filled", "write_id": id, "op": write.op });
@@ -670,10 +796,11 @@ async fn save_to_vault(app: &App, write: &PendingWrite) -> Result<(), String> {
 
 pub async fn confirm(app: &Arc<App>, caller: &Caller, WriteId { write_id }: WriteId) -> Result<Reply, Reply> {
     let _one_at_a_time = app.writes.saving.lock().await;
-    let mut write = app.writes.take(caller, &write_id)?;
-    // A locked vault saves nothing. The write stays open, so the agent can confirm after the
-    // unlock.
+    let mut write = app.writes.take(caller, &write_id, false)?;
+    // A locked vault saves nothing. The write stays open for cancel and for the person's pending
+    // file, but this lock ends it.
     if !app.vault.is_unlocked().await {
+        app.writes.end_locked(&mut write);
         app.writes.open.lock().unwrap().insert(write.id.clone(), write);
         return Err(Reply::vault_locked());
     }
@@ -698,10 +825,19 @@ pub async fn confirm(app: &Arc<App>, caller: &Caller, WriteId { write_id }: Writ
 }
 
 pub async fn cancel(app: &Arc<App>, caller: &Caller, WriteId { write_id }: WriteId) -> Result<Reply, Reply> {
-    let mut write = app.writes.take(caller, &write_id)?;
+    let mut write = app.writes.take(caller, &write_id, true)?;
     app.writes.keep_as(&mut write, Status::Cancelled);
     log::event(json!({ "event": "cancelled", "write_id": write.id, "host": write.host, "entry": write.name }));
     Ok(Reply::ok(json!({ "ok": true, "saved": false })))
+}
+
+/// The notice for a change that a lock ended. The pending file keeps the new password.
+fn locked_notice(write: &PendingWrite) -> String {
+    format!(
+        "The change of {} for {} ended when the vault locked. Run 'agent-vault pending' to see it.",
+        prompt::name(&write.name),
+        write.host
+    )
 }
 
 async fn notify_unsaved(app: &App, write: &PendingWrite, what: &str) {
@@ -715,6 +851,12 @@ async fn notify_unsaved(app: &App, write: &PendingWrite, what: &str) {
         write.host,
         prompt::name(&write.name)
     ));
+}
+
+/// The site of a write as `pending show` names it. An older file has the URL of the agent,
+/// which can name another host before an `@`; the origin is the host that the prompt showed.
+fn shown_url(url: &str) -> String {
+    Site::parse(url).map_or_else(|| url.to_owned(), |site| site.origin)
 }
 
 /// The pending files and their contents. A file that is not JSON is not a change.
@@ -750,7 +892,19 @@ impl Writes {
         const SHOWN: [&str; 9] = ["id", "op", "status", "host", "url", "name", "username", "created", "caller"];
         records(&self.dir)
             .into_iter()
-            .map(|(_, record)| SHOWN.iter().map(|field| ((*field).to_owned(), record[*field].clone())).collect())
+            .map(|(_, record)| {
+                SHOWN
+                    .iter()
+                    .map(|field| {
+                        let value = if *field == "url" {
+                            record[*field].as_str().map_or_else(|| record[*field].clone(), |url| shown_url(url).into())
+                        } else {
+                            record[*field].clone()
+                        };
+                        ((*field).to_owned(), value)
+                    })
+                    .collect()
+            })
             .collect()
     }
 
@@ -773,13 +927,17 @@ impl Writes {
                 }
             }
         }
+        if let Some(url) = record["url"].as_str() {
+            record["url"] = shown_url(url).into();
+        }
         if let Some(record) = record.as_object_mut() {
             record.remove("sealed");
         }
         Ok(record)
     }
 
-    /// Deletes one change, or all with `None`. Returns how many it deleted.
+    /// Deletes one change, or all with `None`, and ends them in memory. Returns how many it
+    /// deleted.
     pub fn clear(&self, id: Option<&str>) -> Result<usize, Reply> {
         let paths: Vec<PathBuf> = match id {
             Some(id) if is_write_id(id) && self.file(id).is_file() => vec![self.file(id)],
@@ -791,6 +949,16 @@ impl Writes {
             }
             None => records(&self.dir).into_iter().map(|(path, _)| path).collect(),
         };
+        // End the changes first: a file that cannot be deleted then leaves no fillable change.
+        {
+            let mut open = self.open.lock().unwrap();
+            match id {
+                Some(id) => {
+                    open.remove(id);
+                }
+                None => open.clear(),
+            }
+        }
         let mut deleted = 0;
         for path in paths {
             match fs::remove_file(&path) {
@@ -879,6 +1047,11 @@ pub async fn expire_loop(app: Arc<App>) {
     loop {
         tick.tick().await;
         for mut write in app.writes.take_expired() {
+            if write.status == Status::Locked {
+                log::event(json!({ "event": "locked_write_expired", "write_id": write.id }));
+                app.devices.notify(&locked_notice(&write));
+                continue;
+            }
             app.writes.keep_as(&mut write, Status::Unconfirmed);
             log::event(
                 json!({ "event": "unconfirmed", "write_id": write.id, "host": write.host, "entry": write.name }),

@@ -59,12 +59,34 @@ async fn stop_signal() {
     }
 }
 
+/// True when the command keeps the master password, an API key or the GitHub token in its
+/// memory. Such a command stops without the prctl guard, as the broker does.
+fn command_holds_secret(args: &[String]) -> bool {
+    let Some((command, rest)) = args.split_first() else { return false };
+    match command.as_str() {
+        "login" | "register" | "setup" | "unlock" | "github-token" => true,
+        "pending" => rest.first().is_some_and(|option| option.as_str() == "show"),
+        "device" => rest.first().is_some_and(|option| option.as_str() == "add"),
+        _ => false,
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
     // The broker holds the vault keys and decrypted items in memory. Without this, any other
     // process of the same user could read them through /proc/PID/mem, ptrace or a core dump.
     // SAFETY: PR_SET_DUMPABLE takes one integer argument and changes only this process.
-    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        let message = format!(
+            "Cannot stop other programs from reading the process's memory: prctl(PR_SET_DUMPABLE, 0) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        if args.is_empty() || command_holds_secret(&args) {
+            fail(message);
+        }
+        // The command holds no secret. Its work goes on, with one warning line.
+        eprintln!("Warning: {message}");
+    }
     if let Some(code) = cli::run(&args) {
         std::process::exit(code);
     }

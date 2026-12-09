@@ -11,7 +11,7 @@
 | `ios/` | The iPhone app: SwiftUI on the same connection code, built on Linux with xtool. See [ios/README.md](../ios/README.md). |
 | `agent-vault` | A short script that runs the `agent-vaultd` that is next to it. |
 | `install.sh`, `agent-vault.service` | The install and the systemd user service. |
-| `.github/workflows` | `broker.yml` runs the checks. `desktop.yml` builds `agent-vault.exe` and publishes it as a release. `ios.yml` builds the iPhone app and uploads it to TestFlight. `audit.yml` checks the lock files against the advisory databases each day. |
+| `.github/workflows` | `broker.yml` runs the checks. `desktop.yml` builds `agent-vault.exe` and publishes it as a release; it runs on a push to `main` and by hand. `ios.yml` builds the iPhone app and uploads it to TestFlight; the TestFlight job runs only for `main`. Dependabot (`.github/dependabot.yml`) opens a pull request for a security advisory in a lock file; no workflow fails on one. |
 
 The broker's modules:
 
@@ -34,11 +34,19 @@ The desktop app's modules:
 | `shell` | The tray, the corner card, the notifications, the hotkey. |
 | `wording` | The words for a request and for the state. |
 | `state`, `ui` | What the window shows, and how. |
-| `install`, `settings` | The install in `%LocalAppData%`, updates, and the saved settings. |
+| `install`, `settings` | The install in `%LocalAppData%`, updates, and the saved settings. A file that the app cannot read is tried again up to 5 times, 40 ms apart; then, and for a file that it cannot parse, automatic updates and autostart stay off. The app writes the file through a temporary file and a rename. |
 
 ## Checks
 
-The repository has no automatic tests. CI runs these checks, and you can run them before a commit:
+Only the fill code has automatic tests, in `src/fill.rs` and `src/browse.rs`:
+
+```sh
+cargo test --locked
+```
+
+Some of these tests run the fill scripts in `node`, and check that they parse and what they return. Without `node` in `PATH`, these tests return without a check. The other parts of the broker, the apps and the relay have no tests. CI does not run the tests.
+
+CI runs these checks, and you can run them before a commit:
 
 ```sh
 cargo fmt --check && cargo clippy --locked --all-targets -- --deny warnings
@@ -155,11 +163,12 @@ Add `--theme light` for the light appearance, and `--script FILE.json --tree out
 
 ## Desktop releases
 
-- GitHub Actions builds `agent-vault.exe` for each commit on `main` that changes the app. A build takes approximately 2 minutes, or 25 minutes when the dependencies changed.
+- GitHub Actions builds `agent-vault.exe` for each commit on `main` that changes the app. A build with the cache takes a few minutes. Without the cache it takes about 20 minutes; the comment in `.github/workflows/desktop.yml` gives the numbers.
 - Each build has its own release, tagged `desktop-v<version>-<commit time>-<commit>`. The commit time is in Unix seconds. Old releases stay. Delete them on GitHub when you do not need them.
 - A release is marked as the newest only when no later commit on `main` changes the app. The brokers get only the newest release.
-- The broker reads the newest release at start, every 6 hours, and with `agent-vault desktop-update`. It checks the SHA-256 before it serves the build. It refuses a tag without a commit time, and a release that is not later than the served build.
+- The broker reads the newest release at start, every 6 hours, and with `agent-vault desktop-update`. It checks the SHA-256 before it serves the build. It refuses a tag without a commit time, and a release that is not later than the served build. It gives the size of the build with the hash.
 - The apps check 20 seconds after start, every hour, and when the broker tells them.
+- An app installs a build only when the size and the SHA-256 are the ones that the broker gave, and the size is at most 64 MiB. A larger build gives the message "The build on the vault machine is larger than this app installs." A build with a commit and no commit time takes no update. The desktop build stops when `AGENT_VAULT_COMMIT` is set without `AGENT_VAULT_COMMIT_TIME`.
 
 ## Performance
 

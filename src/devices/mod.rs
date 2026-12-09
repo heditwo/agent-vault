@@ -105,6 +105,14 @@ impl Devices {
         Ok(removed)
     }
 
+    /// Removes each paired device, and ends the long polls, so that no device keeps access.
+    /// Returns how many it removed.
+    pub async fn remove_all(&self) -> Result<usize, String> {
+        let removed = self.paired.remove_all().await?;
+        self.announce();
+        Ok(removed)
+    }
+
     /// Removes the device with this key, when the device itself asks for it.
     pub async fn unpair(&self, endpoint: EndpointId) -> Result<(), String> {
         self.paired.remove_where(|device| device.endpoint == endpoint).await?;

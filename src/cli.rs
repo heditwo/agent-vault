@@ -9,6 +9,7 @@
 //! is set to zero after use.
 
 use std::{
+    cell::UnsafeCell,
     fs,
     io::{self, Read as _, Write as _},
     mem::ManuallyDrop,
@@ -19,13 +20,19 @@ use std::{
     },
     path::Path,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
     time::Duration,
 };
 
 use agent_vault_protocol::{HistoryEntry, wipe};
 use serde_json::{Value, json};
 
-use crate::{app, config::Config, files, github, prompt};
+use crate::{
+    app,
+    config::Config,
+    files, github, prompt,
+    vault::{DEFAULT_SERVER, same_server},
+};
 
 const USAGE: &str = "Usage: agent-vault COMMAND
 
@@ -33,6 +40,7 @@ const USAGE: &str = "Usage: agent-vault COMMAND
   register [SERVER-URL] [--email EMAIL]  Give the server your API key, if 'login' does not ask
   unlock                               Unlock the vault
   lock                                 Lock the vault and remove all approvals
+  logout [--discard]                   Forget the account and remove all paired devices
   status                               Show the vault state and the paired devices
   sync                                 Get the newest items from Bitwarden
   revoke                               Remove all approvals; the vault stays unlocked
@@ -74,6 +82,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         }
         "unlock" => unlock(rest),
         "lock" => no_options(rest).and_then(|()| lock()),
+        "logout" => logout(rest),
         "status" => no_options(rest).and_then(|()| status()),
         "sync" => no_options(rest).and_then(|()| sync()),
         "revoke" => no_options(rest).and_then(|()| revoke()),
@@ -176,6 +185,80 @@ fn stdin_line() -> Result<String, String> {
         .ok_or_else(|| "stdin ended before all values were read.".into())
 }
 
+/// The terminal settings that a signal handler restores. The handler can read only data that
+/// the main thread writes before it installs the handler.
+struct SavedTerminal {
+    fd: AtomicI32,
+    active: AtomicBool,
+    settings: UnsafeCell<libc::termios>,
+}
+
+// SAFETY: the handler reads this data only while `active` is true. The main thread writes the
+// settings and the descriptor before it installs the handler, and clears `active` after it
+// restores the terminal.
+unsafe impl Sync for SavedTerminal {}
+
+static SAVED_TERMINAL: SavedTerminal = SavedTerminal {
+    fd: AtomicI32::new(-1),
+    active: AtomicBool::new(false),
+    // SAFETY: all zero bits are a valid `termios`: it has only integer fields.
+    settings: UnsafeCell::new(unsafe { std::mem::zeroed() }),
+};
+
+const RESTORED_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// Puts the terminal settings back, and ends the process as the signal usually does.
+extern "C" fn restore_terminal_and_end(signal: libc::c_int) {
+    // SAFETY: `tcsetattr`, `signal` and `raise` are async-signal-safe. The handler reads the
+    // settings that `catch_signals` wrote before it installed the handler.
+    unsafe {
+        if SAVED_TERMINAL.active.load(Ordering::Relaxed) {
+            let fd = SAVED_TERMINAL.fd.load(Ordering::Relaxed);
+            libc::tcsetattr(fd, libc::TCSANOW, SAVED_TERMINAL.settings.get());
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        // The signal is blocked while its handler runs, so it stays pending until this handler
+        // returns. The default action then ends the process with the usual status.
+        libc::raise(signal);
+    }
+}
+
+/// Installs the handlers that restore the terminal, and returns the handlers that were there.
+fn catch_signals(fd: libc::c_int, saved: &libc::termios) -> [Option<libc::sigaction>; RESTORED_SIGNALS.len()] {
+    // SAFETY: the handler is installed after these values are set, and the main thread does not
+    // change them while the handlers are installed.
+    unsafe {
+        *SAVED_TERMINAL.settings.get() = *saved;
+        SAVED_TERMINAL.fd.store(fd, Ordering::Relaxed);
+        SAVED_TERMINAL.active.store(true, Ordering::Relaxed);
+    }
+    let mut old = [None; RESTORED_SIGNALS.len()];
+    for (index, signal) in RESTORED_SIGNALS.iter().enumerate() {
+        // SAFETY: `action` is plain data and is filled before `sigaction` reads it. `previous`
+        // gets the handler that was there.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = restore_terminal_and_end as *const () as usize;
+            action.sa_flags = 0;
+            libc::sigemptyset(&mut action.sa_mask);
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(*signal, &action, &mut previous) == 0 {
+                old[index] = Some(previous);
+            }
+        }
+    }
+    old
+}
+
+fn restore_signals(old: &[Option<libc::sigaction>; RESTORED_SIGNALS.len()]) {
+    for (signal, action) in RESTORED_SIGNALS.iter().zip(old) {
+        // SAFETY: `action` is the setting that `sigaction` returned for this signal.
+        if let Some(action) = action {
+            unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
+        }
+    }
+}
+
 /// Reads one line from the terminal. Without `echo`, the terminal does not show what the person
 /// types.
 fn terminal_line(prompt: &str, echo: bool) -> Result<String, String> {
@@ -187,17 +270,24 @@ fn terminal_line(prompt: &str, echo: bool) -> Result<String, String> {
     // SAFETY: `termios` is plain data, and `tcgetattr` fills it for an open terminal.
     let mut saved: libc::termios = unsafe { std::mem::zeroed() };
     let is_terminal = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
-    if !echo && is_terminal {
-        let mut quiet = saved;
-        quiet.c_lflag &= !libc::ECHO;
-        quiet.c_lflag |= libc::ECHONL;
-        // SAFETY: `quiet` is a valid `termios` from `tcgetattr`.
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
-    }
+    let quiet = !echo && is_terminal;
+    let old = if quiet {
+        let old = catch_signals(fd, &saved);
+        let mut settings = saved;
+        settings.c_lflag &= !libc::ECHO;
+        settings.c_lflag |= libc::ECHONL;
+        // SAFETY: `settings` is a valid `termios` from `tcgetattr`.
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) };
+        Some(old)
+    } else {
+        None
+    };
     let read = read_line(&tty);
-    if !echo && is_terminal {
+    if let Some(old) = old {
         // SAFETY: `saved` is the terminal's own setting from `tcgetattr`.
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+        SAVED_TERMINAL.active.store(false, Ordering::Relaxed);
+        restore_signals(&old);
     }
     Ok(read.map_err(|e| format!("Cannot read the terminal: {e}"))?.unwrap_or_default())
 }
@@ -290,12 +380,12 @@ fn call_at(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> io:
 }
 
 fn error_of(answer: &Value) -> Failure {
-    Failure::Message(answer["error"].as_str().unwrap_or("The broker refused the request.").to_owned())
+    Failure::Message(shown(answer["error"].as_str().unwrap_or("The broker refused the request.")))
 }
 
 fn describe(answer: &Value) -> String {
     let account = match (answer["email"].as_str(), answer["server"].as_str()) {
-        (Some(email), Some(server)) => format!(" ({email} on {server})"),
+        (Some(email), Some(server)) => format!(" ({} on {})", shown(email), shown(server)),
         _ => String::new(),
     };
     match answer["state"].as_str() {
@@ -311,6 +401,28 @@ fn password_option(rest: &[String]) -> Result<Input, Failure> {
         [option] if option == "--password-stdin" => Ok(Input { from_stdin: true }),
         _ => Err(Failure::Usage),
     }
+}
+
+/// The server that a login or a registration goes to: the one on the command line, else the
+/// saved one, else Bitwarden's cloud.
+fn server_to_use(given: Option<&str>) -> String {
+    if let Some(server) = given {
+        return server.to_owned();
+    }
+    match call("GET", "/state", None) {
+        Ok((200, answer)) => answer["server"].as_str().unwrap_or(DEFAULT_SERVER).to_owned(),
+        _ => DEFAULT_SERVER.to_owned(),
+    }
+}
+
+/// The line that says where the login goes, before the first prompt for a secret.
+fn login_notice(server: &str) -> String {
+    format!("Log in to {}.", shown(server))
+}
+
+/// The line that says where the registration goes, before the first prompt for a secret.
+fn register_notice(server: &str) -> String {
+    format!("Register with {}.", shown(server))
 }
 
 /// `[SERVER-URL] [--email EMAIL] [--password-stdin]`, as `login` and `register` take them.
@@ -335,6 +447,8 @@ fn login(rest: &[String]) -> Outcome {
         Some(email) => email,
         None => input.line("Email address: ")?,
     };
+    let server = server_to_use(server.as_deref());
+    eprintln!("{}", login_notice(&server));
     let mut request =
         SecretBody(json!({ "server": server, "email": email })).with("password", input.secret("Master password: ")?);
     let mut registered = false;
@@ -342,17 +456,20 @@ fn login(rest: &[String]) -> Outcome {
         let (status, answer) = call("POST", "/login", Some(&*request))?;
         if status == 200 {
             println!("Logged in. {}", describe(&answer));
+            if answer["locked_during_login"] == true {
+                println!("A lock came during the login.");
+            }
             return Ok(());
         }
         if let Some(method) = answer["two_factor"].as_str() {
-            eprintln!("{}", answer["error"].as_str().unwrap_or_default());
+            eprintln!("{}", shown(answer["error"].as_str().unwrap_or_default()));
             request["two_factor_method"] = method.into();
             request["two_factor_code"] = input.line("Two-step login code: ")?.into();
         } else if answer["new_device_code"] == true && request.get("new_device_code").is_none() {
-            eprintln!("{}", answer["error"].as_str().unwrap_or_default());
+            eprintln!("{}", shown(answer["error"].as_str().unwrap_or_default()));
             request["new_device_code"] = input.line("Verification code from the email: ")?.into();
         } else if answer["register"] == true && !registered {
-            eprintln!("{}", answer["error"].as_str().unwrap_or_default());
+            eprintln!("{}", shown(answer["error"].as_str().unwrap_or_default()));
             register_device(&input, &request["server"], &request["email"])?;
             registered = true;
         } else {
@@ -387,6 +504,8 @@ fn register(rest: &[String]) -> Outcome {
         Some(email) => email,
         None => input.line("Email address: ")?,
     };
+    let server = server_to_use(server.as_deref());
+    eprintln!("{}", register_notice(&server));
     register_device(&input, &json!(server), &json!(email))?;
     println!("The server knows this broker now. Run 'agent-vault login'.");
     Ok(())
@@ -415,6 +534,40 @@ fn lock() -> Outcome {
     }
     println!("{}", describe(&answer));
     Ok(())
+}
+
+fn logout(rest: &[String]) -> Outcome {
+    let discard = match rest {
+        [] => false,
+        [option] if option == "--discard" => true,
+        _ => return Err(Failure::Usage),
+    };
+    let answer = call_ok("POST", "/logout", Some(&json!({ "discard": discard })))?;
+    let removed = answer["removed_devices"].as_u64().unwrap_or(0) as usize;
+    println!("{}", logout_message(removed, answer["server"].as_str()));
+    let discarded = answer["discarded"].as_u64().unwrap_or(0);
+    if discarded > 0 {
+        println!("Deleted {discarded} unsaved change(s).");
+    }
+    Ok(())
+}
+
+/// What `agent-vault logout` tells the person it did. A login without a URL goes to the
+/// default cloud, so another server is named after the command. The name is not in the command:
+/// a server that comes from the network can hold a quote or `;`.
+fn logout_message(removed: usize, server: Option<&str>) -> String {
+    let devices = match removed {
+        0 => "No device is paired.".to_owned(),
+        1 => "Removed 1 paired device.".to_owned(),
+        count => format!("Removed {count} paired devices."),
+    };
+    match server.filter(|server| !same_server(server, DEFAULT_SERVER)) {
+        Some(server) => format!(
+            "Logged out. {devices} Run 'agent-vault login' with the server URL to use the vault again. The server was: {}",
+            shown(server)
+        ),
+        None => format!("Logged out. {devices} Run 'agent-vault login' to use the vault again."),
+    }
 }
 
 fn status() -> Outcome {
@@ -455,6 +608,24 @@ fn shown(value: &str) -> String {
 
 fn text(value: &Value) -> String {
     shown(value.as_str().unwrap_or("-"))
+}
+
+/// A value that stays exact: each hidden or control character shows as its code, so the person
+/// can type the value again and the text cannot move the cursor.
+fn exact(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    for c in value.chars() {
+        if prompt::is_hidden(c) {
+            text.push_str(&format!("\\u{{{:04X}}}", c as u32));
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
+fn exact_text(value: &Value) -> String {
+    exact(value.as_str().unwrap_or("-"))
 }
 
 /// Prints rows in columns. The first row is the heading.
@@ -633,7 +804,8 @@ fn pending_show(id: &str, input: Input) -> Outcome {
         ("New TOTP key", "new_totp"),
         ("Created", "created"),
     ] {
-        println!("{:<14} {}", format!("{label}:"), text(&change[field]));
+        let value = if field == "old_password" { exact_text(&change[field]) } else { text(&change[field]) };
+        println!("{:<14} {}", format!("{label}:"), value);
     }
     Ok(())
 }

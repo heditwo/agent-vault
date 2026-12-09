@@ -34,6 +34,8 @@ const RESULT_SHOWN: u64 = 6;
 const END_KEPT: u64 = 60;
 /// How long APNs keeps a notice. The phone also refuses a notice that is older.
 const NOTICE_KEPT: u64 = 86400;
+/// A real phone sends one token for each Live Activity, and a token can change a few times.
+const MAX_ACTIVITIES: usize = 8;
 /// The relay takes at most 3000 base64 characters (2250 bytes). The rest of a notice, with the
 /// signature and the encryption, is less than 200 bytes.
 const MAX_NOTICE_BYTES: usize = 1800;
@@ -178,6 +180,9 @@ impl Push {
         if let Some(shown) = self.shown.lock().unwrap().get_mut(id) {
             shown.activities.retain(|(_, known)| *known != token);
             shown.activities.push((phone, token));
+            if shown.activities.len() > MAX_ACTIVITIES {
+                shown.activities.remove(0);
+            }
         }
     }
 

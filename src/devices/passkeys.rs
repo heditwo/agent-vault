@@ -15,6 +15,10 @@ use webauthn_rs::prelude::*;
 use crate::files;
 
 const CEREMONY_LIFETIME: Duration = Duration::from_secs(300);
+/// A person starts one ceremony at a time. The limit stops a paired device from filling the
+/// broker's memory with entries that the person never finishes.
+const MAX_CEREMONIES: usize = 32;
+const TOO_MANY_CEREMONIES: &str = "Too many ceremonies are open. Try again in some minutes.";
 /// All passkeys belong to one WebAuthn user: the owner of the vault.
 const OWNER: u128 = 0x6167_656e_742d_7661_756c_742d_6f77_6e65;
 
@@ -35,12 +39,15 @@ impl<State> Default for Ceremonies<State> {
 }
 
 impl<State> Ceremonies<State> {
-    fn start(&self, state: State, device: EndpointId, subject: String) -> String {
+    fn start(&self, state: State, device: EndpointId, subject: String) -> Result<String, String> {
         let id = files::random_id();
         let mut open = self.0.lock().unwrap();
         open.retain(|_, ceremony| ceremony.started.elapsed() < CEREMONY_LIFETIME);
+        if open.len() >= MAX_CEREMONIES {
+            return Err(TOO_MANY_CEREMONIES.into());
+        }
         open.insert(id.clone(), Ceremony { state, device, subject, started: Instant::now() });
-        id
+        Ok(id)
     }
 
     /// Ends the ceremony. Only the device that started it can finish it, and only in time.
@@ -87,7 +94,7 @@ impl Passkeys {
             .start_passkey_registration(Uuid::from_u128(OWNER), "agent-vault", "agent-vault approvals", Some(existing))
             .map_err(|e| e.to_string())?;
         let options = serde_json::to_value(options).map_err(|e| e.to_string())?;
-        Ok(Challenge { ceremony: self.registrations.start(state, device, name), options })
+        Ok(Challenge { ceremony: self.registrations.start(state, device, name)?, options })
     }
 
     /// Returns the device name from the start of the registration and the new passkey.
@@ -111,7 +118,7 @@ impl Passkeys {
         let (options, state) =
             self.webauthn.start_passkey_authentication(std::slice::from_ref(passkey)).map_err(|e| e.to_string())?;
         let options = serde_json::to_value(options).map_err(|e| e.to_string())?;
-        Ok(Challenge { ceremony: self.approvals.start(state, device, request), options })
+        Ok(Challenge { ceremony: self.approvals.start(state, device, request)?, options })
     }
 
     /// Returns the ID of the request that the signature approves.

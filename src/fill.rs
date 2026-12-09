@@ -54,10 +54,18 @@ const SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const SELF_CHECK_AGE: Duration = Duration::from_secs(10 * 60);
 /// browse writes its log after the call returns.
 const LOG_DELAY: Duration = Duration::from_millis(300);
+/// The deepest frame that the fill script searches for a mark, and that a field can be in. Each
+/// field that can be filled must also be found again by its mark and cleared.
+const MAX_FRAME_DEPTH: usize = 3;
 const MAX_REF: usize = 16;
-/// The result of a script starts with this, so other text that browse adds (the tab, page
-/// events) cannot be read as the result.
-const MARKER: &str = "AVFILL ";
+/// The result of a script starts with this and a random id, so a line of another call, or text
+/// from the page, cannot be read as the result.
+const MARKER_PREFIX: &str = "AVFILL-";
+
+/// A marker that is new for each call that runs a script.
+fn new_marker() -> String {
+    format!("{MARKER_PREFIX}{} ", files::random_id())
+}
 /// A part of a secret this long in a result removes the result. Shorter parts are too common.
 const SCRUB_WINDOW: usize = 8;
 /// Shorter secrets (a card code of 3 digits) match too much other text to be checked.
@@ -259,6 +267,7 @@ impl Target {
 }
 
 /// A website saved in an item, with its match type.
+#[derive(Clone)]
 pub struct Website {
     pub uri: String,
     pub match_type: Option<UriMatchType>,
@@ -266,9 +275,11 @@ pub struct Website {
 
 /// Which pages and frames can get the values.
 pub enum Rule {
-    /// A login: a website of the item must cover the top page, the frame of each field and each
-    /// frame between them.
-    Login(Vec<Website>),
+    /// A login, or a change of its password: the top page must be on the site of the request,
+    /// and a website of the item must cover it. The site of the request is also a website, with
+    /// the match type Host. The frame of each field, and each frame between it and the top page,
+    /// must be covered by a website of the item.
+    Login { site: Website, websites: Vec<Website> },
     /// A card: the top page must be the approved site. The fields can be in the frame of a
     /// payment provider in `PAYMENT_ORIGINS`.
     Card(Website),
@@ -322,22 +333,22 @@ fn is_payment_origin(origin: &str) -> bool {
 
 impl Rule {
     /// For the URL of the top page, or of a document in the top frame.
-    fn allows_top(&self, url: &str) -> bool {
+    pub(crate) fn allows_top(&self, url: &str) -> bool {
         match self {
-            Rule::Login(websites) => covers_url(websites, url),
+            Rule::Login { site, websites } => covers_url(websites, url) && covers_url(std::slice::from_ref(site), url),
             Rule::Card(website) | Rule::Identity(website) => covers_url(std::slice::from_ref(website), url),
         }
     }
 
     /// The rule needs the whole URL of the page, not only its origin.
     fn needs_url(&self) -> bool {
-        matches!(self, Rule::Login(websites) if websites.iter().any(has_url_match))
+        matches!(self, Rule::Login { websites, .. } if websites.iter().any(has_url_match))
     }
 
     /// For the frame of a field, or a frame around it.
     fn allows_frame(&self, top: &str, origin: &str) -> bool {
         match self {
-            Rule::Login(websites) => covers_origin(websites, origin),
+            Rule::Login { websites, .. } => covers_origin(websites, origin),
             Rule::Card(_) => web_site(origin).is_some() && (origin == top || is_payment_origin(origin)),
             Rule::Identity(_) => web_site(origin).is_some() && origin == top,
         }
@@ -489,7 +500,7 @@ impl Code {
             Code::NoMatchingOption => "The list has no option for the value. Select it yourself or tell the user.",
             Code::NoValue => "The vault item has no value for this field. Tell the user.",
             Code::OriginMismatch => {
-                "The field or the page is not on a site that the vault item is for. Do not try another way. Tell the user."
+                "The page or a field is not on the site of the URL that you sent, or not on a site that the vault item is for. If the tab is on another host, send the URL of the page that the tab shows and call again; the user sees that site in the prompt. If it fails again, stop and tell the user."
             }
             Code::PageChanged => "The page changed during the fill. Take a new snapshot and call again.",
             Code::TabNotFound => "Send the tab from your browse navigate or tabs result.",
@@ -503,7 +514,9 @@ impl Code {
             Code::BrowseUnsafe => {
                 "agent-vault found that browse writes script text to disk, so it does not fill. Tell the user to look at the agent-vault log."
             }
-            Code::FillFailed => "The fill did not complete. Take a new snapshot. Tell the user if it fails again.",
+            Code::FillFailed => {
+                "The fill did not complete, so a field can keep a value. Take a new snapshot. Tell the user if it fails again."
+            }
         }
     }
 
@@ -570,8 +583,17 @@ impl Failure {
         Failure { code, step, field, reference: Some(reference.to_owned()), filled: Vec::new() }
     }
 
+    fn hint(&self) -> &'static str {
+        match (self.code, self.filled.is_empty()) {
+            (Code::BrowseUnavailable, false) => {
+                "The fill stopped and a field can keep a value. Do not read it: tell the user. Then make sure that a browser is connected (browse status), and call again."
+            }
+            _ => self.code.hint(),
+        }
+    }
+
     pub fn body(&self) -> Value {
-        let mut body = json!({ "error": self.code.as_str(), "step": self.step.as_str(), "hint": self.code.hint() });
+        let mut body = json!({ "error": self.code.as_str(), "step": self.step.as_str(), "hint": self.hint() });
         if let Some(field) = self.field {
             body["field"] = field.as_str().into();
         }
@@ -712,7 +734,7 @@ const PROBE: &str = r#"(el) => {
   };
 }"#;
 
-fn check_script(tab: &Tab, refs: &[&str], submit: Option<&str>) -> String {
+fn check_script(tab: &Tab, refs: &[&str], submit: Option<&str>, marker: &str) -> String {
     format!(
         r#"{PRELUDE}
 const tabId = {tab};
@@ -733,13 +755,14 @@ try {{
   }} catch (e) {{}}
   for (const r of refs) out.fields.push(await probe(r));
   if (submit !== null) out.submit = await probe(submit);
-  return "{MARKER}" + JSON.stringify(out);
+  return {marker} + JSON.stringify(out);
 }} catch (e) {{
-  return "{MARKER}" + JSON.stringify({{ error: "fill_failed" }});
+  return {marker} + JSON.stringify({{ error: "fill_failed" }});
 }}"#,
         tab = js_literal(&tab.to_json()),
         refs = js_literal(&json!(refs)),
         submit = js_literal(&json!(submit)),
+        marker = js_literal(&json!(marker)),
     )
 }
 
@@ -781,6 +804,12 @@ const SET: &str = r#"(el, a) => {
     el.dispatchEvent(new win.Event("change", { bubbles: true }));
   };
   el.focus();
+  const stillFits = isSelect ? a.select : isArea ? a.textarea : isInput && a.types.includes(String(el.type).toLowerCase());
+  if (!stillFits) return a.password ? "not_a_password_field" : "not_a_text_field";
+  if (el.disabled || el.readOnly) return "field_disabled";
+  const focusRect = el.getBoundingClientRect();
+  const focusShown = typeof el.checkVisibility === "function" ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : true;
+  if (!focusShown || focusRect.width < 4 || focusRect.height < 4) return "field_hidden";
   if (isSelect) {
     const low = (s) => String(s).trim().toLowerCase();
     const wanted = a.options.map(low);
@@ -847,6 +876,7 @@ fn fill_script(
     mark: &str,
     planned: &[Planned],
     submit: Option<&str>,
+    marker: &str,
 ) -> String {
     format!(
         r#"{PRELUDE}
@@ -870,7 +900,7 @@ const marked = async () => {{
       const here = scope.locator(selector);
       const count = await here.count();
       for (let i = 0; i < count; i++) found.push(here.nth(i));
-      if (depth >= 3) return;
+      if (depth >= {MAX_FRAME_DEPTH}) return;
       for (const frame of await scope.locator("iframe, frame").all()) await search(frame.contentFrame(), depth + 1);
     }} catch (e) {{}}
   }};
@@ -878,29 +908,44 @@ const marked = async () => {{
   return found;
 }};
 const undo = async (clear) => {{
-  let left = 0;
+  let left = 0, found = 0;
   for (const loc of await marked()) {{
+    found++;
     try {{ await loc.evaluate({UNDO}, clear, opts); }} catch (e) {{ left++; }}
   }}
-  return left;
+  return {{ left, found }};
 }};
 const stop = async (error, step, index) => {{
   out.error = error;
   out.step = step;
   out.index = index;
-  if (out.filled.length > 0 && (await undo(true)) === 0) out.filled = [];
+  const cleared = await undo(true);
+  if (cleared.left === 0 && cleared.found >= out.filled.length) out.filled = [];
 }};
 try {{
   for (let i = 0; i < plan.length && !out.error; i++) {{
     const f = plan[i];
     if (topOrigin() !== top || !samePage()) {{ await stop("page_changed", "check", i); break; }}
-    let code;
+    let target;
     try {{
-      code = await ref(f.ref).evaluate({SET}, {{ value: f.value, allowed, pinned, mark, password: f.password, types: f.types, select: f.select, textarea: f.textarea, options: f.options, loose: f.loose }}, opts);
+      target = await ref(f.ref);
     }} catch (e) {{
+      await stop(classify(e), "fill", i);
+      break;
+    }}
+    let code;
+    let threw = false;
+    try {{
+      code = await target.evaluate({SET}, {{ value: f.value, allowed, pinned, mark, password: f.password, types: f.types, select: f.select, textarea: f.textarea, options: f.options, loose: f.loose }}, opts);
+    }} catch (e) {{
+      threw = true;
       code = classify(e);
     }}
-    if (code !== "filled") {{ await stop(code, code === "fill_failed" ? "verify" : "fill", i); break; }}
+    if (code !== "filled") {{
+      if (threw) out.filled.push(f.field);
+      await stop(code, code === "fill_failed" ? "verify" : "fill", i);
+      break;
+    }}
     out.filled.push(f.field);
   }}
   if (!out.error && topOrigin() !== top) await stop("page_changed", "verify", null);
@@ -925,13 +970,14 @@ try {{
 }} catch (e) {{
   try {{ await stop("fill_failed", "fill", null); }} catch (e2) {{}}
 }}
-return "{MARKER}" + JSON.stringify(out);"#,
+return {marker} + JSON.stringify(out);"#,
         plan = js_literal(&serde_json::to_value(planned).expect("JSON")),
         top = js_literal(&json!(top)),
         allowed = js_literal(&json!(allowed)),
         pinned = js_literal(&json!(pinned)),
         mark = js_literal(&json!(mark)),
         submit = js_literal(&json!(submit)),
+        marker = js_literal(&json!(marker)),
     )
 }
 
@@ -964,8 +1010,15 @@ fn value_holds_secret(value: &Value, secrets: &[&str]) -> bool {
 
 /// Reads the result of a script. A result that holds a secret is not read at all, and the text
 /// of an error from browse is only sorted into a code.
-fn script_result<T: serde::de::DeserializeOwned>(output: &Output, step: Step, secrets: &[&str]) -> Result<T, Failure> {
-    if text_holds_secret(&output.raw, secrets) || text_holds_secret(&output.text, secrets) {
+fn script_result<T: serde::de::DeserializeOwned>(
+    output: &Output,
+    step: Step,
+    secrets: &[&str],
+    marker: &str,
+) -> Result<T, Failure> {
+    let raw_holds = text_holds_secret(&output.raw, secrets)
+        || serde_json::from_str::<Value>(&output.raw).is_ok_and(|raw| value_holds_secret(&raw, secrets));
+    if raw_holds || text_holds_secret(&output.text, secrets) {
         return Err(Failure::new(Code::FillFailed, step));
     }
     if output.is_error {
@@ -974,7 +1027,7 @@ fn script_result<T: serde::de::DeserializeOwned>(output: &Output, step: Step, se
     output
         .text
         .lines()
-        .find_map(|line| line.trim_start().strip_prefix(MARKER))
+        .find_map(|line| line.trim_start().strip_prefix(marker))
         .and_then(|json| serde_json::from_str(json).ok())
         .ok_or_else(|| Failure::new(Code::FillFailed, step))
 }
@@ -990,6 +1043,15 @@ fn browse_error_code(text: &str) -> Code {
     }
 }
 
+/// Whether the check compares a value with the maxlength of its field. The check before the
+/// prompt does not: the page can read that limit, and then learn the length of a secret with no
+/// prompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Length {
+    Check,
+    Skip,
+}
+
 /// Checks the top page and each element against the rule. Returns the origins that the fill
 /// may use: the top page, the frames of the fields and the frames around them.
 fn check_fields(
@@ -997,6 +1059,7 @@ fn check_fields(
     rule: &Rule,
     checked: &CheckResult,
     values: Option<&Values>,
+    length: Length,
 ) -> Result<Vec<String>, Failure> {
     let fail = |code| Failure::new(code, Step::Check);
     match checked.read_only {
@@ -1017,7 +1080,10 @@ fn check_fields(
     let mut frames_of = |info: &FieldInfo| {
         let framed_without_chain = info.framed && info.ancestors.is_empty();
         let mut origins = std::iter::once(&info.origin).chain(&info.ancestors);
-        if framed_without_chain || !origins.clone().all(|origin| rule.allows_frame(top, origin)) {
+        if framed_without_chain
+            || info.ancestors.len() > MAX_FRAME_DEPTH
+            || !origins.clone().all(|origin| rule.allows_frame(top, origin))
+        {
             return false;
         }
         allowed.extend(origins.by_ref().cloned());
@@ -1045,8 +1111,9 @@ fn check_fields(
             let Some(value) = values.0.get(kind).filter(|value| !value.is_empty()) else {
                 return Err(fail(Code::NoValue));
             };
-            let length = fitted(*kind, value, info).encode_utf16().count();
-            if info.tag != "select" && info.maxlength > 0 && length > info.maxlength as usize {
+            let units = fitted(*kind, value, info).encode_utf16().count();
+            if length == Length::Check && info.tag != "select" && info.maxlength > 0 && units > info.maxlength as usize
+            {
                 return Err(fail(Code::ValueTooLong));
             }
         }
@@ -1180,6 +1247,20 @@ fn fill_outcome(result: FillResult, target: &Target) -> Result<(Vec<FieldKind>, 
     Err(failure)
 }
 
+/// The result of the fill script. When the script was sent but its outcome is not known, each
+/// planned field can keep a value: the script may have filled it, and no clear ran.
+fn fill_script_result(output: &Output, secrets: &[&str], target: &Target, marker: &str) -> Result<FillResult, Failure> {
+    script_result(output, Step::Fill, secrets, marker).map_err(|failure| match failure.code {
+        Code::FillFailed => uncertain(target, failure),
+        _ => failure,
+    })
+}
+
+/// A fill script that was sent, but whose result is not known.
+fn uncertain(target: &Target, failure: Failure) -> Failure {
+    Failure { filled: target.refs.keys().copied().collect(), ..failure }
+}
+
 /// Runs only the check, before the person approves, so that a wrong ref or a wrong page does not
 /// use an approval. With `values`, it also checks that each field gets a value and that the value
 /// fits. The values stay in the broker.
@@ -1191,7 +1272,7 @@ pub async fn precheck(
 ) -> Result<(), Failure> {
     let mut browse = start(program).await?;
     let checked = check(&mut browse, target).await?;
-    check_fields(target, rule, &checked, values)?;
+    check_fields(target, rule, &checked, values, Length::Skip)?;
     pinned_url(target, rule, &checked).map(|_| ())
 }
 
@@ -1199,11 +1280,12 @@ pub async fn precheck(
 pub async fn run(program: Option<&Path>, target: &Target, rule: &Rule, values: &Values) -> Result<Filled, Failure> {
     let mut browse = start(program).await?;
     let checked = check(&mut browse, target).await?;
-    let allowed = check_fields(target, rule, &checked, Some(values))?;
+    let allowed = check_fields(target, rule, &checked, Some(values), Length::Check)?;
     let pinned = pinned_url(target, rule, &checked)?;
     let infos = infos(&checked);
     let fitted: Vec<String> =
         target.refs.keys().zip(&infos).map(|(kind, info)| fitted(*kind, &values.0[kind], info)).collect();
+    let marker = new_marker();
     let script = fill_script(
         &checked.top,
         &allowed,
@@ -1211,12 +1293,14 @@ pub async fn run(program: Option<&Path>, target: &Target, rule: &Rule, values: &
         &files::random_id(),
         &plan(target, &infos, &fitted),
         target.submit.as_deref(),
+        &marker,
     );
-    let output = browse.execute(&target.tab, &script, FILL_TIMEOUT).await.map_err(|error| match error {
-        BrowseError::Timeout => Failure::new(Code::FillFailed, Step::Fill),
-        _ => Failure::new(Code::BrowseUnavailable, Step::Fill),
-    })?;
-    let (fields, submitted) = fill_outcome(script_result(&output, Step::Fill, &values.secrets())?, target)?;
+    let output = match browse.execute(&target.tab, &script, FILL_TIMEOUT).await {
+        Ok(output) => output,
+        Err(BrowseError::Timeout) => return Err(uncertain(target, Failure::new(Code::FillFailed, Step::Fill))),
+        Err(_) => return Err(uncertain(target, Failure::new(Code::BrowseUnavailable, Step::Fill))),
+    };
+    let (fields, submitted) = fill_outcome(fill_script_result(&output, &values.secrets(), target, &marker)?, target)?;
     Ok(Filled { fields, submitted, page: checked.top.clone() })
 }
 
@@ -1230,12 +1314,13 @@ async fn start(program: Option<&Path>) -> Result<Browse, Failure> {
 
 async fn check(browse: &mut Browse, target: &Target) -> Result<CheckResult, Failure> {
     let refs: Vec<&str> = target.refs.values().map(String::as_str).collect();
-    let script = check_script(&target.tab, &refs, target.submit.as_deref());
+    let marker = new_marker();
+    let script = check_script(&target.tab, &refs, target.submit.as_deref(), &marker);
     let output = browse.execute(&target.tab, &script, CHECK_TIMEOUT).await.map_err(|error| match error {
         BrowseError::Timeout => Failure::new(Code::FillFailed, Step::Check),
         _ => Failure::new(Code::BrowseUnavailable, Step::Check),
     })?;
-    script_result(&output, Step::Check, &[])
+    script_result(&output, Step::Check, &[], &marker)
 }
 
 /// The last self-check: the browse version, when, and if browse was safe.
@@ -1269,10 +1354,7 @@ async fn self_check(browse: &mut Browse) -> Result<(), Failure> {
         return Err(unavailable());
     }
     tokio::time::sleep(LOG_DELAY).await;
-    let found =
-        tokio::task::spawn_blocking(move || browse_dirs().iter().any(|dir| dir_holds(dir, canary.as_bytes(), 0)))
-            .await
-            .unwrap_or(true);
+    let found = tokio::task::spawn_blocking(move || dirs_hold(browse_dirs(), canary.as_bytes())).await.unwrap_or(true);
     if found {
         log::event(json!({
             "event": "browse_unsafe",
@@ -1299,25 +1381,66 @@ fn browse_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// True when a file in `dir` holds `needle`. Large files and deep trees are not read: browse
-/// keeps its logs small.
+/// True when a browse directory holds the canary. Without a browse directory the check cannot
+/// run, so it counts as unsafe.
+fn dirs_hold(dirs: Vec<PathBuf>, needle: &[u8]) -> bool {
+    dirs.is_empty() || dirs.iter().any(|dir| dir_holds(dir, needle, 0))
+}
+
+/// The end of a file that a log can grow past.
+const MAX_SCAN_FILE: u64 = 32 * 1024 * 1024;
+const MAX_SCAN_DEPTH: usize = 6;
+
+/// True when a file in `dir` holds `needle`. A log grows at its end, so a large file is read from
+/// its end. Deep trees are not read. A file or directory that cannot be read counts as found.
 fn dir_holds(dir: &Path, needle: &[u8], depth: usize) -> bool {
-    const MAX_DEPTH: usize = 6;
-    const MAX_FILE: u64 = 32 * 1024 * 1024;
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+    let mut entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
     };
-    entries.flatten().any(|entry| {
-        let Ok(kind) = entry.file_type() else { return false };
-        if kind.is_dir() {
-            depth < MAX_DEPTH && dir_holds(&entry.path(), needle, depth + 1)
-        } else if kind.is_file() {
-            entry.metadata().is_ok_and(|meta| meta.len() <= MAX_FILE)
-                && std::fs::read(entry.path()).is_ok_and(|bytes| bytes.windows(needle.len()).any(|part| part == needle))
+    entries.any(|entry| {
+        let Ok(entry) = entry else { return true };
+        let path = entry.path();
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+        };
+        if meta.is_dir() {
+            depth < MAX_SCAN_DEPTH && dir_holds(&path, needle, depth + 1)
+        } else if meta.is_file() {
+            file_holds(&path, needle)
         } else {
             false
         }
     })
+}
+
+/// True when the end of a file holds `needle`. A file that cannot be read counts as found.
+fn file_holds(path: &Path, needle: &[u8]) -> bool {
+    file_holds_up_to(path, needle, MAX_SCAN_FILE)
+}
+
+/// True when the last `limit` bytes of a file hold `needle`. A log can grow without an end
+/// while it is read, so the read has a limit.
+fn file_holds_up_to(path: &Path, needle: &[u8], limit: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    let length = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    let from_end = -(length.min(limit) as i64);
+    if file.seek(SeekFrom::End(from_end)).is_err() {
+        return true;
+    }
+    let mut bytes = Vec::new();
+    if file.take(limit).read_to_end(&mut bytes).is_err() {
+        return true;
+    }
+    bytes.windows(needle.len()).any(|part| part == needle)
 }
 
 /// The last check before a result goes to the agent: a result that holds a secret becomes a
@@ -1361,12 +1484,21 @@ mod tests {
 
     const NASTY: &str = "a\"b\\c</script>§BT§§D§{x}\n\u{2028}\u{2029}\r\t; \"; alert(1); \"";
 
+    /// A fixed marker for the scripts in these tests.
+    const TEST_MARKER: &str = "AVFILL-test ";
+
     fn website(uri: &str, match_type: Option<UriMatchType>) -> Website {
         Website { uri: uri.to_owned(), match_type }
     }
 
+    /// The site of a request for a saved website: its scheme and host, with the match type Host.
+    fn site_of(uri: &str) -> Website {
+        let uri = Site::parse(uri).map(|site| site.target()).unwrap_or_else(|| uri.to_owned());
+        Website { uri, match_type: Some(UriMatchType::Host) }
+    }
+
     fn login_rule_for(uri: &str, match_type: Option<UriMatchType>) -> Rule {
-        Rule::Login(vec![website(uri, match_type)])
+        Rule::Login { site: site_of(uri), websites: vec![website(uri, match_type)] }
     }
 
     fn login_rule() -> Rule {
@@ -1433,7 +1565,7 @@ mod tests {
     }
 
     fn check_one(kind: FieldKind, field: Probed, values: Option<&Values>) -> Result<Vec<String>, Failure> {
-        check_fields(&target(&[(kind, "e1")]), &login_rule(), &checked(vec![field]), values)
+        check_fields(&target(&[(kind, "e1")]), &login_rule(), &checked(vec![field]), values, Length::Check)
     }
 
     fn check_code(kind: FieldKind, field: FieldInfo, values: Option<&Values>) -> Code {
@@ -1443,7 +1575,7 @@ mod tests {
     fn check_submit(button: Probed) -> Result<Vec<String>, Failure> {
         let target = Target { submit: Some("b1".to_owned()), ..target(&[(FieldKind::Username, "e1")]) };
         let result = CheckResult { submit: Some(button), ..checked(vec![probed(text_input())]) };
-        check_fields(&target, &login_rule(), &result, None)
+        check_fields(&target, &login_rule(), &result, None, Length::Check)
     }
 
     fn output(is_error: bool, text: &str) -> Output {
@@ -1451,7 +1583,8 @@ mod tests {
     }
 
     fn failure_code(text: &str) -> Failure {
-        script_result::<Value>(&output(true, text), Step::Check, &[]).expect_err("browse reported an error")
+        script_result::<Value>(&output(true, text), Step::Check, &[], TEST_MARKER)
+            .expect_err("browse reported an error")
     }
 
     fn planned<'a>(field: FieldKind, reference: &'a str, value: &'a str) -> Planned<'a> {
@@ -1473,7 +1606,9 @@ mod tests {
     }
 
     fn temp_path(name: &str, extension: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("agent-vault-{name}-{}.{extension}", std::process::id()))
+        let dir = PathBuf::from("target/unit");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("agent-vault-{name}-{}.{extension}", std::process::id()))
     }
 
     fn assert_valid_javascript(name: &str, script: &str) {
@@ -1706,18 +1841,18 @@ mod tests {
             assert!(!script.contains(['\u{2028}', '\u{2029}']), "the script holds a raw line separator");
         }
 
-        fn assert_never_throws(script: &str) {
+        fn assert_never_throws(script: &str, marker: &str) {
             assert!(script.lines().any(|line| line == "try {"), "no top-level try");
             let (_, after_catch) = script.rsplit_once("} catch (e) {").expect("a top-level catch");
             assert!(
-                after_catch.contains(&format!(r#"return "{MARKER}" + JSON.stringify("#)),
+                after_catch.contains(&format!("return {} + JSON.stringify(", encoded(marker))),
                 "the catch path has no result"
             );
         }
 
         fn fill_plan_script(top: &str, allowed: &[&str], plan: &[Planned], submit: Option<&str>) -> String {
             let allowed: Vec<String> = allowed.iter().map(|origin| (*origin).to_owned()).collect();
-            fill_script(top, &allowed, None, "mark1", plan, submit)
+            fill_script(top, &allowed, None, "mark1", plan, submit, TEST_MARKER)
         }
 
         #[test]
@@ -1754,7 +1889,7 @@ mod tests {
         fn the_fill_script_escapes_the_top_origin_the_allowed_origins_the_mark_and_the_submit_ref() {
             let plan = [planned(FieldKind::Password, "e1", "pw")];
             let allowed = [NASTY.to_owned()];
-            let script = fill_script(NASTY, &allowed, Some(NASTY), NASTY, &plan, Some(NASTY));
+            let script = fill_script(NASTY, &allowed, Some(NASTY), NASTY, &plan, Some(NASTY), TEST_MARKER);
             assert_encoded_safely(&script, NASTY);
             assert_eq!(script.matches(&encoded(NASTY)).count(), 5);
         }
@@ -1776,7 +1911,7 @@ mod tests {
 
         #[test]
         fn the_check_script_holds_only_the_tab_and_the_refs() {
-            let script = check_script(&Tab::Id(7), &["e1", "f2"], Some("b3"));
+            let script = check_script(&Tab::Id(7), &["e1", "f2"], Some("b3"), TEST_MARKER);
             assert!(script.contains("const tabId = 7;"));
             assert!(script.contains(r#"const refs = ["e1","f2"];"#));
             assert!(script.contains(r#"const submit = "b3";"#));
@@ -1785,12 +1920,12 @@ mod tests {
 
         #[test]
         fn the_check_script_has_no_submit_without_a_ref() {
-            assert!(check_script(&Tab::Id(7), &["e1"], None).contains("const submit = null;"));
+            assert!(check_script(&Tab::Id(7), &["e1"], None, TEST_MARKER).contains("const submit = null;"));
         }
 
         #[test]
         fn the_check_script_escapes_the_tab_the_refs_and_the_submit_ref() {
-            let script = check_script(&Tab::Name(NASTY.to_owned()), &[NASTY], Some(NASTY));
+            let script = check_script(&Tab::Name(NASTY.to_owned()), &[NASTY], Some(NASTY), TEST_MARKER);
             assert_encoded_safely(&script, NASTY);
             assert_eq!(script.matches(&encoded(NASTY)).count(), 3);
         }
@@ -1798,18 +1933,21 @@ mod tests {
         #[test]
         fn both_scripts_catch_every_error_and_return_the_marker() {
             let plan = [planned(FieldKind::Password, "e1", "pw")];
-            let end = format!(r#"return "{MARKER}" + JSON.stringify("#);
-            let check = check_script(&Tab::Id(1), &["e1"], None);
+            let end = format!("return {} + JSON.stringify(", encoded(TEST_MARKER));
+            let check = check_script(&Tab::Id(1), &["e1"], None, TEST_MARKER);
             let fill = fill_plan_script("https://github.com", &[], &plan, None);
-            assert_never_throws(&check);
-            assert_never_throws(&fill);
+            assert_never_throws(&check, TEST_MARKER);
+            assert_never_throws(&fill, TEST_MARKER);
             assert!(check.trim_end().ends_with("}") && fill.trim_end().ends_with("JSON.stringify(out);"));
             assert!(fill.contains(&end));
         }
 
         #[test]
         fn the_check_script_is_valid_javascript() {
-            assert_valid_javascript("check", &check_script(&Tab::Name(NASTY.to_owned()), &["e1", NASTY], Some(NASTY)));
+            assert_valid_javascript(
+                "check",
+                &check_script(&Tab::Name(NASTY.to_owned()), &["e1", NASTY], Some(NASTY), TEST_MARKER),
+            );
         }
 
         #[test]
@@ -1830,12 +1968,12 @@ mod tests {
         "#;
 
         fn parse_check(text: Option<String>) -> Option<CheckResult> {
-            Some(script_result(&output(false, &text?), Step::Check, &[]).expect("a check result"))
+            Some(script_result(&output(false, &text?), Step::Check, &[], TEST_MARKER).expect("a check result"))
         }
 
         #[test]
         fn the_check_script_returns_a_result_when_every_call_throws() {
-            let script = check_script(&Tab::Id(1), &["e1"], Some("b1"));
+            let script = check_script(&Tab::Id(1), &["e1"], Some("b1"), TEST_MARKER);
             let Some(result) = parse_check(run_in_node("check-throws", &script, NO_PAGE)) else { return };
             assert_eq!(result.top, "");
             assert_eq!(result.read_only, None);
@@ -1852,7 +1990,7 @@ mod tests {
                 const ref = (r) => ({ evaluate: async () => { throw new Error(messages[r]); } });
                 const browse = { tabs: async () => ({ tabs: [] }) };
             "#;
-            let script = check_script(&Tab::Id(1), &["e1", "e2", "e3", "e4", "e5", "e6"], None);
+            let script = check_script(&Tab::Id(1), &["e1", "e2", "e3", "e4", "e5", "e6"], None, TEST_MARKER);
             let Some(result) = parse_check(run_in_node("check-codes", &script, setup)) else { return };
             let codes: Vec<&str> = result
                 .fields
@@ -1874,20 +2012,28 @@ mod tests {
                 const ref = () => ({ evaluate: async () => ({}) });
                 const browse = { tabs: async () => ({ tabs: [{ tab: 2, readOnly: true }, { tab: 1, readOnly: false }] }) };
             "#;
-            let script = check_script(&Tab::Id(1), &[], None);
+            let script = check_script(&Tab::Id(1), &[], None, TEST_MARKER);
             let Some(own) = parse_check(run_in_node("check-tab", &script, setup)) else { return };
             assert_eq!(own.read_only, Some(false));
-            let script = check_script(&Tab::Id(3), &[], None);
+            let script = check_script(&Tab::Id(3), &[], None, TEST_MARKER);
             let Some(other) = parse_check(run_in_node("check-tab-other", &script, setup)) else { return };
             assert_eq!(other.read_only, None);
         }
 
         const FILL_PAGE: &str = r#"
-            const page = { url: () => "https://github.com/login", locator: () => ({ count: async () => 0, all: async () => [] }) };
-            const ref = (r) => ({
-              evaluate: async (fn) => results[r] ?? (String(fn).includes("not_a_button") ? "ok" : "filled"),
-              click: async () => { if (results.click) throw new Error("click failed"); },
-            });
+            const page = {
+              url: () => "https://github.com/login",
+              locator: (selector) => String(selector).startsWith("[data-agent-vault")
+                ? { count: async () => 2, nth: () => ({ evaluate: async () => true }), all: async () => [] }
+                : { count: async () => 0, all: async () => [] },
+            };
+            const ref = (r) => {
+              if ((results.missing || []).includes(r)) throw new Error("Unknown snapshot ref " + r);
+              return {
+                evaluate: async (fn) => results[r] ?? (String(fn).includes("not_a_button") ? "ok" : "filled"),
+                click: async () => { if (results.click) throw new Error("click failed"); },
+              };
+            };
             const browse = {};
         "#;
 
@@ -1896,7 +2042,7 @@ mod tests {
             let script = fill_plan_script("https://github.com", &["https://github.com"], &plan, submit);
             let setup = format!("const results = {results};\n{FILL_PAGE}\n{page}");
             let text = run_in_node(name, &script, &setup)?;
-            Some(script_result(&output(false, &text), Step::Fill, &[]).expect("a fill result"))
+            Some(script_result(&output(false, &text), Step::Fill, &[], TEST_MARKER).expect("a fill result"))
         }
 
         #[test]
@@ -1957,10 +2103,15 @@ mod tests {
         fn the_fill_script_returns_a_result_when_every_call_throws() {
             let plan = [planned(FieldKind::Password, "e1", "pw-123456")];
             let script = fill_plan_script("https://github.com", &["https://github.com"], &plan, Some("b1"));
-            let setup =
-                NO_PAGE.replace(r#"url() { throw new Error("no page"); }"#, r#"url: () => "https://github.com/login""#);
-            let Some(text) = run_in_node("fill-throws", &script, &setup) else { return };
-            let result: FillResult = script_result(&output(false, &text), Step::Fill, &[]).expect("a fill result");
+            // The ref is found, so the value may be in the field before the task throws.
+            let setup = r#"
+                const page = { url: () => "https://github.com/login", locator() { throw new Error("no page"); } };
+                const ref = () => ({ evaluate: async () => { throw new Error("text with a secret"); } });
+                const browse = { tabs() { throw new Error("no tabs"); } };
+            "#;
+            let Some(text) = run_in_node("fill-throws", &script, setup) else { return };
+            let result: FillResult =
+                script_result(&output(false, &text), Step::Fill, &[], TEST_MARKER).expect("a fill result");
             assert_eq!(
                 (result.error.as_deref(), result.step.as_deref(), result.index),
                 (Some("fill_failed"), Some("verify"), Some(0))
@@ -1999,34 +2150,46 @@ mod tests {
 
         #[test]
         fn an_error_output_fails_even_when_it_holds_a_result_line() {
-            let failure = failure_code("AVFILL {\"filled\":[]}");
+            let failure = failure_code(&format!("{TEST_MARKER}{{\"filled\":[]}}"));
             assert_eq!(failure.code, Code::FillFailed);
         }
 
         #[test]
         fn a_result_without_the_marker_line_fails() {
-            let result = script_result::<FillResult>(&output(false, "{\"filled\":[]}\nconsole: hi"), Step::Fill, &[]);
+            let result = script_result::<FillResult>(
+                &output(false, "{\"filled\":[]}\nconsole: hi"),
+                Step::Fill,
+                &[],
+                TEST_MARKER,
+            );
             assert_eq!(result.expect_err("no marker"), Failure::new(Code::FillFailed, Step::Fill));
         }
 
         #[test]
         fn a_result_with_bad_json_fails() {
-            let result = script_result::<FillResult>(&output(false, "AVFILL {nope"), Step::Fill, &[]);
+            let result = script_result::<FillResult>(
+                &output(false, &format!("{TEST_MARKER}{{nope")),
+                Step::Fill,
+                &[],
+                TEST_MARKER,
+            );
             assert_eq!(result.expect_err("bad JSON").code, Code::FillFailed);
         }
 
         #[test]
         fn reads_the_result_after_other_lines() {
-            let text = "tab: 12\nconsole.log: hello\n  AVFILL {\"filled\":[\"username\"],\"error\":null}\n";
-            let result = script_result::<FillResult>(&output(false, text), Step::Fill, &[]).expect("a result");
+            let text =
+                format!("tab: 12\nconsole.log: hello\n  {TEST_MARKER}{{\"filled\":[\"username\"],\"error\":null}}\n");
+            let result =
+                script_result::<FillResult>(&output(false, &text), Step::Fill, &[], TEST_MARKER).expect("a result");
             assert_eq!(result.filled, vec![FieldKind::Username]);
             assert_eq!((result.error, result.submitted), (None, false));
         }
 
         #[test]
         fn a_text_that_holds_a_secret_is_not_read() {
-            let text = "AVFILL {\"filled\":[],\"note\":\"my-secret-pw\"}";
-            let result = script_result::<FillResult>(&output(false, text), Step::Fill, &["my-secret-pw"]);
+            let text = format!("{TEST_MARKER}{{\"filled\":[],\"note\":\"my-secret-pw\"}}");
+            let result = script_result::<FillResult>(&output(false, &text), Step::Fill, &["my-secret-pw"], TEST_MARKER);
             assert_eq!(result.expect_err("scrubbed"), Failure::new(Code::FillFailed, Step::Fill));
         }
 
@@ -2034,28 +2197,32 @@ mod tests {
         fn a_raw_result_that_holds_a_secret_is_not_read() {
             let output = Output {
                 is_error: false,
-                text: "AVFILL {\"filled\":[]}".to_owned(),
+                text: format!("{TEST_MARKER}{{\"filled\":[]}}"),
                 raw: "log: my-secret-pw".to_owned(),
             };
-            let result = script_result::<FillResult>(&output, Step::Verify, &["my-secret-pw"]);
+            let result = script_result::<FillResult>(&output, Step::Verify, &["my-secret-pw"], TEST_MARKER);
             assert_eq!(result.expect_err("scrubbed"), Failure::new(Code::FillFailed, Step::Verify));
         }
 
         #[test]
         fn the_scrub_runs_before_the_error_classification() {
             let tab_error = "No tab has the id x my-secret-pw";
-            let result = script_result::<Value>(&output(true, tab_error), Step::Check, &["my-secret-pw"]);
+            let result = script_result::<Value>(&output(true, tab_error), Step::Check, &["my-secret-pw"], TEST_MARKER);
             assert_eq!(result.expect_err("scrubbed").code, Code::FillFailed);
             let raw_only =
                 Output { is_error: true, text: "No browser is connected".to_owned(), raw: "my-secret-pw".to_owned() };
-            let result = script_result::<Value>(&raw_only, Step::Check, &["my-secret-pw"]);
+            let result = script_result::<Value>(&raw_only, Step::Check, &["my-secret-pw"], TEST_MARKER);
             assert_eq!(result.expect_err("scrubbed").code, Code::FillFailed);
         }
 
         #[test]
         fn a_clean_error_is_still_classified_when_there_are_secrets() {
-            let result =
-                script_result::<Value>(&output(true, "No browser is connected"), Step::Check, &["my-secret-pw"]);
+            let result = script_result::<Value>(
+                &output(true, "No browser is connected"),
+                Step::Check,
+                &["my-secret-pw"],
+                TEST_MARKER,
+            );
             assert_eq!(result.expect_err("failed").code, Code::BrowseUnavailable);
         }
 
@@ -2358,15 +2525,19 @@ mod tests {
 
         #[test]
         fn a_login_rule_covers_a_frame_with_any_of_its_websites() {
-            let rule = Rule::Login(vec![website("example.com", None), website("github.com", None)]);
+            let rule = Rule::Login {
+                site: site_of("github.com"),
+                websites: vec![website("example.com", None), website("github.com", None)],
+            };
             assert!(allows(&rule, "https://github.com"));
-            assert!(!allows(&Rule::Login(vec![]), "https://github.com"));
+            let none = Rule::Login { site: site_of("github.com"), websites: vec![] };
+            assert!(!allows(&none, "https://github.com"));
         }
 
         #[test]
-        fn a_login_rule_checks_the_top_page_by_the_same_websites() {
+        fn a_login_rule_checks_the_top_page_by_the_site_and_the_websites() {
             assert!(login_rule().allows_top("https://github.com"));
-            assert!(login_rule().allows_top("https://gist.github.com"));
+            assert!(!login_rule().allows_top("https://gist.github.com"));
             assert!(!login_rule().allows_top("https://github.com.evil.com"));
         }
 
@@ -2466,21 +2637,24 @@ mod tests {
         #[test]
         fn a_tab_that_is_read_only_is_refused() {
             let result = CheckResult { read_only: Some(true), ..checked(vec![probed(text_input())]) };
-            let failure = check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &result, None);
+            let failure =
+                check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &result, None, Length::Check);
             assert_eq!(failure.expect_err("failed"), Failure::new(Code::TabReadOnly, Step::Check));
         }
 
         #[test]
         fn a_tab_that_browse_does_not_list_is_not_found() {
             let result = CheckResult { read_only: None, ..checked(vec![probed(text_input())]) };
-            let failure = check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &result, None);
+            let failure =
+                check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &result, None, Length::Check);
             assert_eq!(failure.expect_err("failed"), Failure::new(Code::TabNotFound, Step::Check));
         }
 
         #[test]
         fn a_top_page_that_is_not_allowed_is_refused_without_naming_a_field() {
             let result = CheckResult { top: "https://evil.example".to_owned(), ..checked(vec![probed(text_input())]) };
-            let failure = check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &result, None);
+            let failure =
+                check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &result, None, Length::Check);
             assert_eq!(failure.expect_err("failed"), Failure::new(Code::OriginMismatch, Step::Check));
         }
 
@@ -2550,7 +2724,7 @@ mod tests {
         fn a_failure_names_the_field_and_its_ref() {
             let refs = [(FieldKind::Username, "e1"), (FieldKind::Password, "e2")];
             let fields = vec![probed(text_input()), probed(text_input())];
-            let failure = check_fields(&target(&refs), &login_rule(), &checked(fields), None)
+            let failure = check_fields(&target(&refs), &login_rule(), &checked(fields), None, Length::Check)
                 .expect_err("the password is in a text input");
             assert_eq!(failure, Failure::at(Code::NotAPasswordField, Step::Check, Some(FieldKind::Password), "e2"));
         }
@@ -2558,7 +2732,8 @@ mod tests {
         #[test]
         fn a_result_with_another_field_count_fails() {
             let refs = [(FieldKind::Username, "e1"), (FieldKind::Password, "e2")];
-            let failure = check_fields(&target(&refs), &login_rule(), &checked(vec![]), None).expect_err("failed");
+            let failure =
+                check_fields(&target(&refs), &login_rule(), &checked(vec![]), None, Length::Check).expect_err("failed");
             assert_eq!(failure, Failure::new(Code::FillFailed, Step::Check));
         }
 
@@ -2602,7 +2777,7 @@ mod tests {
                 probed(in_frame(stripe, &[shop])),
             ];
             let result = CheckResult { top: shop.to_owned(), ..checked(fields) };
-            let allowed = check_fields(&target(&refs), &card_rule(), &result, None).expect("allowed");
+            let allowed = check_fields(&target(&refs), &card_rule(), &result, None, Length::Check).expect("allowed");
             assert_eq!(allowed, [stripe, shop]);
         }
 
@@ -2611,7 +2786,8 @@ mod tests {
             let shop = "https://shop.example";
             let result =
                 CheckResult { top: shop.to_owned(), ..checked(vec![probed(in_frame("https://ads.example", &[shop]))]) };
-            let failure = check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None);
+            let failure =
+                check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None, Length::Check);
             assert_eq!(failure.expect_err("failed").code, Code::OriginMismatch);
         }
 
@@ -2620,14 +2796,16 @@ mod tests {
             let shop = "https://shop.example";
             let nested = in_frame("https://js.stripe.com", &["https://ads.example", shop]);
             let result = CheckResult { top: shop.to_owned(), ..checked(vec![probed(nested)]) };
-            let failure = check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None);
+            let failure =
+                check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None, Length::Check);
             assert_eq!(failure.expect_err("failed").code, Code::OriginMismatch);
         }
 
         #[test]
         fn a_card_on_another_top_page_is_refused() {
             let result = CheckResult { top: "https://other.example".to_owned(), ..checked(vec![probed(text_input())]) };
-            let failure = check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None);
+            let failure =
+                check_fields(&target(&[(FieldKind::Number, "e1")]), &card_rule(), &result, None, Length::Check);
             assert_eq!(failure.expect_err("failed"), Failure::new(Code::OriginMismatch, Step::Check));
         }
 
@@ -2635,11 +2813,13 @@ mod tests {
         fn a_submit_ref_needs_a_probe_and_a_probe_needs_a_submit_ref() {
             let with_ref = Target { submit: Some("b1".to_owned()), ..target(&[(FieldKind::Username, "e1")]) };
             let without_probe = checked(vec![probed(text_input())]);
-            let failure = check_fields(&with_ref, &login_rule(), &without_probe, None).expect_err("failed");
+            let failure =
+                check_fields(&with_ref, &login_rule(), &without_probe, None, Length::Check).expect_err("failed");
             assert_eq!(failure, Failure::new(Code::FillFailed, Step::Check));
             let with_probe =
                 CheckResult { submit: Some(probed(info("button", ""))), ..checked(vec![probed(text_input())]) };
-            let failure = check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &with_probe, None);
+            let failure =
+                check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &with_probe, None, Length::Check);
             assert_eq!(failure.expect_err("failed"), Failure::new(Code::FillFailed, Step::Check));
         }
 
@@ -2691,7 +2871,7 @@ mod tests {
             let button =
                 FieldInfo { tag: "button".to_owned(), ..in_frame("https://gist.github.com", &["https://github.com"]) };
             let result = CheckResult { submit: Some(probed(button)), ..checked(vec![probed(text_input())]) };
-            let allowed = check_fields(&target, &login_rule(), &result, None).expect("allowed");
+            let allowed = check_fields(&target, &login_rule(), &result, None, Length::Check).expect("allowed");
             assert_eq!(allowed, ["https://gist.github.com", "https://github.com"]);
         }
 
@@ -3140,6 +3320,7 @@ mod tests {
                     &identity_rule(),
                     &checked(vec![probed(text_input())]),
                     None,
+                    Length::Check,
                 );
                 assert_eq!(result.expect("allowed"), ["https://github.com"]);
             }
@@ -3152,6 +3333,7 @@ mod tests {
                     &identity_rule(),
                     &checked(vec![probed(field)]),
                     None,
+                    Length::Check,
                 );
                 assert_eq!(result.expect("allowed"), ["https://github.com"]);
             }
@@ -3165,6 +3347,7 @@ mod tests {
                         &identity_rule(),
                         &checked(vec![probed(field)]),
                         None,
+                        Length::Check,
                     );
                     let failure = result.expect_err(origin);
                     assert_eq!(failure, Failure::at(Code::OriginMismatch, Step::Check, Some(FieldKind::City), "e1"));
@@ -3179,6 +3362,7 @@ mod tests {
                     &identity_rule(),
                     &checked(vec![probed(field)]),
                     None,
+                    Length::Check,
                 );
                 assert_eq!(result.expect_err("failed").code, Code::OriginMismatch);
             }
@@ -3187,7 +3371,8 @@ mod tests {
             fn check_refuses_another_top_page_without_naming_a_field() {
                 let result =
                     CheckResult { top: "https://other.example".to_owned(), ..checked(vec![probed(text_input())]) };
-                let failure = check_fields(&target(&[(FieldKind::City, "e1")]), &identity_rule(), &result, None);
+                let failure =
+                    check_fields(&target(&[(FieldKind::City, "e1")]), &identity_rule(), &result, None, Length::Check);
                 assert_eq!(failure.expect_err("failed"), Failure::new(Code::OriginMismatch, Step::Check));
             }
 
@@ -3195,15 +3380,20 @@ mod tests {
             fn check_accepts_a_state_list_and_a_textarea_address() {
                 let refs = [(FieldKind::Address1, "e1"), (FieldKind::State, "e2")];
                 let fields = vec![probed(info("textarea", "")), probed(info("select", ""))];
-                let result = check_fields(&target(&refs), &identity_rule(), &checked(fields), None);
+                let result = check_fields(&target(&refs), &identity_rule(), &checked(fields), None, Length::Check);
                 assert!(result.is_ok());
             }
 
             #[test]
             fn check_refuses_a_state_in_a_textarea() {
                 let fields = vec![probed(info("textarea", ""))];
-                let result =
-                    check_fields(&target(&[(FieldKind::State, "e1")]), &identity_rule(), &checked(fields), None);
+                let result = check_fields(
+                    &target(&[(FieldKind::State, "e1")]),
+                    &identity_rule(),
+                    &checked(fields),
+                    None,
+                    Length::Check,
+                );
                 assert_eq!(result.expect_err("failed").code, Code::NotATextField);
             }
         }
@@ -3379,7 +3569,15 @@ mod tests {
             use super::*;
 
             fn plan_script(plan: &[Planned]) -> String {
-                fill_script("https://github.com", &["https://github.com".to_owned()], None, "mark1", plan, None)
+                fill_script(
+                    "https://github.com",
+                    &["https://github.com".to_owned()],
+                    None,
+                    "mark1",
+                    plan,
+                    None,
+                    TEST_MARKER,
+                )
             }
 
             #[test]
@@ -3479,7 +3677,7 @@ mod tests {
                 let script = plan_script(plan);
                 let setup = format!("{DOM}\nconst els = {{ {elements} }};");
                 let text = run_in_node(name, &script, &setup)?;
-                let result = script_result(&output(false, &text), Step::Fill, &[]).expect("a fill result");
+                let result = script_result(&output(false, &text), Step::Fill, &[], TEST_MARKER).expect("a fill result");
                 let state = text.lines().find_map(|line| line.strip_prefix("STATE ")).expect("the state");
                 Some((result, serde_json::from_str(state).unwrap()))
             }
@@ -3673,7 +3871,7 @@ mod tests {
 
         impl Tree {
             fn new(name: &str) -> Tree {
-                let root = std::env::temp_dir().join(format!("agent-vault-tree-{name}-{}", std::process::id()));
+                let root = std::env::current_dir().unwrap().join("target/unit").join(format!("fill_tree_{name}"));
                 let _ = fs::remove_dir_all(&root);
                 fs::create_dir_all(&root).unwrap();
                 Tree(root)
@@ -3724,13 +3922,19 @@ mod tests {
         }
 
         #[test]
-        fn skips_a_file_that_is_larger_than_the_limit() {
+        fn reads_the_end_of_a_file_that_is_larger_than_the_limit() {
+            use std::io::{Seek, SeekFrom, Write};
             let tree = Tree::new("large");
-            let path = tree.file("big.log", b"needle");
-            File::options().write(true).open(&path).unwrap().set_len(33 * 1024 * 1024).unwrap();
-            assert!(!dir_holds(&tree.0, b"needle", 0));
-            tree.file("small.log", b"needle");
+            let path = tree.file("big.log", b"");
+            let mut file = File::options().write(true).open(&path).unwrap();
+            file.set_len(33 * 1024 * 1024).unwrap();
+            file.seek(SeekFrom::End(-6)).unwrap();
+            file.write_all(b"needle").unwrap();
             assert!(dir_holds(&tree.0, b"needle", 0));
+            let early = Tree::new("large-early");
+            let path = early.file("big.log", b"needle");
+            File::options().write(true).open(&path).unwrap().set_len(33 * 1024 * 1024).unwrap();
+            assert!(!dir_holds(&early.0, b"needle", 0));
         }
     }
     mod whole_url {
@@ -3752,7 +3956,7 @@ mod tests {
         fn a_top_page_on_another_path_is_refused_before_any_field() {
             let target = target(&[(FieldKind::Username, "e1")]);
             let checked = result("https://github.com/settings", vec![top_field("https://github.com/settings")]);
-            let failure = check_fields(&target, &exact(), &checked, None).unwrap_err();
+            let failure = check_fields(&target, &exact(), &checked, None, Length::Check).unwrap_err();
             assert_eq!((failure.code, failure.field), (Code::OriginMismatch, None));
         }
 
@@ -3760,7 +3964,10 @@ mod tests {
         fn a_top_url_of_another_origin_than_the_top_is_refused() {
             let target = target(&[(FieldKind::Username, "e1")]);
             let checked = result("https://evil.example/login", vec![top_field("https://github.com/login")]);
-            assert_eq!(check_fields(&target, &login_rule(), &checked, None).unwrap_err().code, Code::OriginMismatch);
+            assert_eq!(
+                check_fields(&target, &login_rule(), &checked, None, Length::Check).unwrap_err().code,
+                Code::OriginMismatch
+            );
         }
 
         #[test]
@@ -3769,7 +3976,7 @@ mod tests {
             let password = FieldInfo { href: "https://github.com/login".to_owned(), ..info("input", "password") };
             let checked =
                 result("https://github.com/login", vec![top_field("https://github.com/login"), probed(password)]);
-            assert!(check_fields(&target, &exact(), &checked, None).is_ok());
+            assert!(check_fields(&target, &exact(), &checked, None, Length::Check).is_ok());
             assert_eq!(pinned_url(&target, &exact(), &checked).unwrap().as_deref(), Some("https://github.com/login"));
         }
 
@@ -3796,7 +4003,7 @@ mod tests {
             let target = target(&[(FieldKind::Username, "e1")]);
             let field = probed(in_frame("https://github.com", &["https://github.com"]));
             let checked = result("https://github.com/login", vec![field]);
-            assert!(check_fields(&target, &exact(), &checked, None).is_ok());
+            assert!(check_fields(&target, &exact(), &checked, None, Length::Check).is_ok());
             assert_eq!(pinned_url(&target, &exact(), &checked).unwrap().as_deref(), Some("https://github.com/login"));
         }
 
@@ -3810,7 +4017,8 @@ mod tests {
         #[test]
         fn the_fill_script_checks_the_pinned_url_before_it_sets_a_value() {
             let plan = [planned(FieldKind::Password, "e1", "pw")];
-            let script = fill_script("https://github.com", &[], Some("https://github.com/login"), "m", &plan, None);
+            let script =
+                fill_script("https://github.com", &[], Some("https://github.com/login"), "m", &plan, None, TEST_MARKER);
             assert!(script.contains(r#"const pinned = "https://github.com/login";"#));
             let check = script.find("String(doc.location.href) !== a.pinned").unwrap();
             assert!(check < script.find("set.call(el, a.value)").unwrap());
@@ -3839,8 +4047,14 @@ mod live_tests {
         }
     }
 
+    fn site_target(uri: &str) -> String {
+        Site::parse(uri).map(|site| site.target()).unwrap_or_else(|| uri.to_owned())
+    }
+
     fn site(uri: &str) -> Rule {
-        Rule::Login(vec![Website { uri: uri.into(), match_type: Some(UriMatchType::Host) }])
+        let website = Website { uri: uri.into(), match_type: Some(UriMatchType::Host) };
+        let site = Website { uri: site_target(uri), match_type: Some(UriMatchType::Host) };
+        Rule::Login { site, websites: vec![website] }
     }
 
     #[tokio::test]
@@ -3888,7 +4102,11 @@ mod live_tests {
             let target = Target { tab: tab_named(read_only), refs: refs.clone(), submit: None };
             cases.push(("read-only tab", outcome_code(&run(program, &target, &home(), &values).await)));
         }
-        let exact = |uri: &str| Rule::Login(vec![Website { uri: uri.into(), match_type: Some(UriMatchType::Exact) }]);
+        let exact = |uri: &str| {
+            let website = Website { uri: uri.into(), match_type: Some(UriMatchType::Exact) };
+            let site = Website { uri: site_target(uri), match_type: Some(UriMatchType::Host) };
+            Rule::Login { site, websites: vec![website] }
+        };
         let other_path = exact("https://the-internet.herokuapp.com/secure");
         cases.push(("exact, other path", outcome_code(&run(program, &both, &other_path, &values).await)));
         let same_path = exact("https://the-internet.herokuapp.com/login");

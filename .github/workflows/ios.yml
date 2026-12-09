@@ -50,8 +50,12 @@ jobs:
 
   # Signs, archives and uploads. It runs no cargo and no Homebrew: only XcodeGen at a fixed
   # version and Xcode, on the sources of this commit and the core from the job above.
+  #
+  # The same rule as the deploy job of relay.yml: the job that holds the signing secrets runs
+  # only for main, so that a build from another branch cannot reach TestFlight or the keys.
   testflight:
     needs: core
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     timeout-minutes: 60
     permissions:

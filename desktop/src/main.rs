@@ -310,6 +310,8 @@ fn main() {
         notified: Mutex::new(HashSet::new()),
         auto_update,
         places: Mutex::default(),
+        settle_deadline: Mutex::default(),
+        settle_running: std::sync::atomic::AtomicBool::new(false),
     });
     *shell_slot.lock().unwrap() = Some(shell.clone());
 

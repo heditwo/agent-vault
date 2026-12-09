@@ -97,4 +97,12 @@ impl Store {
         files::create_private_dir(&self.dir)?;
         files::replace_private(&self.dir.join(name), &serde_json::to_vec(value)?)
     }
+
+    /// Removes a file. A file that is not there is not an error.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        match std::fs::remove_file(self.dir.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
 }

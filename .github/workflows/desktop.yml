@@ -36,8 +36,10 @@ jobs:
           toolchain: 1.100.1
       # The cache holds the compiled dependencies: 15 of the 20 minutes of a build from nothing.
       # The build of one commit writes it and the build of a later commit reads it, so a build
-      # on main can change a later build. Each job on main can write to this cache, not only
-      # this one. README.md, "Limits", says what that means.
+      # on main can change a later build. Only this job writes this cache, and only a later run
+      # of this job restores it. Code that runs in this job, such as a build script or a
+      # procedural macro, can save an entry that a later build restores. README.md, "Limits",
+      # says what that means.
       # prefix-key: a name of its own, so that no other cache of this repository matches it.
       # cache-bin: the build installs no programs, so none come from the cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

@@ -9,7 +9,7 @@ use serde_json::json;
 use rbw::api::UriMatchType;
 
 use crate::{
-    app::App,
+    app::{self, App},
     approvals::{self, Ask, Caller, Subject},
     browse,
     fill::{self, FieldKind, Rule, Target, Values, Website},
@@ -217,6 +217,14 @@ fn identity_values(entry: &Entry) -> Values {
         .with(FieldKind::Username, field("username"))
 }
 
+/// The login rule of a fill: the site of the request, and the websites of the item.
+fn login_rule(site: &Site, websites: &[Website]) -> Rule {
+    Rule::Login {
+        site: Website { uri: site.origin.clone(), match_type: Some(UriMatchType::Host) },
+        websites: websites.to_vec(),
+    }
+}
+
 /// Fills a login, a card or an identity into the agent's browser tab, after the person approves. The agent
 /// gets only fixed codes.
 pub async fn fill(app: &Arc<App>, caller: &Caller, request: SecretRequest, target: Target) -> Result<Reply, Reply> {
@@ -227,9 +235,10 @@ pub async fn fill(app: &Arc<App>, caller: &Caller, request: SecretRequest, targe
         Kind::Identity => &IDENTITY_FIELDS,
     };
     target.validate(allowed)?;
+    let place = app::fill_place(&app.fills)?;
     let found = find(app, &request).await?;
     let rule = match kind {
-        Kind::Login => Rule::Login(app.vault.login_websites(found.entry.id()).await),
+        Kind::Login => login_rule(&found.site, &app.vault.login_websites(found.entry.id()).await),
         Kind::Card => Rule::Card(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
         Kind::Identity => Rule::Identity(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
     };
@@ -249,6 +258,7 @@ pub async fn fill(app: &Arc<App>, caller: &Caller, request: SecretRequest, targe
     fill::precheck(program.as_deref(), &target, &rule, Some(&values(stand_in)))
         .await
         .map_err(|failure| failure.reply())?;
+    drop(place);
     approve(app, caller, kind, &found).await?;
 
     let code = match target.refs.contains_key(&FieldKind::Totp) {
@@ -256,6 +266,11 @@ pub async fn fill(app: &Arc<App>, caller: &Caller, request: SecretRequest, targe
         false => None,
     };
     let values = values(code.as_deref());
+    // The vault can lock while this call waits for a free place.
+    let _place = app::wait_fill_place(&app.fills).await;
+    if !app.vault.is_unlocked().await {
+        return Err(Reply::vault_locked());
+    }
     let outcome = fill::run(program.as_deref(), &target, &rule, &values).await;
     let mut line = caller.tag(found.item.clone());
     match &outcome {

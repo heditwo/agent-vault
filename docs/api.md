@@ -31,20 +31,22 @@ Each tool waits until the person answers, so the agent needs no retry loop. A to
 | `ok` | `true` or `false`. |
 | `status` | Only if `ok` is `false`: an HTTP-style status. |
 | `error` | Only if `ok` is `false`: a text or a fixed code. |
-| `hint`, `step`, `field`, `ref`, `filled` | Only for a fill error. See below. |
+| `hint`, `step`, `field`, `ref` | Only for a fill error. See below. |
+| `filled` | In a fill result, the names of the fields that the broker filled. In a fill error, the fields that can keep a value. See below. |
+| `name`, `username` | In a fill result, and in a fill error after an approval. `username` is there for a login only. |
 
 | Status | Meaning |
 | --- | --- |
-| 400 | The request is not valid: a missing parameter, a `tab` or a ref that is not valid, or a kind that this tool cannot fill. |
-| 403 | Denied or expired. `status: "used"`: the one-use card approval was already used. Also: the item has "Master password re-prompt" on, or the fill code is `origin_mismatch` or `tab_read_only`. Do not ask again unless the user says so. |
+| 400 | The request is not valid: a missing parameter, a `tab` or a ref that is not valid, an empty TOTP key, or a kind that this tool cannot fill. |
+| 403 | Denied or expired. `status: "used"`: the one-use card approval was already used. After a denial, the same request gets this answer for 2 minutes, with no new prompt; do not ask again unless the user says so. A lock or a revoke clears the denial. Also: the item has "Master password re-prompt" on, or the fill code is `origin_mismatch` or `tab_read_only` (for `origin_mismatch`, see the code table). |
 | 404 | No item matches. For cards and identities, `available` lists the item names. Also: the fill code is `ref_not_found` or `tab_not_found`, or the `write_id` is not open for this session. |
-| 409 | Several items match: send `user` or `name`. Also: the login exists (`save_new_login`), or a change or a TOTP key for the item is open (the result has its `write_id`). |
+| 409 | Several items match: send `user` or `name`. Also: the login exists (`save_new_login`); a change or a TOTP key for the item is open, on any of its saved websites (the result has the `write_id` only for the session that started it); or the vault was locked after the change started (the change is over: do not fill or confirm it). |
 | 422 | The fill failed. `error` is one of the fill codes. |
-| 429 | Too many prompts wait for the person: 3 for one session, or 8 in total. Wait for an answer, then call again. |
+| 429 | Too many fills run now: 4 at a time. Or too many prompts wait for the person: 3 for one session, or 8 in total. Wait for an answer, then call again. |
 | 502 | The broker cannot read the item, or the Bitwarden server failed. |
 | 503 | The vault is locked (ask the user to run `agent-vault unlock`), no Bitwarden account is set up, no device is paired to approve, or the fill code is `browse_unavailable` or `browse_unsafe`. |
 
-A fill error has `{error, step, hint, field?, ref?, filled?}`. `error` is a fixed code. The broker never forwards text from browse. `filled` is there only when a field keeps a value after the failure, because the clear also failed.
+A fill error has `{error, step, hint, field?, ref?, filled?, name?, username?}`. `error` is a fixed code. The broker never forwards text from browse. A failure before the approval has no item name. After an approval it also has `name`, and `username` for a login. `filled` is there when a field can keep a value: when the clear had an error, when the script did not find the mark of a field that it filled, or when the fill of a field failed after the broker found its ref. A ref that does not exist gives `ref_not_found`, and the field is not in `filled`. It lists every planned field when the broker does not know what the script did. The instructions tell the agent not to read these fields, and to tell the person.
 
 | Code | Status | Meaning |
 | --- | --- | --- |
@@ -58,11 +60,11 @@ A fill error has `{error, step, hint, field?, ref?, filled?}`. `error` is a fixe
 | `value_too_long` | 422 | The field accepts fewer characters than the value has. |
 | `no_matching_option` | 422 | The list has no option for the value. |
 | `no_value` | 422 | The vault item has no value for this kind. |
-| `origin_mismatch` | 403 | The top page, a frame or the button is not on a site that is allowed. Do not try another way. |
+| `origin_mismatch` | 403 | The top page, a frame or the button is not on the site of `url` or of the vault item, or the field is in a frame deeper than 3. If the tab is on another host, send the URL of the page that the tab shows and call again; the person sees that site in the prompt. If it fails again, stop and tell the person. |
 | `page_changed` | 422 | The page or the field changed between the check and the fill. |
 | `tab_not_found` | 404 | The tab is not a browse tab, or browse does not list it. |
 | `tab_read_only` | 403 | The tab is read-only. Use a tab that is not read-only. |
-| `submit_failed` | 422 | The click on the button failed. The broker cleared the fields. |
+| `submit_failed` | 422 | The click on the button failed. The broker tries to clear the fields. |
 | `browse_unavailable` | 503 | The broker cannot use browse, or no browser is connected. |
 | `browse_unsafe` | 503 | The self-check found that browse writes script text to disk. The broker does not fill. Tell the person. |
 | `fill_failed` | 422 | The fill did not complete, or the value in the field was not the value that the broker set. |
@@ -76,7 +78,7 @@ A fill error has `{error, step, hint, field?, ref?, filled?}`. `error` is a fixe
 | `submit` | The check and the click of the button. |
 | `result` | The result of the script. |
 
-The broker checks the fields before it sends the prompt, so a wrong ref, a wrong page, a read-only tab, a missing value or a value that does not fit gets an error and uses no approval. The values stay in the broker. Only `no_matching_option`, `page_changed`, `fill_failed` and `submit_failed` normally come after the approval. A change or a new login has no values in the check, because the password does not exist yet. A fill that fails clears the fields that it filled.
+The broker checks the fields before it sends the prompt, so a wrong ref, a wrong page, a read-only tab or a missing value gets an error and uses no approval. It does not compare a value with the `maxlength` of its field before the prompt, because the page can read that limit and then learn the length of a secret. `value_too_long` comes after the approval. The values stay in the broker. Only `value_too_long`, `no_matching_option`, `page_changed`, `fill_failed` and `submit_failed` normally come after the approval. A change or a new login has no values in the check, because the password does not exist yet. A fill that fails tries to clear the fields that it filled.
 
 Scrub: before a result goes out, the broker looks for each secret value (a password, a TOTP code, a card number, a card code) and for each part of 8 characters of it, in the raw answer of browse and in the result. If it finds one, the result is only `{error: "fill_failed", step}`. Identity values and the identity username are checked only when they have 8 characters or more. The broker adds the item name after this check, because an identity item can be named after the person.
 
@@ -84,7 +86,7 @@ Scrub: before a result goes out, the broker looks for each secret value (a passw
 
 | Parameter | Use |
 | --- | --- |
-| `url` | The page or the site: an `http` or `https` URL, or a host name, which gets `https://`. The person sees its site in the prompt. |
+| `url` | The page or the site: an `http` or `https` URL, or a host name, which gets `https://`. The person sees its site in the prompt. For `fill_login`, `change_password` and `save_new_login`, send the URL of the page that the tab shows: the top page must be on the origin of this URL. |
 | `reason` | A short, true reason. The person reads it on the phone. The broker keeps the first 160 characters. |
 | `tab` | The browse tab: the number or the name that browse gave. The tab must not be read-only. |
 | `*_ref` | The ref of a field from the browse snapshot, such as `"e7"`. A ref has letters and digits only, at most 16. |
@@ -106,7 +108,7 @@ Fills a login. The approval lasts 15 minutes for the same session, site and logi
 | `totp_ref` | The input for the one-time code. The broker fills the current TOTP code of the login. |
 | `submit_ref` | The sign-in or Next button. |
 
-The result also has `username`. The top page, the frame of each field and each frame between them must be covered by a website saved in the login.
+The result also has `username`. The top page must be on the origin of `url`: the same scheme and host, and the same port only when the URL names a port that is not the default. It must also be covered by a website saved in the login, and so must the frame of each field and each frame between it and the top page.
 
 ### fill_card
 
@@ -174,12 +176,16 @@ Starts a password change for an existing login.
 
 | Parameter | Use |
 | --- | --- |
-| `url`, `reason` | Required. `url` is the site of the login. |
+| `url`, `reason` | Required. `url` is the URL of the page that the tab shows, with the change-password form. |
 | `user` | The username, when several logins match. |
 | `length` | Password length, 12 to 128. Default: 24. |
 | `symbols` | `false` if the site does not accept symbols. Default: `true`. |
 | `tab` | The tab with the change-password form. Needed if you send a ref. |
 | `username_ref`, `old_password_ref`, `new_password_ref`, `confirm_password_ref`, `submit_ref` | Not necessary. With them, the broker fills the form as soon as the person approves. |
+
+The top page must be on the origin of `url`: the same scheme and host, and the same port only when the URL names a port that is not the default. It must also be covered by a website saved in the login, and so must the frame of each field and each frame between it and the top page, as for `fill_login`.
+
+Only one change or TOTP key is open for an item at a time, on any of its saved websites. A second request gets 409, and the `write_id` is in that result only for the session that started the open change. The prompt says "Also fills the current password." when the login has a password. A lock that comes after the change started ends it: `fill_write` and `confirm_write` get 409, `cancel_write` still works, and the user can read the new password with `agent-vault pending show` after the next unlock, while the vault key stays the same.
 
 The result is `{write_id, name, username, expires_in, next}`. `next` tells the agent what to do next. With a `tab` and refs, the result also has the fill result (`status: "filled"`, `filled`, `submitted`, `page`). If the fill fails, the result is the fill error with the `write_id`, and the change stays open: call `fill_write`.
 
@@ -196,11 +202,11 @@ Starts saving a new login after a sign-up.
 | `tab` | The tab with the sign-up form. Needed if you send a ref. |
 | `username_ref`, `password_ref`, `confirm_password_ref`, `submit_ref` | Not necessary. With them, the broker fills the form at once. |
 
-The result is as for `change_password`, and it has `code` (the current code of `totp`) if the request has `totp`. The result is 409 if the login exists. The fields must be on the host of the request (match type Host). The top page and each frame around a field must also be on an allowed site, as for a login.
+The result is as for `change_password`, and it has `code` (the current code of `totp`) if the request has `totp`. `totp` must not be empty: an empty key gets 400. The result is 409 if the login exists. The top page must be on the origin of `url`: the same scheme and host, and the same port only when the URL names a port that is not the default. The origin of the URL is the only website of the new login, so the frame of each field, and each frame between it and the top page, must be on that origin too.
 
 ### fill_write
 
-Fills the passwords of an open change into a form. It needs no new approval. Use it for a form with steps, or when the first fill failed. Only the session that started the change can use it.
+Fills the passwords of an open change into a form. It needs no new approval. Use it for a form with steps, or when the first fill failed. Only the session that started the change can use it. It uses the websites that the item had when the change started: a sync in between does not widen the fill. After a lock that ended the change, it gets 409.
 
 | Parameter | Use |
 | --- | --- |
@@ -221,11 +227,11 @@ Starts saving a TOTP key to an existing login. The password stays the same.
 | `url`, `secret`, `reason` | Required. `secret` is the TOTP key. |
 | `user` | The username, when several logins match. |
 
-The result is `{write_id, name, username, code, expires_in, next}`. Give `code` to the site if it asks for one before it turns on two-step login. The key came from the agent, so `code` is not a new secret. If the login has a key, the prompt has the title "REPLACE" and the fact "Replaces the saved TOTP key.".
+The result is `{write_id, name, username, code, expires_in, next}`. Give `code` to the site if it asks for one before it turns on two-step login. The key came from the agent, so `code` is not a new secret. `secret` must not be empty: an empty key gets 400. If the login has a key, the prompt has the title "REPLACE" and the fact "Replaces the saved TOTP key.".
 
 ### confirm_write
 
-Saves the change to Bitwarden. Call it only after the site accepted the password or the code. Parameter: `write_id`. The result is `{ok: true, saved: true}`. If the save fails, the status is 502 with `saved: false`, and the agent must not try again. While the vault is locked, the status is 503 and the change stays open.
+Saves the change to Bitwarden. Call it only after the site accepted the password or the code. Parameter: `write_id`. The result is `{ok: true, saved: true}`. It needs no fill before it. If the save fails, the status is 502 with `saved: false`, and the agent must not try again. If the vault was locked after the change started, the change is over: the status is 409, nothing is saved, and the user can read the new password with `agent-vault pending show`, while the vault key stays the same. While the vault is locked, a confirm saves nothing: the status is 503, and the change stays open for a cancel.
 
 ### cancel_write
 
@@ -234,9 +240,9 @@ Does not save the change. Parameter: `write_id`. The result is `{ok: true, saved
 A change is not lost:
 
 - The broker writes each change to its `pending` directory before it fills the password.
-- If the agent cancels, does not confirm within 30 minutes, or the save fails, the file stays. `agent-vault pending` shows it. `agent-vault pending show <id>` shows the password. It needs the master password, and it is the only way to see the password of a change.
+- If the agent cancels, does not confirm within 30 minutes, or the save fails, the file stays. `agent-vault pending` shows it. `agent-vault pending show <id>` shows the password. It needs the master password and an unlocked vault, and it is the only way to see the password of a change. The secrets are encrypted with the vault key: if that key changes (a sync brings a new account encryption key, or a login to another account), `pending show` cannot decrypt an older file, but the list still shows the site, the item and the user name. The old password shows exact: each hidden or control character shows as `\u{XXXX}`. `agent-vault pending clear` also ends the change in memory: a later `fill_write` or `confirm_write` gets 404.
 - Before it saves, the broker reads the item from the server again. It refuses the change if the password or the notes changed after the request. For a TOTP key, it also refuses if the saved key changed.
-- A change keeps all other parts of the item: notes, fields, passkeys, attachments.
+- A change keeps all other parts of the item: notes, fields, passkeys, attachments, and the archive flag.
 
 ## Other tools
 
@@ -246,7 +252,7 @@ Gives the current code for a TOTP key that the agent has. It needs no approval a
 
 - For an `otpauth://totp/` URL, a `steam://` URL or a base32 key, the result is `{code, expires_in}`.
 - For an `otpauth-migration://` URL (an export from Google Authenticator), the result is `{accounts, skipped}`. Each account has `issuer`, `account`, `secret` (an `otpauth://totp/` URL to send to `save_totp`), `code` and `expires_in`. HOTP accounts are in `skipped`, because Bitwarden cannot use them.
-- The status is 400 if the key is not valid. In an `otpauth://` URL, `digits` must be from 1 to 9 and `period` from 1 to 3600 seconds.
+- The status is 400 if the key is empty or not valid. In an `otpauth://` URL, `digits` must be from 1 to 9 and `period` from 1 to 3600 seconds.
 
 ### status
 
@@ -254,7 +260,7 @@ Shows the vault state: `{ok, unlocked, state}`. `state` is `logged_out`, `locked
 
 ### revoke_approvals
 
-Removes all approvals, so each next request asks the person again. The result is `{ok: true}`.
+Removes all approvals, so each next request asks the person again. A prompt that is open at the revoke still answers its waiting request once, and leaves no approval for a later request. The result is `{ok: true}`.
 
 ## Secrets in results
 

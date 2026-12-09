@@ -1,17 +1,27 @@
-//! The control socket: where the person logs in, unlocks and locks the vault, sees the
+//! The control socket: where the person logs in and out, unlocks and locks the vault, sees the
 //! changes that were not saved, and pairs devices, with the `agent-vault` subcommands (see
 //! `cli`). The master password comes only here. It never goes to the MCP server, which every
 //! program on the machine can call.
 //!
-//! The directory of the socket has mode 0700 and the socket has mode 0600, so other users
-//! cannot connect. A program that runs as the same user can connect. What protects the vault
+//! The socket has mode 0600. Its directory has mode 0700 when it is the broker's own: a real
+//! directory, owned by this user, with the name `agent-vault`. A directory that a setting
+//! names keeps its mode. Other users cannot connect. A program that runs as the same user can
+//! connect. What protects the vault
 //! from such a program is that it does not know the master password, and the limit on wrong
-//! passwords in `vault`. For the same reason, the two routes that give more than a lock or a
-//! sync need the master password in the request, also when the vault is unlocked:
-//! `/pending/show` shows passwords, and `/devices/add` gives a new device the power to approve
-//! requests and to unlock.
+//! passwords in `vault`. For the same reason, the routes that give more than a lock or a sync
+//! need the master password in the request, also when the vault is unlocked: `/pending/show`
+//! shows passwords, and `/devices/add` gives a new device the power to approve requests and to
+//! unlock. A login replaces the account, so the broker refuses an account other than the one
+//! that is set up. `/logout` needs no master password: it leaves a safe state and removes each
+//! paired device, so the person can leave an account that they cannot unlock.
 
-use std::{fs, io, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
+use std::{
+    ffi::OsStr,
+    fs, io,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    path::Path,
+    sync::Arc,
+};
 
 use agent_vault_protocol::Password;
 use axum::{
@@ -32,7 +42,9 @@ use crate::{
     http::{self, MAX_BODY_BYTES},
     log,
     reply::Reply,
-    vault::{DEFAULT_SERVER, LoginError, TwoFactor, UnlockError, VaultState},
+    vault::{
+        DEFAULT_SERVER, LoginError, LoginOutcome, TwoFactor, UnlockError, VaultState, normalize_server, same_server,
+    },
 };
 
 #[derive(Deserialize)]
@@ -83,6 +95,12 @@ struct RemoveDeviceRequest {
     name: String,
 }
 
+#[derive(Deserialize, Default)]
+struct LogoutRequest {
+    #[serde(default)]
+    discard: bool,
+}
+
 fn parse<T: DeserializeOwned>(body: &Bytes, usage: &str) -> Result<T, Reply> {
     serde_json::from_slice(body).map_err(|_| Reply::bad_request(usage))
 }
@@ -119,6 +137,17 @@ fn server_of(app: &App, requested: Option<String>) -> String {
         .unwrap_or_else(|| DEFAULT_SERVER.to_owned())
 }
 
+/// True when an account is set up and this login is for another account.
+fn other_account(account: Option<(&str, &str)>, server: &str, email: &str) -> bool {
+    let Some((saved_server, saved_email)) = account else {
+        return false;
+    };
+    let Ok(server) = normalize_server(server) else {
+        return false;
+    };
+    !same_server(&server, saved_server) || saved_email.trim().to_lowercase() != email.trim().to_lowercase()
+}
+
 fn login_refused(error: LoginError) -> Reply {
     let message = error.message();
     match error {
@@ -152,12 +181,27 @@ async fn login(app: &Arc<App>, body: &Bytes) -> Result<Reply, Reply> {
         _ => return Err(Reply::bad_request("Send 'two_factor_method' and 'two_factor_code' together.")),
     };
     let server = server_of(app, request.server);
+    if let Some((saved_server, saved_email)) = app.vault.account()
+        && other_account(Some((&saved_server, &saved_email)), &server, &request.email)
+    {
+        return Err(Reply::error(
+            StatusCode::CONFLICT,
+            &format!(
+                "This broker has the account {saved_email} on {saved_server}. Run 'agent-vault logout' first. A logout also removes the paired devices."
+            ),
+        ));
+    }
     let new_device_code = request.new_device_code.as_deref().map(str::trim).filter(|code| !code.is_empty());
-    app.vault
+    let outcome = app
+        .vault
         .login(&server, &request.email, request.password.expose(), two_factor, new_device_code)
         .await
         .map_err(login_refused)?;
-    Ok(state(app).await)
+    let mut reply = state(app).await;
+    if outcome == LoginOutcome::Locked {
+        reply.body["locked_during_login"] = json!(true);
+    }
+    Ok(reply)
 }
 
 async fn register(app: &Arc<App>, body: &Bytes) -> Result<Reply, Reply> {
@@ -224,6 +268,50 @@ async fn desktop_update(app: &App) -> Reply {
     }
 }
 
+/// The error when the saved login cannot be removed. The paired devices and the unsaved
+/// changes are already gone at that point, so the text says so.
+fn logout_failure_text(message: &str, removed: usize, discarded: usize) -> String {
+    let mut text = format!("{message} The logout removed {removed} paired device(s).");
+    if discarded > 0 {
+        text.push_str(&format!(" The logout deleted {discarded} unsaved change(s)."));
+    }
+    text
+}
+
+/// `agent-vault logout`: forgets the account and removes each paired device.
+async fn logout(app: &Arc<App>, body: &Bytes) -> Result<Reply, Reply> {
+    let request: LogoutRequest = if body.is_empty() {
+        LogoutRequest::default()
+    } else {
+        parse(body, "Send 'discard': true to delete the unsaved changes.")?
+    };
+    // From before the list of the changes until the vault is logged out, so that a save that
+    // runs cannot reach Bitwarden after the logout reports the change as deleted.
+    let _no_save = app.writes.hold_saves().await;
+    let pending = app.writes.list().len();
+    if pending > 0 && !request.discard {
+        return Err(Reply::error(
+            StatusCode::CONFLICT,
+            &format!(
+                "The broker has {pending} unsaved change(s). Run 'agent-vault pending' and save or clear them first, or run 'agent-vault logout --discard' to delete them."
+            ),
+        ));
+    }
+    let removed =
+        app.devices.remove_all().await.map_err(|message| Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
+    let discarded = if pending > 0 { app.writes.clear(None)? } else { 0 };
+    let server = app.vault.account().map(|(server, _)| server);
+    app.vault.logout().await.map_err(|message| {
+        Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &logout_failure_text(&message, removed, discarded))
+    })?;
+    Ok(Reply::ok(json!({
+        "state": app.vault.state().await.as_str(),
+        "server": server,
+        "removed_devices": removed,
+        "discarded": discarded,
+    })))
+}
+
 async fn show_pending(app: &App, body: &Bytes) -> Result<Reply, Reply> {
     let request: ShowRequest = parse(body, "Send 'id' and 'password'.")?;
     if app.vault.state().await != VaultState::Unlocked {
@@ -275,6 +363,7 @@ async fn remove_device(app: &App, body: &Bytes) -> Result<Reply, Reply> {
             &format!("No device has the name '{}'. See 'agent-vault device list'.", request.name),
         ));
     }
+    app.approvals.forget_grants();
     Ok(Reply::ok(json!({ "removed": removed })))
 }
 
@@ -296,11 +385,27 @@ fn list_devices(app: &App) -> Reply {
     Reply::ok(devices.into())
 }
 
+/// Sets mode 0700 only for a directory that is the broker's own: a real directory, owned by
+/// this user, with the name that both default places end in. A directory that a setting names,
+/// such as `/tmp`, keeps its mode.
+fn make_broker_dir_private(dir: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(dir)?;
+    // SAFETY: `geteuid` has no arguments and no side effects.
+    let own = metadata.is_dir()
+        && metadata.uid() == unsafe { libc::geteuid() }
+        && dir.file_name() == Some(OsStr::new("agent-vault"));
+    if own {
+        files::make_private_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// Makes the directory for the socket if it is missing, and replaces a socket that an earlier
 /// run left. A socket that answers belongs to a broker that runs: that one stays.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
         files::create_private_dir(dir)?;
+        make_broker_dir_private(dir)?;
     }
     if std::os::unix::net::UnixStream::connect(path).is_ok() {
         return Err(io::Error::new(io::ErrorKind::AddrInUse, "another broker uses this socket"));
@@ -339,6 +444,10 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
             }),
         )
         .route("/lock", post(|State(app): State<Arc<App>>| async move { lock(&app).await }))
+        .route(
+            "/logout",
+            post(|State(app): State<Arc<App>>, body: Bytes| async move { either(logout(&app, &body).await) }),
+        )
         .route("/sync", post(|State(app): State<Arc<App>>| async move { sync(&app).await }))
         .route("/revoke", post(|State(app): State<Arc<App>>| async move { http::revoke_all(&app) }))
         .route("/desktop-update", post(|State(app): State<Arc<App>>| async move { desktop_update(&app).await }))

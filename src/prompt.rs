@@ -15,12 +15,14 @@ const MAX_LABEL: usize = 46;
 /// say.
 pub const GIVES_CODES: &str = "Also gives the one-time codes.";
 pub const REPLACES_KEY: &str = "Replaces the saved TOTP key.";
+pub const GIVES_CURRENT: &str = "Also fills the current password.";
 pub const SAVES_KEY: &str = "Saves a TOTP key with the new login.";
 pub const NOT_ENCRYPTED: &str = "The page is not encrypted (http).";
 
-/// Control characters can change what a terminal shows, text-direction characters can change
-/// the order of what a person reads, and the other characters here show nothing: Unicode format
-/// characters, default-ignorable characters, and blanks that are not white space. Joiners and
+/// Control characters can change what a terminal shows, line and paragraph separators break a
+/// line, text-direction characters can change the order of what a person reads, and the other
+/// characters here show nothing: Unicode format characters, default-ignorable characters, and
+/// blanks that are not white space. Joiners and
 /// variation selectors go too, so an emoji sequence shows as its separate visible parts.
 pub fn is_hidden(c: char) -> bool {
     c.is_control()
@@ -38,7 +40,7 @@ pub fn is_hidden(c: char) -> bool {
                 | '\u{17b4}'..='\u{17b5}'
                 | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
+                | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
                 | '\u{2800}'
                 | '\u{3164}'

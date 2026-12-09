@@ -141,10 +141,10 @@ final class Model {
     }
 
     /// Face ID, or the passcode, before each approval: a phone that is open in someone else's
-    /// hand must not approve. The sheet names the request and its facts.
+    /// hand must not approve. The sheet names the request, its facts and the reason.
     private func approve(_ item: Item) async {
         let words = Words(item: item)
-        let reason = ([words.title, words.item] + words.facts).filter { !$0.isEmpty }.joined(separator: "\n")
+        let reason = ([words.title, words.item] + words.facts + [words.reason]).filter { !$0.isEmpty }.joined(separator: "\n")
         let context = LAContext()
         authenticating = true
         let passed = (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true
@@ -218,12 +218,22 @@ final class Model {
         }
         Task {
             for await activity in Activity<RequestAttributes>.activityUpdates {
+                self.endUnchecked(activity)
                 Task { await self.follow(activity) }
             }
         }
         for activity in Activity<RequestAttributes>.activities {
+            endUnchecked(activity)
             Task { await follow(activity) }
         }
+    }
+
+    /// Ends a card that the phone cannot check. A relay with the push-to-start token can start
+    /// one with a state that only it made. Without a push key the phone cannot check any card,
+    /// so a real card stays.
+    private func endUnchecked(_ activity: Activity<RequestAttributes>) {
+        guard PushKey.privateKey() != nil, activity.content.state.message == nil else { return }
+        Task { await activity.end(nil, dismissalPolicy: .immediate) }
     }
 
     /// Gives the broker the token of each Live Activity, so it can show the answer and end it.
@@ -265,7 +275,11 @@ final class Model {
     /// whose result did not come stays "Sent".
     private func endFinishedActivities(open: Set<String>) {
         for activity in Activity<RequestAttributes>.activities {
-            guard let message = activity.content.state.message, message.status == "open" || message.status == "sent" else { continue }
+            guard let message = activity.content.state.message else {
+                endUnchecked(activity)
+                continue
+            }
+            guard message.status == "open" || message.status == "sent" else { continue }
             if message.expiresDate < .now, !open.contains(message.id) {
                 changeActivity(message.id, status: message.status == "open" ? "expired" : "sent", end: true)
             }

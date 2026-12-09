@@ -52,12 +52,13 @@ If `ok` is false, read `error` (and `hint`):
 - not_a_password_field, not_a_text_field, not_a_button: you sent the wrong ref. Find the correct input or button in the snapshot and call again.
 - field_disabled: make the field editable (for example, select an option first), take a new snapshot, and call again.
 - tab_not_found: send the tab from your browse navigate result. tab_read_only: open the page in a normal browse tab (not read-only).
-- origin_mismatch: the page or the field is not on the site that the login or the approval is for. Do not try another way. Tell the user.
+- origin_mismatch: the page or a field is not on the site of the URL that you sent, or not on a site that the vault item is for. If the tab is on another host, send the URL of the page that the tab shows and call again. The user sees that site in the prompt. If it fails again, stop and tell the user.
 - value_too_long, no_matching_option, no_value: tell the user. For a new password that is too long, send a smaller `length`.
 - browse_unavailable: check browse status and tell the user. browse_unsafe: stop and tell the user.
-- Denied or expired (status 403): stop and tell the user. Do not ask again unless the user says so.
-- Status 404 or 409: the result can list `available` names. Send `user` (logins) or `name` (cards, identities).
-- Status 429: wait for the user to answer the open requests. Status 503 with a locked vault: ask the user to run `agent-vault unlock`.
+- A failure that has `filled` names the fields that can keep a value. Do not read them. Tell the user.
+- Denied or expired (status 403): stop and tell the user. Do not ask again unless the user says so. After a denial, the same request gets this answer for 2 minutes.
+- Status 404 or 409: the result can list `available` names. Send `user` (logins) or `name` (cards, identities). A 409 that says the vault was locked after the change started means the change is over: do not fill or confirm it. The user can read the new password with `agent-vault pending show`.
+- Status 429: too many fills run now. Call again in a moment. Status 503 with a locked vault: ask the user to run `agent-vault unlock`.
 
 Passwords and keys:
 - change_password and save_new_login make the password. Never make one yourself. Send tab, the refs, and submit_ref to fill the form at once, or call fill_write later with write_id (also for each step of a form). Look at the page, then call confirm_write only if the site accepted the password, or cancel_write if it refused it. If you are not sure, call neither and tell the user. Never retry a failed confirm_write.
@@ -69,7 +70,7 @@ const ROOTS_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize, JsonSchema)]
 pub struct LoginParams {
-    /// The sign-in page URL.
+    /// The URL of the page that the tab shows: the sign-in page.
     url: String,
     /// Short, true reason. The user reads it on their phone.
     reason: String,
@@ -149,7 +150,7 @@ pub struct IdentityParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ChangeParams {
-    /// The site of the login.
+    /// The URL of the page that the tab shows, with the change-password form.
     url: String,
     /// Short, true reason. The user reads it on their phone.
     reason: String,
@@ -175,7 +176,7 @@ pub struct ChangeParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CreateParams {
-    /// The site of the new account.
+    /// The URL of the page that the tab shows, with the sign-up form.
     url: String,
     /// Username or email of the new account.
     user: String,

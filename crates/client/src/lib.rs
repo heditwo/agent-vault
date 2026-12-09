@@ -30,7 +30,7 @@ pub struct Options {
     /// The commit of this build. A build named `dev` does not update.
     pub build: String,
     /// When the commit of this build was made, in Unix seconds. The app shows and installs only
-    /// a build of a later commit. Without it, any other commit is an update.
+    /// a build of a later commit. Without it, the app takes no build as an update.
     pub built: Option<u64>,
     /// The name of this device, for a ticket that has no name.
     pub device_name: String,
@@ -62,7 +62,10 @@ pub enum Command {
     /// Where the broker sends this phone's pushes. Sent again after each new connection.
     RegisterPush(PushRegistration),
     /// A Live Activity that the phone shows for an open request.
-    RegisterActivity { id: String, token: String },
+    RegisterActivity {
+        id: String,
+        token: String,
+    },
     /// Connects again now. The iPhone app sends it when it comes back to the screen: iOS closed
     /// the connection while the app was in the background.
     Reconnect,
@@ -375,8 +378,7 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
     let auto_update = net.auto_update.clone();
 
     let (events, mut event_rx) = mpsc::unbounded_channel();
-    let mut session =
-        Session { endpoint, local_broker, connection: None, connecting: false, generation: 0, events };
+    let mut session = Session { endpoint, local_broker, connection: None, connecting: false, generation: 0, events };
     let mut retry = tokio::time::Instant::now();
     // The failed tries since the last connection, and when the first of them was.
     let mut failures = 0u32;
@@ -521,22 +523,26 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
                     failures = 0;
                     let newer = served.filter(|commit| is_newer(&net.build, net.built, commit, served_time));
                     let newer = newer.as_deref().map(short);
-                    if newer.is_some() && net.snapshot.update != newer && auto_update.load(Ordering::Relaxed) {
+                    let changed = net.snapshot.items != items;
+                    let update_changed = net.snapshot.update != newer;
+                    let vault_changed = net.snapshot.vault != vault;
+                    if newer.is_some() && update_changed && auto_update.load(Ordering::Relaxed) {
                         update_check = tokio::time::Instant::now() + Duration::from_secs(3);
                     }
-                    let changed = net.snapshot.items != items;
                     // The update waited for the open requests. They are answered now.
                     if changed && items.is_empty() && newer.is_some() && auto_update.load(Ordering::Relaxed) {
                         update_check = tokio::time::Instant::now() + Duration::from_secs(3);
                     }
-                    net.show(|s| {
-                        s.items = items;
-                        s.update = newer;
-                        if s.vault != vault {
-                            s.unlock_error = None;
-                        }
-                        s.vault = vault;
-                    });
+                    if changed || update_changed || vault_changed {
+                        net.show(|s| {
+                            s.items = items;
+                            s.update = newer;
+                            if s.vault != vault {
+                                s.unlock_error = None;
+                            }
+                            s.vault = vault;
+                        });
+                    }
                     if changed && net.snapshot.history.is_some() {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         load_history_into(&mut net, &session).await;
@@ -575,16 +581,16 @@ async fn run(mut net: Net, mut commands: mpsc::UnboundedReceiver<Command>, local
                 // tries again.
                 match available(&conn, &net.build, net.built).await {
                     Ok(None) => net.show(|s| s.update = None),
-                    Ok(Some((commit, sha256))) => {
+                    Ok(Some(update)) => {
                         let idle = net.snapshot.items.is_empty() && net.snapshot.busy.is_none();
                         if auto_update.load(Ordering::Relaxed) && idle {
-                            net.show(|s| { s.update = Some(short(&commit)); s.busy = Some(Busy::Update); });
-                            install(&mut net, &conn, &sha256).await;
+                            net.show(|s| { s.update = Some(short(&update.commit)); s.busy = Some(Busy::Update); });
+                            install(&mut net, &conn, &update).await;
                         } else {
                             if auto_update.load(Ordering::Relaxed) {
                                 update_check = tokio::time::Instant::now() + Duration::from_secs(60);
                             }
-                            net.show(|s| s.update = Some(short(&commit)));
+                            net.show(|s| s.update = Some(short(&update.commit)));
                         }
                     }
                     Err(_) => {}
@@ -609,16 +615,16 @@ async fn run_command(net: &mut Net, conn: &Connection, command: Command) -> bool
                 s.update = None;
                 s.notice = Some(Notice::info("Agent Vault is up to date."));
             }),
-            Ok(Some((commit, _))) => {
-                net.show(|s| s.update = Some(short(&commit)));
+            Ok(Some(update)) => {
+                net.show(|s| s.update = Some(short(&update.commit)));
                 return true;
             }
             Err(e) => net.fail(format!("The update check failed: {e}")),
         },
         Command::InstallUpdate => match available(conn, &net.build, net.built).await {
-            Ok(Some((_, sha256))) => {
+            Ok(Some(update)) => {
                 net.show(|s| s.busy = Some(Busy::Update));
-                install(net, conn, &sha256).await;
+                install(net, conn, &update).await;
             }
             Ok(None) => net.show(|s| {
                 s.update = None;
@@ -701,8 +707,8 @@ fn too_old(error: String, action: &str) -> String {
 }
 
 /// Installs the build. After that the app ends, so the window keeps "Installing" until then.
-async fn install(net: &mut Net, conn: &Connection, sha256: &str) {
-    if let Err(e) = install_update(conn, sha256, &net.install).await {
+async fn install(net: &mut Net, conn: &Connection, update: &Update) {
+    if let Err(e) = install_update(conn, update, &net.install).await {
         net.fail(format!("The update did not install. {e}"));
     }
 }
@@ -724,9 +730,18 @@ struct Polled {
     vault: Vault,
 }
 
+/// How long the poll waits before the next request. A real broker answers a round before the
+/// wait ends only when the version changed.
+fn poll_wait(took: Duration, version_changed: bool) -> Duration {
+    let minimum = if version_changed { Duration::from_millis(250) } else { Duration::from_secs(1) };
+    minimum.saturating_sub(took)
+}
+
 async fn poll(connection: Connection, generation: u64, events: mpsc::UnboundedSender<(u64, Event)>) {
     let mut since = 0u64;
     loop {
+        let started = tokio::time::Instant::now();
+        let before = since;
         let answer = match tokio::time::timeout(
             Duration::from_secs(35),
             call(&connection, &Request::Pending { since, wait: 25 }),
@@ -747,9 +762,11 @@ async fn poll(connection: Connection, generation: u64, events: mpsc::UnboundedSe
             })
         });
         let failed = result.is_err();
+        let wait = poll_wait(started.elapsed(), since != before);
         if events.send((generation, Event::Polled(result))).is_err() || failed {
             return;
         }
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -770,16 +787,33 @@ fn is_newer(build: &str, built: Option<u64>, commit: &str, time: Option<u64>) ->
         && commit != build
         && match built {
             Some(built) => time.is_some_and(|time| time > built),
-            None => true,
+            None => false,
         }
 }
 
-/// The build the broker serves, when this app may install it: (commit, sha256).
-async fn available(
-    connection: &Connection,
-    build: &str,
-    built: Option<u64>,
-) -> Result<Option<(String, String)>, String> {
+const MAX_UPDATE: u64 = 64 * 1024 * 1024;
+/// What the app says when the broker serves a build that it cannot install.
+const TOO_LARGE: &str = "The build on the vault machine is larger than this app installs.";
+
+/// The size of the build that the broker serves, when the app may read it. An update without a
+/// size is not installed. A build larger than [`MAX_UPDATE`] is an error: a silence would show
+/// as "up to date".
+fn update_size(update: &serde_json::Value) -> Result<Option<u64>, String> {
+    match update["size"].as_u64() {
+        Some(size) if size > MAX_UPDATE => Err(TOO_LARGE.into()),
+        Some(size) => Ok(Some(size)),
+        None => Ok(None),
+    }
+}
+
+/// The build the broker serves, when this app may install it.
+struct Update {
+    commit: String,
+    sha256: String,
+    size: u64,
+}
+
+async fn available(connection: &Connection, build: &str, built: Option<u64>) -> Result<Option<Update>, String> {
     if build == "dev" {
         return Ok(None);
     }
@@ -788,17 +822,26 @@ async fn available(
     let (Some(commit), Some(sha256)) = (update["commit"].as_str(), update["sha256"].as_str()) else {
         return Ok(None);
     };
-    Ok(is_newer(build, built, commit, update["time"].as_u64()).then(|| (commit.to_owned(), sha256.to_owned())))
+    if !is_newer(build, built, commit, update["time"].as_u64()) {
+        return Ok(None);
+    }
+    let Some(size) = update_size(update)? else { return Ok(None) };
+    Ok(Some(Update { commit: commit.to_owned(), sha256: sha256.to_owned(), size }))
 }
 
-/// Downloads the build, checks it, and gives it to the app to install.
-async fn install_update(connection: &Connection, sha256: &str, install: &Install) -> Result<(), String> {
-    let bytes = tokio::time::timeout(DOWNLOAD_LIMIT, fetch(connection, &Request::UpdateDownload))
+/// Downloads the build, checks it, and gives it to the app to install. The app reads the size
+/// that the broker gave plus one byte, so a broker cannot send more.
+async fn install_update(connection: &Connection, update: &Update, install: &Install) -> Result<(), String> {
+    let limit = usize::try_from(update.size).unwrap_or(usize::MAX).saturating_add(1);
+    let bytes = tokio::time::timeout(DOWNLOAD_LIMIT, fetch(connection, &Request::UpdateDownload, limit))
         .await
         .map_err(|_| NO_ANSWER.to_owned())??;
+    if bytes.len() as u64 != update.size {
+        return Err("The download does not have the size that the vault gave.".into());
+    }
     use sha2::Digest as _;
     let digest: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    if !digest.eq_ignore_ascii_case(sha256) {
+    if !digest.eq_ignore_ascii_case(&update.sha256) {
         return Err("The download does not match its checksum.".into());
     }
     install(&bytes)

@@ -18,6 +18,10 @@ use crate::{app::App, files, log, prompt::Shown, reply::Reply};
 /// person approves.
 const CLAIM_WINDOW: Duration = Duration::from_secs(120);
 
+/// The person denied a request: the same request gets the same answer for this time, so that an
+/// agent in a loop does not ask again and again.
+const DENIED_FOR: Duration = Duration::from_secs(120);
+
 /// A person reads a few prompts at a time. More only hide the one that matters, and make the
 /// list larger than an app can read.
 const MAX_OPEN_PER_CALLER: usize = 3;
@@ -54,8 +58,8 @@ pub struct Subject {
     scope: String,
     target: String,
     item: String,
-    /// What the prompt shows, except the caller and the reason. `request` sets it, so two
-    /// requests that show different prompts never share one.
+    /// What the prompt shows, except the reason. `request` sets it, so two requests that
+    /// show different prompts never share one.
     shown: String,
 }
 
@@ -107,7 +111,7 @@ impl Approval {
                 let error = if status == EXPIRED {
                     "The request expired: the user did not answer in time. Ask again only if the user says so."
                 } else {
-                    "The user denied this request."
+                    "The user denied this request. The same request gets this answer for 2 minutes."
                 };
                 Err(Reply::new(StatusCode::FORBIDDEN, json!({ "status": status, "error": error })))
             }
@@ -144,9 +148,16 @@ struct Open {
 struct State {
     grants: HashMap<Subject, Grant>,
     open: HashMap<Subject, Open>,
+    /// Subjects that the person denied, and when the denial ends.
+    denied: HashMap<Subject, Instant>,
+    /// An approval of a prompt that was open at a revoke: one request may use it, and no grant
+    /// stays for a later request.
+    once: HashMap<Subject, Instant>,
     /// Goes up at each lock. A prompt makes a grant only if no lock came after it opened, also
     /// when an unlock came after the lock.
     locks: u64,
+    /// Goes up at each revoke. A prompt that opened before it leaves no grant.
+    revokes: u64,
 }
 
 impl State {
@@ -167,6 +178,49 @@ impl State {
         }
         valid
     }
+
+    /// True while the person's denial of this subject holds.
+    fn denied(&mut self, subject: &Subject, now: Instant) -> bool {
+        match self.denied.get(subject) {
+            Some(until) if *until > now => true,
+            Some(_) => {
+                self.denied.remove(subject);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn refuse(&mut self, subject: &Subject, now: Instant) {
+        self.denied.retain(|_, until| *until > now);
+        self.denied.insert(subject.clone(), now + DENIED_FOR);
+    }
+
+    /// The answer of a prompt that the person approved. A revoke after the prompt opened leaves
+    /// one answer for the waiting request, and no grant that a later request can use.
+    fn approved(&mut self, subject: &Subject, single_use: bool, grant: Duration, revoked: bool, now: Instant) {
+        self.denied.remove(subject);
+        self.once.retain(|_, until| *until > now);
+        if revoked {
+            self.once.insert(subject.clone(), now + CLAIM_WINDOW);
+            return;
+        }
+        self.grants.retain(|_, grant| grant.until > now);
+        let grant = if single_use {
+            Grant { until: now + CLAIM_WINDOW, uses_left: Some(1) }
+        } else {
+            Grant { until: now + grant, uses_left: None }
+        };
+        self.grants.insert(subject.clone(), grant);
+    }
+
+    /// One use of an approval: from a grant, or from the one answer after a revoke.
+    fn claim(&mut self, subject: &Subject, now: Instant) -> bool {
+        match self.once.remove(subject) {
+            Some(until) => until > now,
+            None => self.take(subject),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -175,8 +229,20 @@ pub struct Approvals {
 }
 
 impl Approvals {
+    /// Ends the approvals that exist, for a removed device. A denied request keeps its denial,
+    /// and an open prompt keeps its answer.
+    pub fn forget_grants(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.grants.clear();
+        state.once.clear();
+    }
+
     pub fn revoke_all(&self) {
-        self.state.lock().unwrap().grants.clear();
+        let mut state = self.state.lock().unwrap();
+        state.revokes += 1;
+        state.grants.clear();
+        state.denied.clear();
+        state.once.clear();
     }
 
     /// The keys of the vault left memory. Ends the open prompts: an answer that comes later
@@ -185,17 +251,19 @@ impl Approvals {
         let mut state = self.state.lock().unwrap();
         state.locks += 1;
         state.grants.clear();
+        state.denied.clear();
+        state.once.clear();
         for open in state.open.values() {
             open.stop.cancel();
         }
     }
 }
 
-/// The prompt as the person sees it, without the caller (the subject has its scope) and the
-/// reason (a new reason for the same thing may use an approval).
+/// The prompt as the person sees it, without the reason (a new reason for the same thing may
+/// use an approval).
 fn shown_key(ask: &Ask) -> String {
     let parts = &ask.shown.parts;
-    json!([ask.title, parts.kind, parts.host, parts.item, parts.facts]).to_string()
+    json!([ask.title, parts.kind, parts.host, parts.item, parts.facts, parts.caller]).to_string()
 }
 
 /// Returns at once when a grant covers the subject. If not, joins the open prompt for it or
@@ -218,6 +286,9 @@ pub async fn request(app: &Arc<App>, mut subject: Subject, ask: Ask) -> Approval
             app.history.record(&ask.title, &ask.shown, APPROVED, "earlier approval");
             return Approval::Granted;
         }
+        if state.denied(&subject, Instant::now()) {
+            return Approval::Refused(DENIED.to_owned());
+        }
         if nobody_to_ask {
             log::event(json!({ "event": "nobody_to_ask", "hint": "Run 'agent-vault device add'." }));
             return Approval::NobodyToAsk;
@@ -235,7 +306,8 @@ pub async fn request(app: &Arc<App>, mut subject: Subject, ask: Ask) -> Approval
             let (sender, waiter) = watch::channel(None);
             let stop = CancellationToken::new();
             state.open.insert(subject.clone(), Open { waiter: waiter.clone(), stop: stop.clone() });
-            tokio::spawn(run_prompt(app.clone(), subject.clone(), sender, ask, locks, stop));
+            let revokes = state.revokes;
+            tokio::spawn(run_prompt(app.clone(), subject.clone(), sender, ask, locks, revokes, stop));
             waiter
         }
     };
@@ -252,20 +324,21 @@ pub async fn request(app: &Arc<App>, mut subject: Subject, ask: Ask) -> Approval
     let mut state = app.approvals.state.lock().unwrap();
     if state.locks != locks {
         Approval::Locked
-    } else if state.take(&subject) {
+    } else if state.claim(&subject, Instant::now()) {
         Approval::Granted
     } else {
         Approval::AlreadyUsed
     }
 }
 
-/// `locks` is the lock count when the prompt opened.
+/// `locks` and `revokes` are the counts when the prompt opened.
 async fn run_prompt(
     app: Arc<App>,
     subject: Subject,
     answered: watch::Sender<Option<String>>,
     ask: Ask,
     locks: u64,
+    revokes: u64,
     stop: CancellationToken,
 ) {
     let (id, (mut status, mut by)) = ask_person(&app, &ask, &stop).await;
@@ -275,15 +348,12 @@ async fn run_prompt(
         if locked {
             (status, by) = (DENIED.to_owned(), BY_LOCK.to_owned());
         }
+        let now = Instant::now();
         if status == APPROVED {
-            let now = Instant::now();
-            state.grants.retain(|_, grant| grant.until > now);
-            let grant = if ask.single_use {
-                Grant { until: now + CLAIM_WINDOW, uses_left: Some(1) }
-            } else {
-                Grant { until: now + app.config.grant, uses_left: None }
-            };
-            state.grants.insert(subject.clone(), grant);
+            let revoked = state.revokes != revokes;
+            state.approved(&subject, ask.single_use, app.config.grant, revoked, now);
+        } else if status == DENIED && !locked {
+            state.refuse(&subject, now);
         }
         state.open.remove(&subject);
         locked

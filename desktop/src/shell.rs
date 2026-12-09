@@ -80,6 +80,10 @@ pub(crate) struct Shell {
     pub(crate) auto_update: Arc<AtomicBool>,
     /// Lock it before `snap`.
     pub(crate) places: Mutex<Places>,
+    /// The next time a request becomes ready, for the one settle thread.
+    pub(crate) settle_deadline: Mutex<Option<Instant>>,
+    /// True while the settle thread runs.
+    pub(crate) settle_running: AtomicBool,
 }
 
 impl Shell {
@@ -297,21 +301,51 @@ impl Shell {
     /// Shows the requests as ready when they kept their place for [`SETTLE`].
     fn settle_at(self: &Arc<Self>, at: Option<Instant>) {
         let Some(at) = at else { return };
+        {
+            let mut deadline = self.settle_deadline.lock().unwrap();
+            if deadline.is_none_or(|old| at < old) {
+                *deadline = Some(at);
+            }
+        }
+        if self.settle_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let shell = self.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(move || shell.settle());
+    }
+
+    /// Waits for each deadline. A publish that comes while this thread runs leaves its deadline
+    /// for it, so the app has at most one settle thread.
+    fn settle(self: Arc<Self>) {
+        loop {
+            let at = self.settle_deadline.lock().unwrap().take();
+            let Some(at) = at else {
+                self.settle_running.store(false, Ordering::Release);
+                // A publish that ran before the store left its deadline above; one that runs
+                // after the store starts a thread of its own.
+                if self.settle_deadline.lock().unwrap().is_some() && !self.settle_running.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                return;
+            };
             std::thread::sleep(at.saturating_duration_since(Instant::now()));
-            let places = shell.places.lock().unwrap();
-            let snap = shell.snap.lock().unwrap().clone();
+            let places = self.places.lock().unwrap();
+            let snap = self.snap.lock().unwrap().clone();
             let now = Instant::now();
             let ready = places.ready(&snap.items, now);
             let next = places.next(now);
             let for_overlay = ready.clone();
-            shell.overlay.update(move |c, _| c.ready = for_overlay);
-            shell.app.update(move |s, _| s.ready = ready);
+            self.overlay.update(move |c, _| c.ready = for_overlay);
+            self.app.update(move |s, _| s.ready = ready);
             drop(places);
-            shell.update_tray(&snap);
-            shell.settle_at(next);
-        });
+            self.update_tray(&snap);
+            if let Some(next) = next {
+                let mut deadline = self.settle_deadline.lock().unwrap();
+                if deadline.is_none_or(|old| next < old) {
+                    *deadline = Some(next);
+                }
+            }
+        }
     }
 }
 

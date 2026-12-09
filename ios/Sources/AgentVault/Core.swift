@@ -87,7 +87,8 @@ final class Core {
     @discardableResult
     func sendJSON(_ command: [String: Any]) -> Bool {
         guard var data = try? JSONSerialization.data(withJSONObject: command) else { return false }
-        // The unlock command holds the master password: no String copy, and zeros after the call.
+        // The unlock command holds the master password: the app writes zeros over the bytes
+        // that it gives to the core. The JSON encoder and Swift keep copies that the app cannot wipe.
         data.append(0)
         defer { data.resetBytes(in: 0 ..< data.count) }
         return data.withUnsafeBytes { vc_send(handle, $0.bindMemory(to: CChar.self).baseAddress) }

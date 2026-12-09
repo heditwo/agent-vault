@@ -20,6 +20,11 @@ fn cipher(text: &str) -> rbw::error::Result<CipherString> {
     if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return Err(rbw::error::Error::InvalidCipherString { reason: "the type is not a digit".into() });
     }
+    // rbw checks the MAC of a type 2 value only when the third part is there. Without it, a
+    // program that can write `vault-cache.json` could change the first blocks of a known text.
+    if text.starts_with("2.") && text.split('|').count() != 3 {
+        return Err(rbw::error::Error::InvalidCipherString { reason: "a symmetric value has no MAC".into() });
+    }
     CipherString::new(text)
 }
 
@@ -276,9 +281,13 @@ pub fn totp(secret: &str) -> Result<totp_rs::TOTP, String> {
     const MAX_DIGITS: u64 = 9;
     let decode = |secret: &str| {
         let secret: String = secret.chars().filter(|c| *c != ' ' && *c != '=').collect();
-        totp_rs::Secret::Encoded(secret.to_ascii_uppercase())
+        let bytes = totp_rs::Secret::Encoded(secret.to_ascii_uppercase())
             .to_bytes()
-            .map_err(|_| "The one-time code secret is not valid base32.".to_owned())
+            .map_err(|_| "The one-time code secret is not valid base32.".to_owned())?;
+        if bytes.is_empty() {
+            return Err("The one-time code secret is empty.".to_owned());
+        }
+        Ok(bytes)
     };
     let totp = match url::Url::parse(secret.trim()) {
         Ok(url) if url.scheme() == "otpauth" => {

@@ -4,6 +4,7 @@
 //! returns, or the error output of `browse`, and its errors have no text from them.
 
 use std::{
+    ffi::OsStr,
     fmt,
     path::{Path, PathBuf},
     process::Stdio,
@@ -230,12 +231,15 @@ pub fn program(configured: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = configured {
         return Some(path.to_path_buf());
     }
-    let in_path = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .map(|dir| dir.join("browse"));
+    let path = std::env::var_os("PATH");
     let in_home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/browse"));
-    in_path.chain(in_home).find(|path| is_executable(path))
+    path_programs(path.as_deref()).chain(in_home).find(|path| is_executable(path))
+}
+
+/// The `browse` in each absolute directory of `PATH`. An empty or relative entry would find a
+/// `browse` in the working directory, which an agent can write.
+fn path_programs(path: Option<&OsStr>) -> impl Iterator<Item = PathBuf> + '_ {
+    path.into_iter().flat_map(std::env::split_paths).filter(|dir| dir.is_absolute()).map(|dir| dir.join("browse"))
 }
 
 fn is_executable(path: &Path) -> bool {

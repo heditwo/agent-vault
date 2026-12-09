@@ -46,10 +46,14 @@ public struct Words: Hashable, Sendable {
     }
 
     /// The title in at most `limit` characters, for a place that cuts text at its end. A long
-    /// host loses its start: its end says who owns the site.
+    /// host loses its start: its end says who owns the site. The site keeps at least 12
+    /// characters; a lead that is then too long loses its end.
     public func title(limit: Int) -> String {
         guard title.count > limit, !host.isEmpty else { return title }
-        return "\(lead) …\(host.suffix(max(16, limit - lead.count - 2)))"
+        guard limit > 2 else { return String(title.prefix(max(0, limit))) }
+        let room = limit - 2
+        let keep = min(host.count, min(room, max(12, room - min(lead.count, room))))
+        return "\(lead.prefix(max(0, room - keep))) …\(host.suffix(max(0, keep)))"
     }
 }
 

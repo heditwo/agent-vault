@@ -1,16 +1,25 @@
 //! The iroh endpoint that the desktop apps connect to. iroh proves the key of each device, and
 //! every request except pairing needs a key that is in the list of paired devices.
 
-use std::{fmt, fs, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    fmt, fs, io,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use agent_vault_protocol::{ALPN, MAX_MESSAGE, NOT_PAIRED, Request, wipe};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
-    endpoint::{Connection, presets},
+    endpoint::{Connection, QuicTransportConfig, VarInt, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use super::{
     Devices,
@@ -30,6 +39,11 @@ const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest request that the broker reads. The largest real one is a passkey registration
 /// with its certificates, some kilobytes.
 const MAX_REQUEST: usize = 64 * 1024;
+/// A real client holds one connection for a long poll and the commands.
+const PAIRED_CONNECTIONS: usize = 16;
+/// A peer that is not paired must not take the places of the person's apps.
+const UNPAIRED_CONNECTIONS: usize = 4;
+const TOO_MANY_CONNECTIONS: &[u8] = b"Too many connections.";
 
 const ANSWERED: &str = "This request was already answered or expired.";
 
@@ -193,6 +207,8 @@ async fn handle(app: &App, device: EndpointId, request: Request) -> Outcome {
         Request::Unpair => {
             paired_device(devices, device)?;
             devices.unpair(device).await?;
+            // The approvals that this device gave must not stay valid without it.
+            app.approvals.forget_grants();
             done(json!({}))
         }
         Request::RegisterPush { push } => {
@@ -234,8 +250,67 @@ fn check_push(push: &agent_vault_protocol::PushRegistration) -> Result<(), Strin
     Ok(())
 }
 
+/// The open connections of peers that are not paired, in the order of their arrival. A new
+/// connection above the limit takes the place of the oldest one: a peer that is not paired must
+/// not block the pairing of the person's devices.
+struct UnpairedPlaces<T> {
+    open: Arc<Mutex<Vec<Held<T>>>>,
+    next: AtomicU64,
+    limit: usize,
+}
+
+struct Held<T> {
+    id: u64,
+    value: T,
+}
+
+/// The place of one connection. It goes back when this value is dropped: when the connection
+/// ends, or when it pairs.
+struct UnpairedPlace<T> {
+    open: Arc<Mutex<Vec<Held<T>>>>,
+    id: u64,
+}
+
+impl<T> UnpairedPlaces<T> {
+    fn new(limit: usize) -> Self {
+        UnpairedPlaces { open: Arc::new(Mutex::new(Vec::new())), next: AtomicU64::new(0), limit }
+    }
+
+    /// Takes a place for a new connection, in place of the oldest when all are taken. Returns
+    /// the value of the connection that lost its place, for the caller to close.
+    fn admit(&self, value: T) -> (UnpairedPlace<T>, Option<T>) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut open = self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lost = (open.len() >= self.limit).then(|| open.remove(0).value);
+        open.push(Held { id, value });
+        drop(open);
+        (UnpairedPlace { open: self.open.clone(), id }, lost)
+    }
+}
+
+impl<T> Drop for UnpairedPlace<T> {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        open.retain(|held| held.id != self.id);
+    }
+}
+
 #[derive(Clone)]
-struct ApprovalProtocol(Arc<App>);
+struct ApprovalProtocol {
+    app: Arc<App>,
+    paired: Arc<Semaphore>,
+    unpaired: Arc<UnpairedPlaces<Connection>>,
+}
+
+impl ApprovalProtocol {
+    fn new(app: Arc<App>) -> Self {
+        ApprovalProtocol {
+            app,
+            paired: Arc::new(Semaphore::new(PAIRED_CONNECTIONS)),
+            unpaired: Arc::new(UnpairedPlaces::new(UNPAIRED_CONNECTIONS)),
+        }
+    }
+}
 
 impl fmt::Debug for ApprovalProtocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -246,8 +321,37 @@ impl fmt::Debug for ApprovalProtocol {
 impl ProtocolHandler for ApprovalProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let device = connection.remote_id();
-        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-            let app = self.0.clone();
+        // A peer that pairs gives its place back, so that a later connection cannot close it as
+        // the oldest one and it does not use a place of the peers that are not paired.
+        let mut place = None;
+        let _slot = if self.app.devices.paired.find(device).is_some() {
+            let Ok(slot) = self.paired.clone().try_acquire_owned() else {
+                connection.close(VarInt::from_u32(0), TOO_MANY_CONNECTIONS);
+                return Ok(());
+            };
+            Some(slot)
+        } else {
+            let (taken, lost) = self.unpaired.admit(connection.clone());
+            if let Some(lost) = lost {
+                lost.close(VarInt::from_u32(0), TOO_MANY_CONNECTIONS);
+            }
+            place = Some(taken);
+            None
+        };
+        let leave = Arc::new(tokio::sync::Notify::new());
+        loop {
+            let (mut send, mut recv) = tokio::select! {
+                _ = leave.notified(), if place.is_some() => {
+                    place = None;
+                    continue;
+                }
+                accepted = connection.accept_bi() => match accepted {
+                    Ok(streams) => streams,
+                    Err(_) => break,
+                },
+            };
+            let app = self.app.clone();
+            let leave = leave.clone();
             tokio::spawn(async move {
                 let read = tokio::time::timeout(REQUEST_READ_TIMEOUT, recv.read_to_end(MAX_REQUEST)).await;
                 let Ok(Ok(bytes)) = read else { return };
@@ -255,7 +359,15 @@ impl ProtocolHandler for ApprovalProtocol {
                 // The request can hold a master password.
                 wipe(bytes);
                 let outcome = match request {
-                    Ok(request) => handle(&app, device, request).await,
+                    Ok(request) => {
+                        let pairs =
+                            matches!(&request, Request::PairStart { passkey: false, .. } | Request::PairFinish { .. });
+                        let outcome = handle(&app, device, request).await;
+                        if pairs && outcome.is_ok() {
+                            leave.notify_one();
+                        }
+                        outcome
+                    }
                     Err(_) => Err("The request is not valid.".into()),
                 };
                 let bytes = match outcome {
@@ -272,6 +384,17 @@ impl ProtocolHandler for ApprovalProtocol {
         }
         Ok(())
     }
+}
+
+/// The protocol has no unidirectional streams, and a request is at most `MAX_REQUEST`. A peer
+/// that is not paired must not make the broker hold the default buffers of many streams.
+fn transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(8))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .stream_receive_window(VarInt::from_u32(128 * 1024))
+        .receive_window(VarInt::from_u32(1024 * 1024))
+        .build()
 }
 
 /// The broker's own key. The paired apps know the broker by it, so a new key means that each
@@ -300,17 +423,18 @@ pub async fn serve(app: Arc<App>) -> Option<Router> {
         }
     };
     app.devices.push.set_key(key.clone());
-    let endpoint = match Endpoint::builder(presets::N0).secret_key(key).bind().await {
-        Ok(endpoint) => endpoint,
-        Err(e) => {
-            log::event(json!({ "event": "devices_failed", "error": e.to_string() }));
-            return None;
-        }
-    };
+    let endpoint =
+        match Endpoint::builder(presets::N0).transport_config(transport_config()).secret_key(key).bind().await {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                log::event(json!({ "event": "devices_failed", "error": e.to_string() }));
+                return None;
+            }
+        };
     let id = endpoint.id();
     let _ = app.devices.endpoint.set(id);
     let ports: Vec<u16> = endpoint.bound_sockets().iter().map(|socket| socket.port()).collect();
-    let router = Router::builder(endpoint).accept(ALPN, ApprovalProtocol(app.clone())).spawn();
+    let router = Router::builder(endpoint).accept(ALPN, ApprovalProtocol::new(app.clone())).spawn();
     log::event(json!({ "event": "devices_listening", "endpoint": id.to_string(), "ports": ports }));
     Some(router)
 }
