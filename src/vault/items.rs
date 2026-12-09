@@ -7,7 +7,6 @@ use rbw::{
     db::EntryData,
     locked::{Keys, PrivateKey},
 };
-use serde_json::{Map, Value};
 
 use super::Kind;
 
@@ -258,15 +257,6 @@ impl Entry {
     /// The saved TOTP key, as Bitwarden has it.
     pub fn one_time_key(&self) -> Option<&str> {
         self.value("totp")
-    }
-
-    pub fn released(&self, kind: Kind) -> Value {
-        let mut released = Map::new();
-        released.insert("name".into(), self.name.clone().into());
-        for field in kind.released_fields() {
-            released.insert((*field).into(), self.value(field).into());
-        }
-        Value::Object(released)
     }
 }
 

@@ -4,8 +4,9 @@
 //!
 //! | Module | Contents |
 //! | --- | --- |
-//! | `http`, `mcp` | The ways in for programs: the HTTP API and the MCP tools. |
-//! | `secrets`, `writes` | The requests: read an item, change a password or save a new login. |
+//! | `http`, `mcp` | The way in for agents: the MCP tools at `/mcp`, the only route of the HTTP server. |
+//! | `secrets`, `writes` | The requests: fill or read an item, change a password or save a new login. |
+//! | `fill`, `browse` | The fill of vault values into the agent's browser tab, through the broker's own browse client. |
 //! | `approvals`, `prompt` | Who may get what, and the text the person decides from. |
 //! | `vault`, `devices`, `push`, `github` | The outside: the Bitwarden vault, the paired devices, the iPhone's pushes, the desktop builds on GitHub. |
 //! | `control`, `cli` | The person's way in: the control socket and the subcommands that use it. |
@@ -13,12 +14,14 @@
 
 mod app;
 mod approvals;
+mod browse;
 mod cli;
 mod codes;
 mod config;
 mod control;
 mod devices;
 mod files;
+mod fill;
 mod github;
 mod history;
 mod http;

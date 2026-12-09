@@ -1,13 +1,18 @@
-//! Reading from the vault: a login, a card, or an identity, after the person approves.
+//! Reading from the vault after the person approves: the broker fills a login, a card or an
+//! identity into the agent's browser tab itself (see `fill`). No value goes to the agent.
 
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::json;
 
+use rbw::api::UriMatchType;
+
 use crate::{
     app::App,
     approvals::{self, Ask, Caller, Subject},
+    browse,
+    fill::{self, FieldKind, Rule, Target, Values, Website},
     log, prompt,
     reply::Reply,
     site::Site,
@@ -24,8 +29,6 @@ pub struct SecretRequest {
     pub name: Option<String>,
     pub user: Option<String>,
     pub reason: Option<String>,
-    #[serde(default)]
-    pub totp: bool,
 }
 
 /// A value from a request: `None` when it is missing or blank.
@@ -79,33 +82,47 @@ fn wanted(kind: Kind, entry: &Entry) -> Wanted {
     }
 }
 
-pub async fn release(app: &Arc<App>, caller: &Caller, request: SecretRequest) -> Result<Reply, Reply> {
+/// A request that passed its checks, with the item that it is for.
+struct Found {
+    entry: Entry,
+    site: Site,
+    reason: String,
+    /// For the log: the type, the host and the item.
+    item: serde_json::Value,
+}
+
+fn usage_error(request: &SecretRequest) -> Result<(Site, String), Reply> {
     const USAGE: &str = "Send 'url' (the page where the values go, an http or https URL) and 'reason'.";
-    let kind = request.kind;
-    let name = given(&request.name);
-    if name.is_some_and(|name| name.chars().count() > MAX_NAME) {
+    if given(&request.name).is_some_and(|name| name.chars().count() > MAX_NAME) {
         return Err(Reply::bad_request("'name' must be at most 200 characters."));
     }
     let reason = prompt::clean(request.reason.as_deref().unwrap_or(""), prompt::MAX_REASON);
     let site = Site::parse(request.url.as_deref().unwrap_or("")).filter(|_| !reason.is_empty());
-    let Some(site) = site else {
-        return Err(Reply::bad_request(USAGE));
-    };
+    site.map(|site| (site, reason)).ok_or_else(|| Reply::bad_request(USAGE))
+}
 
+async fn find(app: &Arc<App>, request: &SecretRequest) -> Result<Found, Reply> {
+    let kind = request.kind;
+    let (site, reason) = usage_error(request)?;
     if !app.vault.is_unlocked().await {
         return Err(Reply::vault_locked());
     }
     let entry = match kind {
         Kind::Login => app.vault.find_login(&site, given(&request.user)).await?,
-        Kind::Card | Kind::Identity => app.vault.find_named(kind, name).await?,
+        Kind::Card | Kind::Identity => app.vault.find_named(kind, given(&request.name)).await?,
     };
     let item = json!({ "type": kind.as_str(), "host": site.host, "entry": entry.name() });
     let mut requested = item.clone();
     requested["event"] = "request".into();
     requested["reason"] = reason.clone().into();
     log::event(requested);
+    Ok(Found { entry, site, reason, item })
+}
 
-    let mut wanted = wanted(kind, &entry);
+/// Asks the person, or uses a grant that covers the request.
+async fn approve(app: &Arc<App>, caller: &Caller, kind: Kind, found: &Found) -> Result<(), Reply> {
+    let Found { entry, site, reason, item } = found;
+    let mut wanted = wanted(kind, entry);
     if !site.is_encrypted() {
         wanted.facts.push(prompt::NOT_ENCRYPTED);
     }
@@ -117,28 +134,146 @@ pub async fn release(app: &Arc<App>, caller: &Caller, request: SecretRequest) ->
             &site.host,
             &wanted.summary,
             &wanted.item,
-            &reason,
+            reason,
             &wanted.facts,
         ),
         single_use: kind == Kind::Card,
         log: caller.tag(item.clone()),
     };
     approvals::request(app, Subject::new(caller, site.target(), entry.id()), ask).await.refusal()?;
-
-    let mut released = entry.released(kind);
-    if kind == Kind::Login
-        && request.totp
-        && entry.has_one_time_code()
-        && let Some(code) = app.vault.one_time_code(entry.id()).await
-    {
-        released["totp"] = code.into();
-    }
     // The vault can lock while the request waits for the person.
     if !app.vault.is_unlocked().await {
         return Err(Reply::vault_locked());
     }
-    let mut done = item;
-    done["event"] = "released".into();
-    log::event(done);
-    Ok(Reply::ok(released))
+    Ok(())
+}
+
+const LOGIN_FIELDS: [FieldKind; 3] = [FieldKind::Username, FieldKind::Password, FieldKind::Totp];
+const IDENTITY_FIELDS: [FieldKind; 15] = [
+    FieldKind::Title,
+    FieldKind::FirstName,
+    FieldKind::MiddleName,
+    FieldKind::LastName,
+    FieldKind::FullName,
+    FieldKind::Email,
+    FieldKind::Phone,
+    FieldKind::Address1,
+    FieldKind::Address2,
+    FieldKind::Address3,
+    FieldKind::City,
+    FieldKind::State,
+    FieldKind::PostalCode,
+    FieldKind::Country,
+    FieldKind::Username,
+];
+const CARD_FIELDS: [FieldKind; 6] = [
+    FieldKind::CardholderName,
+    FieldKind::Number,
+    FieldKind::ExpMonth,
+    FieldKind::ExpYear,
+    FieldKind::Exp,
+    FieldKind::Code,
+];
+
+/// A card's values as forms want them: the month with two digits, and MM/YY for one field.
+fn card_values(entry: &Entry) -> Values {
+    let month = entry.field("exp_month").map(|month| format!("{:0>2}", month.trim()));
+    let year = entry.field("exp_year").map(str::trim);
+    let short_year = year.map(|year| {
+        let digits: Vec<char> = year.chars().collect();
+        digits[digits.len().saturating_sub(2)..].iter().collect::<String>()
+    });
+    let exp = month.as_deref().zip(short_year).map(|(month, year)| format!("{month}/{year}"));
+    Values::new()
+        .with(FieldKind::CardholderName, entry.field("cardholder_name"))
+        .with(FieldKind::Number, entry.field("number"))
+        .with(FieldKind::ExpMonth, month.as_deref())
+        .with(FieldKind::ExpYear, year)
+        .with(FieldKind::Exp, exp.as_deref())
+        .with(FieldKind::Code, entry.field("code"))
+}
+
+/// An identity's values. The SSN, passport and license numbers are never here.
+fn identity_values(entry: &Entry) -> Values {
+    let names = ["first_name", "middle_name", "last_name"];
+    let full_name: Vec<&str> = names.iter().filter_map(|name| entry.field(name)).map(str::trim).collect();
+    let full_name = full_name.join(" ");
+    let field = |name: &str| entry.field(name);
+    Values::identity()
+        .with(FieldKind::Title, field("title"))
+        .with(FieldKind::FirstName, field("first_name"))
+        .with(FieldKind::MiddleName, field("middle_name"))
+        .with(FieldKind::LastName, field("last_name"))
+        .with(FieldKind::FullName, Some(full_name.as_str()).filter(|name| !name.is_empty()))
+        .with(FieldKind::Email, field("email"))
+        .with(FieldKind::Phone, field("phone"))
+        .with(FieldKind::Address1, field("address1"))
+        .with(FieldKind::Address2, field("address2"))
+        .with(FieldKind::Address3, field("address3"))
+        .with(FieldKind::City, field("city"))
+        .with(FieldKind::State, field("state"))
+        .with(FieldKind::PostalCode, field("postal_code"))
+        .with(FieldKind::Country, field("country"))
+        .with(FieldKind::Username, field("username"))
+}
+
+/// Fills a login, a card or an identity into the agent's browser tab, after the person approves. The agent
+/// gets only fixed codes.
+pub async fn fill(app: &Arc<App>, caller: &Caller, request: SecretRequest, target: Target) -> Result<Reply, Reply> {
+    let kind = request.kind;
+    let allowed: &[FieldKind] = match kind {
+        Kind::Login => &LOGIN_FIELDS,
+        Kind::Card => &CARD_FIELDS,
+        Kind::Identity => &IDENTITY_FIELDS,
+    };
+    target.validate(allowed)?;
+    let found = find(app, &request).await?;
+    let rule = match kind {
+        Kind::Login => Rule::Login(app.vault.login_websites(found.entry.id()).await),
+        Kind::Card => Rule::Card(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
+        Kind::Identity => Rule::Identity(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
+    };
+    let entry = &found.entry;
+    let values = |code: Option<&str>| match kind {
+        Kind::Login => Values::new()
+            .with(FieldKind::Username, entry.username())
+            .with(FieldKind::Password, entry.password())
+            .with(FieldKind::Totp, code),
+        Kind::Card => card_values(entry),
+        Kind::Identity => identity_values(entry),
+    };
+    // The code changes each 30 seconds, so the check before the prompt uses a stand-in of its
+    // usual length.
+    let stand_in = entry.has_one_time_code().then_some("000000");
+    let program = browse::program(app.config.browse.as_deref());
+    fill::precheck(program.as_deref(), &target, &rule, Some(&values(stand_in)))
+        .await
+        .map_err(|failure| failure.reply())?;
+    approve(app, caller, kind, &found).await?;
+
+    let code = match target.refs.contains_key(&FieldKind::Totp) {
+        true => app.vault.one_time_code(entry.id()).await,
+        false => None,
+    };
+    let values = values(code.as_deref());
+    let outcome = fill::run(program.as_deref(), &target, &rule, &values).await;
+    let mut line = caller.tag(found.item.clone());
+    match &outcome {
+        Ok(filled) => {
+            line["event"] = "filled".into();
+            line["fields"] = filled.body()["filled"].clone();
+        }
+        Err(failure) => {
+            line["event"] = "fill_failed".into();
+            line["error"] = failure.code.as_str().into();
+            line["step"] = failure.body()["step"].clone();
+        }
+    }
+    log::event(line);
+    let mut extra = json!({ "name": entry.name() });
+    if kind == Kind::Login {
+        extra["username"] = entry.username().into();
+    }
+    let reply = fill::reply(&outcome, &values, extra);
+    if reply.status.is_success() { Ok(reply) } else { Err(reply) }
 }

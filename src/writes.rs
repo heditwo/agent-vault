@@ -1,7 +1,8 @@
 //! Writing to the vault: a password change, a new login, or a TOTP key for a login. The broker
-//! makes the password and gives it to the agent, and saves it to Bitwarden only after the agent
-//! confirms that the site accepted it. Each change is on disk before the agent has the password,
-//! so it cannot be lost.
+//! makes the password and fills it into the agent's browser tab itself (see `fill`): the agent
+//! never gets it. The broker saves it to Bitwarden only after the agent confirms that the site
+//! accepted it. Each change is on disk before the broker fills the password, so it cannot be
+//! lost.
 //!
 //! A file in the pending directory is JSON. `id`, `op`, `status`, `host`, `url`, `name`,
 //! `username`, `entry_id`, `created` and `caller` are plain, so `agent-vault pending` lists them
@@ -22,10 +23,14 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use rbw::api::UriMatchType;
+
 use crate::{
     app::App,
     approvals::{self, Ask, Caller, Subject},
-    files, log, prompt,
+    browse, files,
+    fill::{self, FieldKind, Rule, Target, Values, Website},
+    log, prompt,
     reply::Reply,
     secrets::given,
     site::Site,
@@ -137,8 +142,30 @@ pub struct WriteRequest {
     pub reason: Option<String>,
     pub length: Option<u32>,
     pub symbols: Option<bool>,
-    /// A TOTP key to save with the login: `/create` and `/totp` only.
+    /// A TOTP key to save with the login: save_new_login and save_totp only.
     pub totp: Option<String>,
+    /// change_password and save_new_login: the fields to fill as soon as the write starts.
+    pub fill: Option<Target>,
+}
+
+#[derive(Deserialize)]
+pub struct WriteFill {
+    pub write_id: String,
+    pub fill: Target,
+}
+
+const CHANGE_FIELDS: [FieldKind; 4] =
+    [FieldKind::Username, FieldKind::OldPassword, FieldKind::NewPassword, FieldKind::ConfirmPassword];
+const CREATE_FIELDS: [FieldKind; 3] = [FieldKind::Username, FieldKind::Password, FieldKind::ConfirmPassword];
+
+/// What a fill of an open write needs. The passwords are secrets.
+struct Fillable {
+    op: Op,
+    url: String,
+    entry_id: Option<String>,
+    username: Option<String>,
+    old_password: Option<String>,
+    new_password: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +245,26 @@ impl Writes {
         }
     }
 
+    /// The values of an open write for a fill. The write stays open. Only the caller that
+    /// started it can fill it.
+    fn fillable(&self, caller: &Caller, id: &str) -> Result<Fillable, Reply> {
+        let open = self.open.lock().unwrap();
+        match open.get(id) {
+            Some(write) if write.expires > Instant::now() && write.scope == caller.scope => Ok(Fillable {
+                op: write.op,
+                url: write.url.clone(),
+                entry_id: write.entry_id.clone(),
+                username: write.username.clone(),
+                old_password: write.old_password.clone(),
+                new_password: write.new_password.clone(),
+            }),
+            _ => Err(Reply::error(
+                StatusCode::NOT_FOUND,
+                "No open change has this write_id for this session. It was finished, it expired, or another session started it.",
+            )),
+        }
+    }
+
     fn take_expired(&self) -> Vec<PendingWrite> {
         let now = Instant::now();
         let mut open = self.open.lock().unwrap();
@@ -281,9 +328,11 @@ fn code_now(key: &str) -> Result<String, Reply> {
 }
 
 pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> Result<Reply, Reply> {
-    // A TOTP key goes only through `/totp`, which has its own prompt.
+    // A TOTP key goes only through save_totp, which has its own prompt.
     if request.totp.is_some() {
-        return Err(Reply::bad_request("/change does not accept 'totp'. Use /totp to save a TOTP key."));
+        return Err(Reply::bad_request(
+            "change_password does not accept a TOTP key. Use save_totp to save a TOTP key.",
+        ));
     }
     edit(app, caller, request, Op::Change).await
 }
@@ -291,6 +340,9 @@ pub async fn change(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
 pub async fn set_totp(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> Result<Reply, Reply> {
     if given(&request.totp).is_none() {
         return Err(Reply::bad_request("Send 'totp': the TOTP key to save."));
+    }
+    if request.fill.is_some() {
+        return Err(Reply::bad_request("save_totp has no fill. Give the 'code' from the answer to the site."));
     }
     edit(app, caller, request, Op::Totp).await
 }
@@ -311,6 +363,9 @@ fn edit_ask(op: Op, entry: &Entry) -> (&'static str, &'static str, String, Vec<&
 
 async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) -> Result<Reply, Reply> {
     let checked = check(&request)?;
+    if let Some(target) = &request.fill {
+        target.validate(&CHANGE_FIELDS)?;
+    }
     if !app.vault.is_unlocked().await {
         return Err(Reply::vault_locked());
     }
@@ -320,6 +375,10 @@ async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) ->
     let name = entry.name().to_owned();
     if let Some(id) = app.writes.open_for(op, host, entry.id()) {
         return Err(busy(id));
+    }
+    if let Some(target) = &request.fill {
+        let rule = Rule::Login(app.vault.login_websites(entry.id()).await);
+        precheck(app, target, &rule).await?;
     }
     let kind = if op == Op::Totp { "totp" } else { "change" };
     log::event(json!({ "event": "request", "type": kind, "host": host, "entry": name, "reason": checked.reason }));
@@ -375,20 +434,17 @@ async fn edit(app: &Arc<App>, caller: &Caller, request: WriteRequest, op: Op) ->
         "name": name,
         "username": entry.username(),
     });
-    if let Some(new_password) = new_password {
-        started["old_password"] = entry.password().into();
-        started["new_password"] = new_password.into();
-    }
     if let Some(code) = code {
         started["code"] = code.into();
     }
     started["expires_in"] = app.config.write_timeout.as_secs().into();
     started["next"] = match op {
         Op::Totp => "If the site asks for a code to turn on two-step login, give it 'code' and confirm only if it accepted the code. Else confirm now. Cancel with write_id if the site refused it.",
-        _ => "Fill the site's change-password form, then confirm (only if the site accepted it) or cancel with write_id.",
+        _ if request.fill.is_some() => "Submit the form if 'submitted' is false, and look at the page. Then confirm (only if the site accepted it) or cancel with write_id.",
+        _ => "Fill the site's change-password form with fill_write, then confirm (only if the site accepted it) or cancel with write_id.",
     }
     .into();
-    Ok(Reply::ok(started))
+    started_with_fill(app, caller, &id, started, request.fill).await
 }
 
 /// A name or user name from the agent goes to the vault and to `agent-vault pending` as it is,
@@ -402,6 +458,9 @@ fn plain<'a>(value: &'a str, field: &str) -> Result<&'a str, Reply> {
 
 pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> Result<Reply, Reply> {
     let checked = check(&request)?;
+    if let Some(target) = &request.fill {
+        target.validate(&CREATE_FIELDS)?;
+    }
     let host = checked.site.host.as_str();
     let Some(user) = given(&request.user) else {
         return Err(Reply::bad_request("Send 'user': the username or email for the new account."));
@@ -415,11 +474,14 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
     if matches!(app.vault.find_login(&checked.site, Some(&user)).await, Ok(_) | Err(LookupError::NeedsMasterPassword)) {
         return Err(Reply::error(
             StatusCode::CONFLICT,
-            "A login for this site and user already exists. Use /change to change its password.",
+            "A login for this site and user already exists. Use change_password to change its password.",
         ));
     }
     if let Some(id) = app.writes.open_for(Op::Create, host, &user) {
         return Err(busy(id));
+    }
+    if let Some(target) = &request.fill {
+        precheck(app, target, &new_login_rule(&checked.site.origin)).await?;
     }
     log::event(json!({ "event": "request", "type": "create", "host": host, "entry": name, "reason": checked.reason }));
 
@@ -481,15 +543,96 @@ pub async fn create(app: &Arc<App>, caller: &Caller, request: WriteRequest) -> R
         "write_id": id,
         "name": name,
         "username": user,
-        "password": password,
     });
     if let Some(code) = code {
         started["code"] = code.into();
     }
     started["expires_in"] = app.config.write_timeout.as_secs().into();
-    started["next"] =
-        "Fill the site's sign-up form, then confirm (only if the site accepted it) or cancel with write_id.".into();
-    Ok(Reply::ok(started))
+    started["next"] = if request.fill.is_some() {
+        "Submit the form if 'submitted' is false, and look at the page. Then confirm (only if the site accepted it) or cancel with write_id."
+    } else {
+        "Fill the site's sign-up form with fill_write, then confirm (only if the site accepted it) or cancel with write_id."
+    }
+    .into();
+    started_with_fill(app, caller, &id, started, request.fill).await
+}
+
+/// A new login has no item yet: the site of the request is its only website.
+fn new_login_rule(origin: &str) -> Rule {
+    Rule::Login(vec![Website { uri: origin.to_owned(), match_type: Some(UriMatchType::Host) }])
+}
+
+async fn precheck(app: &App, target: &Target, rule: &Rule) -> Result<(), Reply> {
+    let program = browse::program(app.config.browse.as_deref());
+    fill::precheck(program.as_deref(), target, rule, None).await.map_err(|failure| failure.reply())
+}
+
+/// The answer to a started write, with the result of its first fill. A failed fill keeps the
+/// write open, so the answer also has its write_id.
+async fn started_with_fill(
+    app: &Arc<App>,
+    caller: &Caller,
+    id: &str,
+    started: Value,
+    target: Option<Target>,
+) -> Result<Reply, Reply> {
+    let Some(target) = target else {
+        return Ok(Reply::ok(started));
+    };
+    let filled = fill_open(app, caller, id, &target).await;
+    let failed = filled.is_err();
+    let (Ok(mut reply) | Err(mut reply)) = filled;
+    if failed {
+        reply.body["next"] =
+            "The write is open. Follow the hint, then call fill_write with write_id. Cancel with write_id if you cannot fill the form."
+                .into();
+    }
+    if let (Value::Object(body), Value::Object(started)) = (&mut reply.body, started) {
+        for (key, value) in started {
+            body.entry(key).or_insert(value);
+        }
+    }
+    if reply.status.is_success() { Ok(reply) } else { Err(reply) }
+}
+
+/// Fills the passwords of an open write into the agent's tab. Needs no new approval: the write
+/// was approved, and only its own session can fill it.
+pub async fn fill_write(app: &Arc<App>, caller: &Caller, request: WriteFill) -> Result<Reply, Reply> {
+    fill_open(app, caller, &request.write_id, &request.fill).await
+}
+
+async fn fill_open(app: &Arc<App>, caller: &Caller, id: &str, target: &Target) -> Result<Reply, Reply> {
+    let write = app.writes.fillable(caller, id)?;
+    let (allowed, rule): (&[FieldKind], Rule) = match write.op {
+        Op::Change => {
+            let entry = write.entry_id.as_deref().unwrap_or_default();
+            (&CHANGE_FIELDS, Rule::Login(app.vault.login_websites(entry).await))
+        }
+        Op::Create => (&CREATE_FIELDS, new_login_rule(&write.url)),
+        Op::Totp => return Err(Reply::bad_request("A TOTP key has no fill. Give the 'code' to the site.")),
+    };
+    target.validate(allowed)?;
+    if !app.vault.is_unlocked().await {
+        return Err(Reply::vault_locked());
+    }
+    let new = write.new_password.as_deref();
+    let values = Values::new()
+        .with(FieldKind::Username, write.username.as_deref())
+        .with(FieldKind::OldPassword, write.old_password.as_deref())
+        .with(FieldKind::NewPassword, new)
+        .with(FieldKind::Password, new)
+        .with(FieldKind::ConfirmPassword, new);
+    let program = browse::program(app.config.browse.as_deref());
+    let outcome = fill::run(program.as_deref(), target, &rule, &values).await;
+    let mut line = json!({ "event": "write_filled", "write_id": id, "op": write.op });
+    if let Err(failure) = &outcome {
+        line["event"] = "write_fill_failed".into();
+        line["error"] = failure.code.as_str().into();
+        line["step"] = failure.body()["step"].clone();
+    }
+    log::event(caller.tag(line));
+    let reply = fill::reply(&outcome, &values, json!({ "write_id": id }));
+    if reply.status.is_success() { Ok(reply) } else { Err(reply) }
 }
 
 async fn save_to_vault(app: &App, write: &PendingWrite) -> Result<(), String> {

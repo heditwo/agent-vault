@@ -32,7 +32,7 @@ use self::{
     server::{LoginRefusal, RequestError, Server},
     store::{Account, Cache, Session, Store},
 };
-use crate::{app::App, log, reply::Reply, site::Site};
+use crate::{app::App, fill::Website, log, reply::Reply, site::Site};
 
 pub use self::server::DEFAULT_SERVER;
 
@@ -60,31 +60,6 @@ impl Kind {
             Kind::Login => "login",
             Kind::Card => "card",
             Kind::Identity => "identity",
-        }
-    }
-
-    /// The only fields an agent gets. An identity has more (SSN, passport and license numbers),
-    /// and those never leave the broker.
-    fn released_fields(self) -> &'static [&'static str] {
-        match self {
-            Kind::Login => &["username", "password"],
-            Kind::Card => &["cardholder_name", "brand", "number", "exp_month", "exp_year", "code"],
-            Kind::Identity => &[
-                "title",
-                "first_name",
-                "middle_name",
-                "last_name",
-                "email",
-                "phone",
-                "address1",
-                "address2",
-                "address3",
-                "city",
-                "state",
-                "postal_code",
-                "country",
-                "username",
-            ],
         }
     }
 }
@@ -715,6 +690,30 @@ impl Vault {
             return Err(LookupError::NeedsMasterPassword);
         }
         Entry::open(&keys, found).map_err(LookupError::Unreadable)
+    }
+
+    /// The websites saved in a login, for the origin check of a fill. A website with the match
+    /// type Never covers nothing, so it is not in the list.
+    pub async fn login_websites(&self, id: &str) -> Vec<Website> {
+        let Some((keys, cache)) = self.unlocked() else {
+            return Vec::new();
+        };
+        let Some(entry) = cache.entries.iter().find(|entry| entry.id == id) else {
+            return Vec::new();
+        };
+        let rbw::db::EntryData::Login { uris, .. } = &entry.data else {
+            return Vec::new();
+        };
+        let Ok(key) = keys.key_of(entry) else {
+            return Vec::new();
+        };
+        uris.iter()
+            .filter(|uri| uri.match_type != Some(rbw::api::UriMatchType::Never))
+            .filter_map(|uri| {
+                let saved = items::decrypt(&key, &uri.uri).ok()?;
+                Some(Website { uri: saved, match_type: uri.match_type })
+            })
+            .collect()
     }
 
     /// A card or an identity by name. Without a name, the only item of that kind.

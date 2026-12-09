@@ -17,9 +17,10 @@ The broker's modules:
 
 | Module | Contents |
 | --- | --- |
-| `http`, `mcp` | The ways in for programs. |
+| `http`, `mcp` | The ways in for programs. `http` serves only `/mcp` on 127.0.0.1. |
 | `control`, `cli` | The control socket and the subcommands that use it. The master password goes only here. |
-| `secrets`, `writes` | Read an item. Change a password, save a new login, or save a TOTP key. |
+| `secrets`, `writes` | Fill a login, a card or an identity. Change a password, save a new login, or save a TOTP key. No secret or identity value goes to the agent. |
+| `fill`, `browse` | `browse` is the client for the `browse mcp` program, which the broker starts for each check and each fill. `fill` has the self-check of browse, the scripts, the origin rules (with the list of payment providers), the fixed error codes and the scrub of results. |
 | `codes` | The code for a TOTP key from the agent, and the accounts of a Google Authenticator export. |
 | `approvals`, `prompt` | Who may get what, and the text that the person decides from. |
 | `vault/` | The Bitwarden vault, on rbw's library: `store`, `server`, `items`, `limit`. |
@@ -50,6 +51,79 @@ shellcheck --exclude=SC2016 agent-vault install.sh
 CI builds with Rust 1.100.1. To change the version, change `toolchain:` in each workflow.
 
 `install.sh --prefix DIR` installs the files under `DIR` and starts nothing.
+
+## Live fill test
+
+The checks above do not drive a browser. Three tests fill dummy values into a real browser tab, through `browse`. CI does not run them (`#[ignore]`). Start `browse` first: the relay and the Chrome extension must be connected. The tests print only codes.
+
+Login test:
+
+1. Open https://the-internet.herokuapp.com/login in a browse tab. Take an interactive snapshot. Note the tab and the refs of the username input, the password input and the Login button.
+2. Make a token file with two lines of dummy values. Use a shell command, so that OpenCode does not record the values as a file write:
+
+   ```sh
+   printf 'user-%s\npass-%s\n' "$(openssl rand -hex 6)" "$(openssl rand -hex 6)" > /tmp/av-e2e-tokens
+   ```
+
+3. Run the test:
+
+   ```sh
+   AV_E2E_TAB=12 AV_E2E_USER_REF=e7 AV_E2E_PASS_REF=e8 AV_E2E_SUBMIT_REF=e9 AV_E2E_TOKEN_FILE=/tmp/av-e2e-tokens \
+     cargo test live_fill -- --ignored --nocapture
+   ```
+
+| Variable | Use |
+| --- | --- |
+| `AV_E2E_TAB` | The tab of the login page. |
+| `AV_E2E_USER_REF`, `AV_E2E_PASS_REF` | The refs of the username input and the password input. |
+| `AV_E2E_SUBMIT_REF` | The ref of the Login button. The test needs it, also with `AV_E2E_KEEP`. |
+| `AV_E2E_TOKEN_FILE` | The file with the two dummy values. |
+| `AV_E2E_RO_TAB` | Not necessary. A tab that you opened with `tabs new` and `readOnly:true`. The test then checks `tab_read_only`. |
+| `AV_E2E_KEEP` | Not necessary. Set it (any value) to skip the last case, which clicks the Login button. The page then stays on the login form. |
+
+The test checks the fields without values, and then it tries a wrong site (`origin_mismatch`), a password into a text field (`not_a_password_field`), a ref that does not exist (`ref_not_found`), a button ref that is not a button (`not_a_button`) and a tab that does not exist (`tab_not_found`). With `AV_E2E_RO_TAB`, it also tries the read-only tab. Then it fills both fields, and checks that the reply has no dummy value. Last, it fills both fields again and clicks the Login button (`submitted=true`). The page leaves the login form, so load the page again before the next run.
+
+Card test:
+
+1. Open https://docs.stripe.com/payments/payment-element in a browse tab. Click Card first. Take an interactive snapshot. Note the tab and the refs of the card number, the expiry date and the security code. They are in a Stripe iframe.
+2. Run the test. `AV_E2E_SITE` is the host name of the page. The test uses the public test card of Stripe.
+
+   ```sh
+   AV_E2E_TAB=12 AV_E2E_SITE=docs.stripe.com AV_E2E_NUMBER_REF=e20 AV_E2E_EXP_REF=e21 AV_E2E_CODE_REF=e22 \
+     cargo test live_card -- --ignored --nocapture
+   ```
+
+The test tries the card with the wrong site (`origin_mismatch`), and then it fills the card on the right site. The card rule is the payment-origin rule: the top page must be the site, and the Stripe frame (`https://js.stripe.com`) is in the fixed list of payment providers.
+
+Identity test:
+
+1. Open https://demoqa.com/automation-practice-form in a browse tab. Take an interactive snapshot. Note the tab and the refs of the first name, the last name, the email, the mobile number and the current address (a `textarea`).
+2. Make a token file with 5 lines of dummy values: first name, last name, email, phone and address. The phone must have 10 digits, because the field has `maxlength` 10. Use a shell command, so that OpenCode does not record the values as a file write:
+
+   ```sh
+   printf 'First%s\nLast%s\nav-%s@example.com\n%s\nStreet %s\n' "$(openssl rand -hex 3)" "$(openssl rand -hex 3)" "$(openssl rand -hex 4)" "$(shuf -i 1000000000-9999999999 -n 1)" "$(openssl rand -hex 4)" > /tmp/av-e2e-tokens-identity
+   ```
+
+3. Run the test. `AV_E2E_SITE` is the host name of the page:
+
+   ```sh
+   AV_E2E_TAB=12 AV_E2E_SITE=demoqa.com AV_E2E_FIRST_REF=e10 AV_E2E_LAST_REF=e11 AV_E2E_EMAIL_REF=e12 \
+     AV_E2E_PHONE_REF=e13 AV_E2E_ADDRESS_REF=e14 AV_E2E_TOKEN_FILE=/tmp/av-e2e-tokens-identity \
+     cargo test live_identity -- --ignored --nocapture
+   ```
+
+The test tries the identity with the wrong site (`origin_mismatch`), and then it fills the form on the right site. It checks that the reply has no dummy value. It was run on 2026-12-08: the fill worked, there was no leak, and the `grep` checks below gave 0 for `opencode.db-wal`, the OpenCode logs, the browse directories and the journal.
+
+After a run, look for the dummy values in the places where OpenCode and the broker keep text. The first three commands must show 0. The last command must show nothing (it lists only files with a match):
+
+```sh
+grep -a -c -F -f /tmp/av-e2e-tokens ~/.local/share/opencode/opencode.db-wal
+cat ~/.local/share/opencode/log/* | grep -a -c -F -f /tmp/av-e2e-tokens
+journalctl --user -u agent-vault | grep -a -c -F -f /tmp/av-e2e-tokens
+grep -a -r -c -F -f /tmp/av-e2e-tokens ~/.local/state/browse ~/.local/share/browse | grep -v ':0$'
+```
+
+Use the other token file for the identity test. Then delete the token files.
 
 ## The app's scenes
 
@@ -91,12 +165,10 @@ Add `--theme light` for the light appearance, and `--script FILE.json --tree out
 
 The broker waits for a person, so its own speed limits nothing. This is why it has one thread.
 
-Measured on the release build, with 6 items on a local Vaultwarden (median of 200 requests):
+Measured on the release build, with 6 items on a local Vaultwarden (median of 200 runs):
 
-| Request | Time |
+| Command | Time |
 | --- | --- |
-| `/health`, an unknown route | 0.15 ms |
-| `/secret`, no item matches | 0.16 ms |
 | `agent-vault unlock` (PBKDF2, 100 000 iterations) | 15 ms |
 | `agent-vault lock` | 3 ms |
 | Memory | 23 MB |
@@ -109,4 +181,4 @@ A lookup decrypts the websites of each login, so its time grows with the number 
 | Broker, after a change, release | 19 s |
 | Broker binary | 23.6 MB |
 
-The release profile has no link-time optimization. With it, a clean build took 262 s in place of 87 s, and no request was faster.
+The release profile has no link-time optimization. With it, a clean build took 262 s in place of 87 s, and no command was faster.

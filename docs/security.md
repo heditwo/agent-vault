@@ -8,7 +8,7 @@ The vault:
 
 - The vault keys are only in the broker's memory. The broker sets `PR_SET_DUMPABLE=0`, so other processes of the same user cannot read that memory through `/proc/PID/mem`, ptrace, gdb or a core dump.
 - No file has the master password, a key that is not encrypted, or a decrypted item. The files have the items as Bitwarden encrypts them, and the vault key encrypted with a key that only the master password gives.
-- The master password goes only to the control socket (mode 0600, in a directory with mode 0700) or from a paired PC over its encrypted connection. It never goes to the HTTP API, an argument or an environment variable.
+- The master password goes only to the control socket (mode 0600, in a directory with mode 0700) or from a paired PC over its encrypted connection. It never goes to the MCP server, an argument or an environment variable.
 - After 5 wrong master passwords, each attempt must wait: 30 seconds, then twice as long each time, to a maximum of 10 minutes. The terminal and the paired PCs share this limit.
 - A locked vault gives nothing and sends no prompt. A lock removes all approvals and ends all open prompts: the waiting requests get 503, and an answer after the lock gives nothing, also after the next unlock.
 - The files that the broker writes have mode 0600.
@@ -16,22 +16,24 @@ The vault:
 
 Approvals:
 
-- Only a paired device can approve: the iPhone app or the desktop app. The HTTP API and the MCP tools have no way to approve.
+- Only a paired device can approve: the iPhone app or the desktop app. The MCP tools have no way to approve.
 - The iPhone app asks for Face ID before each approval. The broker does not check this. A tap on a notification only opens the request: only an Approve button starts Face ID.
 - An approval is for one agent session, one site (scheme and host), one vault item and what the prompt showed. For a change, it is also for the values that the change saves. It lasts 15 minutes for a login or an identity, and one use for a card.
 - Two requests that show different prompts, or that save different things, never share a prompt or an approval. The reason is not part of this: a later request with another reason can use the approval of a login.
 - A caller can have at most 3 open prompts, and the broker at most 8. A request above this gets 429.
-- A password change or a TOTP key can be confirmed only by the session that started it.
+- A password change or a TOTP key can be confirmed only by the session that started it. Only that session can fill an open change into a page.
 - The broker does not accept requests from web pages (`Origin` header) or requests with a foreign `Host` header.
 
-What the broker gives:
+What the broker gives and fills:
 
 - The broker accepts only `http` and `https` URLs.
-- For a login, the broker returns an item only if one of its saved websites covers the requested page. A saved `https` website, or one without a scheme, covers only `https` pages. A saved `http` website covers `http` and `https` pages. A website with another scheme (`androidapp://`, `iosapp://`) never matches a web page.
-- The match type of a saved website counts. Domain (the default) covers the host and its subdomains: an item for `github.com` matches `gist.github.com`, and an item for `gist.github.com` does not match `github.com`. Host needs the same host, and the same port when the website has one. Exact needs the same URL. StartsWith needs a URL that starts with the website. Never and Regular expression match nothing.
-- For an identity, the broker gives only the name, email, phone and address. It never gives the SSN, passport number or license number.
+- The broker gives no password, no card, no identity value and no TOTP code of a login to the agent. It fills them into the agent's browser tab itself. See [How a fill works](#how-a-fill-works).
+- For a login, the broker finds an item only if one of its saved websites covers the requested page. A saved `https` website, or one without a scheme, covers only `https` pages. A saved `http` website covers `http` and `https` pages. A website with another scheme (`androidapp://`, `iosapp://`) never matches a web page.
+- The match type of a saved website counts. Domain (the default) covers the host and its subdomains: an item for `github.com` matches `gist.github.com`, and an item for `gist.github.com` does not match `github.com`. Host needs the same host, and the same port when the website has one. Exact needs the same URL. StartsWith needs a URL that starts with the website. Never and Regular expression match nothing. For a fill, see "Exact and StartsWith in a fill" below.
+- For an identity, the broker fills only the title, the name, the email, the phone, the address and the username. It never fills and never gives the SSN, the passport number or the license number. An identity has no company field, because the Bitwarden library that the broker uses (rbw 1.15) has none. No identity value goes to the agent. The agent gets only the item name and the names of the fields that the broker filled.
 - An item with "Master password re-prompt" on is refused.
-- The broker makes the password for a change or a new login, not the agent. It saves to Bitwarden only after the agent confirms that the site accepted it. The API has no way to delete items.
+- The broker makes the password for a change or a new login, not the agent. It fills the password into the form and does not return it. It saves to Bitwarden only after the agent confirms that the site accepted it. The MCP tools have no way to delete items.
+- `agent-vault pending show` is the only way to see the password of a change. It uses the control socket and needs the master password.
 
 Prompts:
 
@@ -41,9 +43,111 @@ Prompts:
 - A card shows only its last 4 digits.
 - Facts that an approval gives beyond the item show on lines of their own, and an app never cuts them: the one-time codes of a login, a TOTP key that replaces the saved key, a TOTP key saved with a new login, and a page that is not encrypted (`http`).
 - A TOTP key that replaces a saved key has its own prompt title. The old key stays in the pending file until the change is saved.
-- `/change` does not accept a TOTP key. A key is saved only through `/totp` or `/create`, each with its own prompt.
+- `change_password` does not accept a TOTP key. A key is saved only through `save_totp` or `save_new_login`, each with its own prompt.
 - The apps keep the end of a long site name in view, and show the broker's fingerprint before they pair.
 - `one_time_code` needs no approval, because it uses only the key that the agent sends. It does not read the vault.
+
+## How a fill works
+
+OpenCode saves the input of each nested tool call, the source of each code-mode script, the return value, and the diffs of file writes, in plain text in its session database. When a nested call fails, OpenCode also puts the call with its input into the model context. In the first design, `get_login` returned the password to the agent's script, and the script gave it to `tools.browse.fill`. So the password went to disk, and sometimes into the model context.
+
+Now no secret is a tool input, a script text, a return value or an error text of the agent. The agent sends only the `tab`, the refs of the fields from its snapshot, and, if it wants, the ref of the submit button (`submit_ref`).
+
+[browse](../README.md#install) is a separate program from another vendor. It has a relay (`browse serve`) and a Chrome extension. Each `browse mcp` process is a client of the relay. The broker starts its own `browse mcp` process for each check and each fill, calls its `execute` tool with the tab and a script, and stops the process. The program is `AGENT_VAULT_BROWSE`, else `browse` in `PATH`, else `~/.local/bin/browse`.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant B as agent-vaultd
+    participant W as browse mcp (own process)
+    participant P as Browser page
+    participant H as Person
+    A->>B: fill_login {url, reason, tab, refs, submit_ref}
+    B->>W: Self-check (browser connected, canary)
+    B->>W: Check script (no values)
+    W->>P: Read each field and the submit button
+    P-->>W: Tag, type, origins, visible
+    W-->>B: What each element is
+    B->>H: Approval prompt
+    H-->>B: Approve
+    B->>W: Fill script (holds the values)
+    W->>P: Check and set each field, click submit
+    W-->>B: Fixed codes
+    B-->>A: {filled, submitted, page} or an error code
+```
+
+The steps:
+
+1. **Self-check of browse.** Before the check, the broker asks `browse status` if a browser is connected. Then it runs a script that holds a random canary, and that throws and catches an error. Then it searches `~/.local/state/browse` and `~/.local/share/browse` (the XDG directories) for the canary. If it finds the canary, browse writes script text to disk. The result is `browse_unsafe`, the log has the event `browse_unsafe`, and the broker does not fill. The broker keeps the result for 10 minutes for each browse version, and it logs `browse_version` when the version changes. The reason: browse 0.0.x wrote the code of each `execute` to session journals, and browse updates itself, so a new version could do it again.
+2. **Check, before the prompt.** A script without values reads each field, and the submit button if there is one: if the ref exists, its frame origin, the origins of the frames around it, its tag and type, if it is visible, and if it is enabled. It also reads the tab list of browse, to see if the tab is read-only. The broker checks this against the rules below. For a login, a card or an identity, the broker also checks, in its own memory, that each field has a value and that the value fits the `maxlength` of the field (`no_value`, `value_too_long`). The values never go to browse in this step. For a TOTP field, the broker uses a stand-in of 6 digits, because the code changes every 30 seconds. For a change or a new login, the check has no values, because the password does not exist yet. A wrong ref, a wrong page, a read-only tab or a value that does not fit ends here, and it uses no approval.
+3. **Approval.** The prompt is the same as for any other request. It shows the site of the request. For a card or an identity, this is the site that the top page must be on. An approval for an identity is for 15 minutes, for one session, one site and one item.
+4. **Fill, after the approval.** The broker checks the fields again, now with the real values, and then sends one fill script. For each field, the script makes one `evaluate` call in the frame of the element. This one call checks the origins, the type, the visibility (`checkVisibility` with opacity, and a size of at least 4 px), `disabled`, `readOnly` and `maxlength`, and then sets the value with the native setter and the `input` and `change` events. It then compares the value in the field with the value that it set. For a card number, an expiry date and a phone number, it compares only letters and digits, because sites add spaces, dashes and slashes. The script returns only a fixed code, never the value. Because check and set are one task of the page, no page script, no navigation and no agent tool can run between them.
+5. **The mark.** browse ties a ref to the accessible name of a field, and some sites (Stripe, for example) change the name when the field gets a value. So each field that the script fills gets a random `data-agent-vault` attribute, and the script finds the field again by this mark, in the page and in its frames (to a depth of 3). If a later field or the submit fails, the script clears all fields that it filled. If all fields are filled, the script removes the marks (after the click, when a submit button was sent), and the fields keep their values. The page can see the attribute for a moment. It is random and it is not a secret.
+6. **Submit.** If the agent sent `submit_ref`, the script clicks that button in the same `execute` call, right after it filled and verified all fields. So the page leaves the filled form at once. The button must be in an allowed origin, be a button (`button`, `input` of type `submit`, `button` or `image`, or an element with `role="button"`), be visible, and be enabled. The script checks this in step 2 and again just before the click. If the click fails, the script clears the fields and the result is `submit_failed`. The result has `submitted`: `true` or `false`.
+
+The scripts never throw. browse writes the text of each failed `execute` to its log on disk (`relay.log`), and the text of an error can hold text from the page, which can hold a value. So each call in a script is in `try` and `catch`, and the script returns only fixed codes. The broker also scrubs the whole raw JSON-RPC response of browse, before it parses it: if the response holds a secret value, the broker does not read it, and the result is `fill_failed`.
+
+Normally, only `no_matching_option`, `page_changed`, `fill_failed` and `submit_failed` come after the approval. A TOTP code that is longer than the stand-in can also give `value_too_long`. If the page changes between the check and the fill, any code can come after the approval. For a change or a new login, the check before the prompt has no values, so `no_value` and `value_too_long` can also come after the approval. A card approval is then used. The fill script clears the fields that it filled when it fails. If the clear also fails, the result lists the fields that keep a value in `filled`.
+
+Where a value may go:
+
+| Fill | Rule |
+| --- | --- |
+| Login, change of a password | The URL of the top page, the origin of the frame of each field, and the origin of each frame between them must be covered by a website saved in the login. The match rules are the same as in "What the broker gives and fills". |
+| New login | The same, with the origin of the request as the only website. The match type is Host: the same host. The port must be the same only if the request URL has a port that is not the default. An `https` request covers only `https` pages and frames. |
+| Card | The origin of the top page must be the approved site, with the match type Host (same host, any port). The frame of each field, and each frame between it and the top page, must be the origin of the top page, or an origin of a payment provider in the fixed list below. |
+| Identity | The URL of the top page must be covered by the approved site, with the match type Host on scheme and host. The frame of each field, and each frame between it and the top page, must have exactly the origin of the top page. No payment provider and no subdomain is allowed. |
+
+A frame must have a known chain of parent origins (`ancestorOrigins`). A frame without a chain is refused. A sandboxed frame (origin `null`) is refused.
+
+Exact and StartsWith in a fill:
+
+- The broker always checks the whole URL of the top page with the real match rule. For Exact, the URL must be the saved URL. For StartsWith, the URL must start with the saved URL.
+- A field in the top frame: the check script reads the URL of its document before any value is set. This URL must pass the real rule. In the fill, the same `evaluate` call that sets the value first compares the URL of the document with this URL, and stops with `page_changed` if it is different. So a page that goes to another path of the same site before the fill gets no value. The script also compares the URL of the tab with it before each field.
+- A field in a subframe: the browser gives the broker only the origin of the frame, not its URL. So for a subframe, an Exact or StartsWith website covers only its own origin (scheme, host and port). The top page URL must still pass the real rule.
+- Domain and Host need only the origin. With these match types, the broker does not compare URLs.
+
+The payment providers (`PAYMENT_ORIGINS` in `src/fill.rs`), all with `https`. The list has only origins that the provider's own documentation names as the origin of its frames, or that a test showed:
+
+| Origin | Meaning | Source |
+| --- | --- | --- |
+| `https://js.stripe.com` | This host only. | The card frames of the Stripe Payment Element on <https://docs.stripe.com/payments/payment-element> (test on 2026-12-08). `frame-src` for Stripe.js on <https://docs.stripe.com/security/guide>. |
+| `https://assets.braintreegateway.com` | This host only. | `frame-src` for Braintree hosted fields on <https://braintree.github.io/braintree-web/current/> ("Content Security Policy"). |
+| `https://web.squarecdn.com` | This host only (production, not the sandbox). | `frame-src` for production on <https://developer.squareup.com/docs/web-payments/content-security-policy>. |
+| `https://*.paypal.com` | Any subdomain, not `paypal.com` itself. | `frame-src` of the PayPal JavaScript SDK on <https://developer.paypal.com/sdk/js/best-practices>. |
+
+Adyen, Mollie and Checkout.com are not in the list: their documentation does not name one origin for the card frames. A card frame of another provider gets `origin_mismatch`.
+
+What each kind of value goes into:
+
+| Value | Field |
+| --- | --- |
+| Password, old password, new password, repeated password | A visible `input` of type `password`, and no other field. |
+| Username (login or identity) | An `input` of type `text`, `email`, `tel` or `search`. |
+| TOTP code, card number, card code | An `input` of type `text`, `tel`, `number` or `password`. |
+| Cardholder name | An `input` of type `text`. |
+| Expiry month, expiry year, expiry (MM/YY) | A list (`select`), or an `input` of type `text`, `tel` or `number`. |
+| Identity: title, names, email, phone, address, city, postal code | An `input` of type `text`, `email`, `tel` or `search`, or a `textarea`. |
+| Identity: state, country | An `input` of the same types, or a list (`select`). Not a `textarea`. |
+
+For a list, the broker matches the value with the value or the text of an option. The match is not case-sensitive, and an empty option never matches. An identity value never goes into a password input. The phone number is compared by letters and digits.
+
+Each field must also be visible (shown, with opacity, and at least 4 px wide and high), enabled and not read-only, and the value must fit its `maxlength`.
+
+Tabs: browse tabs that are read-only are refused (`tab_read_only`). The broker reads the flag from the tab list of browse. A tab that browse does not list gives `tab_not_found`.
+
+Results:
+
+- A fill that worked gives `filled` (the names of the fields), `submitted`, `page` (the origin of the top page) and `name` (the item name). For a login, it also gives `username`. A card or an identity result has no value of the item.
+- A fill that failed gives a fixed code, the step, the field, the ref and a hint. It has `filled` only when a field keeps a value after the failure.
+- The code is one of `ref_not_found`, `ref_stale`, `not_a_password_field`, `not_a_text_field`, `not_a_button`, `field_hidden`, `field_disabled`, `value_too_long`, `no_matching_option`, `no_value`, `origin_mismatch`, `page_changed`, `tab_not_found`, `tab_read_only`, `submit_failed`, `browse_unavailable`, `browse_unsafe` or `fill_failed`. The step is `start`, `check`, `fill`, `verify`, `submit` or `result`.
+- The broker never forwards text from browse. It sorts a browse error into a code.
+- Scrubbing: before a result goes out, the broker looks in it for each secret value of the fill (a password, a TOTP code, a card number, a card code) and for each part of 8 characters of it. If it finds one, the result becomes only `{error: "fill_failed", step}`. A secret value of 3 characters or less, such as a card code of 3 digits, is not checked. A value of 4 to 8 characters is checked as a whole. For an identity, the values and the identity username are checked only when they have 8 characters or more, because shorter ones (a city, a first name) match too much other text. The broker adds the item name after the scrub: an identity item can be named after the person. The agent gets only the item name and the names of the filled fields.
+- The broker log has only events such as `filled` and `fill_failed`, with the code and the step, and `browse_version` and `browse_unsafe`. It has no value and no text from browse.
+
+The agent can still read a filled field with `eval` when it sent no `submit_ref`, or before the page leaves the form. The instructions tell it never to read a value, and nothing prevents it. That is why the instructions say to send `submit_ref` each time.
+
+The broker has no REST API, only the MCP server at `/mcp`. Any local program can reach `127.0.0.1:8787` with `fetch` or `curl`, so any agent can reach it, and "not reachable by agents" cannot be true for an HTTP route. A route that returns a value brings back the leak, and a second way in needs its own copy of each rule. One way in keeps one set of rules.
 
 ## What it does not protect
 
@@ -57,6 +161,8 @@ The broker's files and program belong to you, so every program that runs as you 
 - Start the broker again to remove the limit on wrong passwords.
 - Edit `devices.json` to point a phone's push address to another phone. The prompts then show on that phone, but only a paired device's key can answer them.
 - Read the GitHub token, and with it read the private repository.
+- Put a false `browse` at `~/.local/bin/browse` or earlier in `PATH`, or edit the unit to set `AGENT_VAULT_BROWSE`. The broker then sends it the fill scripts, with the values, at the next fill.
+- Start its own `browse mcp` client. It then reads and drives your browser with no help from agent-vault, and no approval.
 
 Such an agent can also read your SSH keys, your cloud credentials and your browser profiles, with or without agent-vault.
 
@@ -94,10 +200,37 @@ The TestFlight job that holds the signing keys runs no build code from outside t
 
 ## Other limits
 
-- The session ID comes from the agent. It keeps different sessions apart, but a hostile local process can send the ID of another session. Through the HTTP API, all requests share one scope.
-- Cards and identities have no saved website. The broker cannot make sure that the agent uses the card on the site that it names.
-- After the agent has the password, the agent controls where it goes.
+- The session ID comes from the agent. It keeps different sessions apart, but a hostile local process can send the ID of another session. All requests without an OpenCode session ID share one scope, `mcp`.
+- Cards and identities have no saved website. The broker checks that the top page is on the site that the agent names, which is what the agent says. The phone prompt shows this site. For a card, a frame of the top origin, or of a payment provider in the fixed list, can get the card if the agent sends the ref of a field in it. For an identity, only a frame with the exact top origin can get the values. The PayPal entry is a whole subdomain group (`*.paypal.com`), because PayPal names it so. The broker trusts all pages there.
+- A filled field is a normal field. The page, and the scripts in it (also scripts of third parties), can read its value. The broker cannot prevent this.
+- The agent can read a filled field with `browse` while the page still shows the form: when it sent no `submit_ref`, or before the page leaves the form. A snapshot of a password input does not show the value, but `eval` can read it. The instructions tell the agent never to read a value, and nothing prevents it.
+- After the fill, the page can put a value in its URL or in a dialog (`alert`). browse then shows this in the result of the agent's later tool calls (`navigate`, `snapshot`, dialog). This is inherent: a hostile page can send the value anywhere anyway. A dialog with the value can also make browse write the text to its log (`relay.log`).
+- The `state` object of browse is shared between all clients, and the agent can read it. The broker never uses it.
+- The old session journals of browse 0.0.x, in `~/.local/state/browse/sessions`, can hold the code of old `execute` calls. The broker does not read or delete them. You decide if you delete them.
+- A browse update can change how browse handles scripts. The broker checks the canary at most every 10 minutes for each browse version, so a change between two checks is not seen.
+- `browse` and its relay see the fill script, which holds the values, in memory. It was tested to write nothing to disk (browse 0.3.1), and the broker runs a canary self-check. But `browse` is outside the control of agent-vault, and a program of another vendor can change.
+- A hostile local program can start its own `browse` client, and it then has the same view of the browser.
 - Agents that run as you can read the GitHub token. Give it one repository and Contents: Read-only. `agent-vault github-token` warns when the token is not a fine-grained token.
 - Without an approval, an agent can learn if a site has a login in the vault (404 or a prompt), and the names of the cards and identities.
+
+## What an agent can still get
+
+No password, card number, card code or identity value goes to an agent. These are the paths where a caller that can reach the broker (the MCP server on `127.0.0.1`) still gets data of an item:
+
+| Path | Data | Note |
+| --- | --- | --- |
+| `fill_login` | The `username` of the login, the item `name`, the origin of the top page (`page`). | After an approval. |
+| `change_password`, `save_new_login` | `name` and `username` in the result. | After an approval. For a new login, the agent sent the username. |
+| `save_totp`, `save_new_login` | `code`, the current code of a TOTP key. | The key came from the agent. |
+| `one_time_code` | The code of a key that the agent sent. | It does not use the vault. |
+| `fill_card`, `fill_identity` | The item `name`, the names of the filled fields, `page`. | An identity item can be named after the person. The broker does not scrub the name. |
+| A 404 or 409 for a card or an identity | `available`, the names of the items. | Items with "Master password re-prompt" on are not listed. |
+| A 404 for a login | Only that no login matches the site. | An agent can also see a prompt, so it learns that a login exists. |
+
+Not reachable by an agent:
+
+- `agent-vault pending show` shows the password of a change. It uses the control socket and needs the master password.
+- The prompt history. The MCP tools have no way to read it. A program of the same user can still read the files of the broker: see "What it does not protect".
+- The control socket itself is reachable by any program of the user. It gives the vault state, the names of the paired devices, and the commands lock and sync. It gives no value of an item.
 - The broker and the apps connect through iroh, with the public relays and the address lookup of n0. n0 sees the IP addresses, the keys of the broker and the devices, and the time of each connection. The contents are encrypted between the two ends.
 - The push relay ([relay/README.md](../relay/README.md)) sees each phone's push token, the broker's IP address and the time of each request. The broker encrypts each request for the phone's own key, so the relay and Apple do not see the site, the item or the reason. The relay accepts 30 pushes a minute for each phone and 120 for each sender address, and sends nothing when a limit is missing.

@@ -39,10 +39,6 @@ pub struct Caller {
 }
 
 impl Caller {
-    pub fn http() -> Self {
-        Caller { scope: "http".into(), label: None }
-    }
-
     /// Adds the caller's label to a log line.
     pub fn tag(&self, mut line: Value) -> Value {
         if let Some(label) = &self.label {

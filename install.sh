@@ -61,21 +61,32 @@ run() {
   fi
 }
 
-health() {
-  curl -fsS --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null
+# True when a program answers HTTP on the port. The broker has only /mcp, and it answers each other
+# path with 404, which is enough here.
+port_answers() {
+  local code
+  code="$(curl -s -o /dev/null --max-time 2 -w '%{http_code}' "http://127.0.0.1:$PORT/" 2>/dev/null || true)"
+  [[ -n "$code" && "$code" != 000 ]]
 }
 
-# Empty when no broker answers. That is not a failure: at a first install there is none yet.
+# From the control socket. Empty when no broker answers. That is not a failure: at a first install
+# there is none yet.
 vault_state() {
-  { health || true; } | sed -nE 's/.*"state":"([a-z_]+)".*/\1/p'
+  local said
+  said="$("$bin_dir/agent-vaultd" status 2>/dev/null | head -n 1 || true)"
+  case "$said" in
+    "The vault is unlocked"*) echo unlocked ;;
+    "The vault is locked"*) echo locked ;;
+    "No Bitwarden account"*) echo logged_out ;;
+  esac
 }
 
 # The broker answers on its control socket only when it is the one that this install started,
-# and on /health only when it also has the port.
+# and on the port only when it also has the port.
 wait_for_broker() {
   for _ in $(seq 40); do
     sleep 0.5
-    if "$bin_dir/agent-vaultd" status >/dev/null 2>&1 && health >/dev/null; then
+    if "$bin_dir/agent-vaultd" status >/dev/null 2>&1 && port_answers; then
       return 0
     fi
   done
@@ -120,7 +131,7 @@ install_broker() {
     need systemctl loginctl
     systemctl --user show-environment >/dev/null 2>&1 ||
       fail "Cannot reach your systemd user manager ('systemctl --user'). Log in to a normal session, or run 'loginctl enable-linger' and log in again."
-    if ! systemctl --user --quiet is-active agent-vault && health >/dev/null; then
+    if ! systemctl --user --quiet is-active agent-vault && port_answers; then
       fail "Another program answers on 127.0.0.1:$PORT. Stop it, then run install.sh again."
     fi
   fi

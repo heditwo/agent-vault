@@ -1,6 +1,6 @@
 //! The control socket: where the person logs in, unlocks and locks the vault, sees the
 //! changes that were not saved, and pairs devices, with the `agent-vault` subcommands (see
-//! `cli`). The master password comes only here. It never goes to the HTTP API, which every
+//! `cli`). The master password comes only here. It never goes to the MCP server, which every
 //! program on the machine can call.
 //!
 //! The directory of the socket has mode 0700 and the socket has mode 0600, so other users

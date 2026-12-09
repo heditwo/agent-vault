@@ -1,26 +1,34 @@
 # agent-vault
 
-A local password broker for AI agents. An agent asks for a password, you approve on your paired iPhone or Windows PC, and only then does the broker give it.
+A local password broker for AI agents. An agent asks to sign in to a site, you approve on your paired iPhone or Windows PC, and only then does the broker fill the password into the page. The agent never gets the password.
 
-The broker holds your Bitwarden vault itself: an encrypted copy of the items on disk, and the keys only in memory.
+The broker holds your Bitwarden vault itself: an encrypted copy of the items on disk, and the keys only in memory. It also fills the page itself, through [browse](#install). So the password goes from the broker to the page, and not through the agent.
 
 ```mermaid
 sequenceDiagram
-    participant A as Agent (code mode)
+    participant A as Agent
     participant B as agent-vaultd
     participant H as iPhone or paired PC
     participant P as Browser page
-    A->>B: get_login {url, reason}
+    A->>P: browse: navigate, snapshot
+    A->>B: fill_login {url, reason, tab, refs, submit_ref}
+    B->>P: Check the fields (browse, no values)
     B->>H: Approval prompt
     H-->>B: Approve
-    B-->>A: {username, password}
-    A->>P: Fill the form (the model does not see the values)
+    B->>P: Fill the fields, click submit (browse)
+    B-->>A: {filled: [username, password], submitted: true}
 ```
+
+OpenCode saves the input of each tool call, the source of each script, and each result in plain text, and it can put a failed call with its input into the model context. So no secret is ever a tool input, a script text, a result or an error text.
 
 ## Security
 
 - The vault keys are only in the broker's memory. Other processes that run as you cannot read that memory.
 - The master password goes only to the control socket or from a paired PC. It is in no file.
+- A password, a card or an identity value never goes to the agent. The agent sends only the tab and the refs of the fields from its browse snapshot. The broker checks each field, fills it, and gives the agent only fixed codes.
+- The broker fills a password only into a visible password input, and only on a site that the login is saved for: the top page and each frame around the field must be on that site. A card goes only to a page on the site of the prompt, and to frames of that site or of a fixed list of payment providers. The broker runs the checks before the prompt, so a wrong ref does not use an approval.
+- The broker clicks the submit button itself, in the same step as the fill, so the page leaves the filled form at once.
+- Before it fills, the broker checks that `browse` does not write script text to disk. If it does, the broker does not fill.
 - An approval is for one agent session, one site, one vault item and what the prompt showed. It lasts 15 minutes for a login or an identity, and one use for a card.
 - A prompt shows who asks, the site, the item, the reason, and each fact that the approval gives beyond the item, for example the one-time codes.
 - A locked vault gives nothing. A lock ends all open prompts.
@@ -30,6 +38,8 @@ The broker runs as you, so a program that runs as you can replace its files. It 
 ## Install
 
 You need Linux with systemd, `cargo`, `curl`, a Bitwarden account, and the iPhone app ([ios/README.md](ios/README.md)) or the desktop app on a Windows PC.
+
+To fill pages, you also need `browse`. This is a separate program from another vendor: the relay (`browse serve`) and its Chrome extension, which drive your real browser. The broker starts its own `browse mcp` process for each check and each fill, and stops it at the end. Without `browse`, the broker cannot fill a login, a card, an identity or a new password.
 
 1. Install the broker. Do not use `sudo`.
 
@@ -66,7 +76,9 @@ You need Linux with systemd, `cargo`, `curl`, a Bitwarden account, and the iPhon
    }
    ```
 
-5. For the desktop app only: save a GitHub token, so that the broker gets new builds of the app. Make a fine-grained token for this repository only, with Contents: Read-only.
+5. Install `browse` as its vendor says, and connect its Chrome extension. Run `browse status` to check. Also add the `browse` MCP server to the agent, so that the agent can open pages and take snapshots. The broker finds the program in `AGENT_VAULT_BROWSE`, else in `PATH`, else at `~/.local/bin/browse`.
+
+6. For the desktop app only: save a GitHub token, so that the broker gets new builds of the app. Make a fine-grained token for this repository only, with Contents: Read-only.
 
    ```sh
    agent-vault github-token
@@ -100,12 +112,12 @@ Pair only a PC that you trust: a program that runs as you on that PC can approve
 | `agent-vault login [server-url]` | Log in to Bitwarden and unlock the vault. |
 | `agent-vault unlock` | Unlock the vault. |
 | `agent-vault lock` | Lock the vault and remove all approvals. |
-| `agent-vault revoke` | Remove all approvals. The vault stays unlocked. |
+| `agent-vault revoke` | Remove all approvals, through the control socket. The vault stays unlocked. |
 | `agent-vault status` | Show the vault state, the broker's fingerprint and the paired devices. |
 | `agent-vault sync` | Get the newest items from Bitwarden. The broker also does this every 15 minutes. |
 | `agent-vault history [n]` | Show the last `n` finished requests. |
-| `agent-vault logs` | Follow the request log. It has sites and reasons, never passwords. |
-| `agent-vault pending` | List password changes and TOTP keys that were not saved to Bitwarden. `show <id>` and `clear <id>` handle one. |
+| `agent-vault logs` | Follow the request log. It has sites, reasons and fill results (`filled`, `fill_failed` with a code and a step), never values or text from browse. |
+| `agent-vault pending` | List password changes and TOTP keys that were not saved to Bitwarden. `show <id>` and `clear <id>` handle one. `show` needs the master password, and it is the only way to see the password of a change. |
 | `agent-vault device add [name]` | Show a ticket and the broker's fingerprint, to pair the iPhone app or the desktop app. |
 | `agent-vault device list` | List the paired devices and the broker's fingerprint. |
 | `agent-vault device remove <name>` | Remove a paired device. |
@@ -123,7 +135,7 @@ The broker reads these environment variables. The service sets none of them.
 | `AGENT_VAULT_PORT` | `8787` | The port on 127.0.0.1. |
 | `AGENT_VAULT_GRANT_SECONDS` | `900` | How long an approval for a login or an identity lasts. |
 | `AGENT_VAULT_PROMPT_SECONDS` | `180` | How long a prompt waits for you. |
-| `AGENT_VAULT_WAIT_SECONDS` | `45` | How long one HTTP request waits before it answers 202. |
+| `AGENT_VAULT_WAIT_SECONDS` | `45` | How long one wait for you lasts before the broker checks the approvals again. An MCP tool waits again until you answer or the prompt ends. |
 | `AGENT_VAULT_WRITE_SECONDS` | `1800` | How long a password change waits for confirm or cancel. |
 | `AGENT_VAULT_DATA_DIR` | `~/.local/state/agent-vault` | The vault files, the history and the paired devices. |
 | `AGENT_VAULT_STATE_DIR` | `<data dir>/pending` | Password changes that are not saved. |
@@ -132,6 +144,7 @@ The broker reads these environment variables. The service sets none of them.
 | `AGENT_VAULT_GITHUB_REPO` | `heditwo/agent-vault` | The repository with the desktop releases. |
 | `AGENT_VAULT_RELAY` | The relay of the published iPhone app | The push relay for the iPhone app ([relay/README.md](relay/README.md)). `off` sends no pushes. |
 | `AGENT_VAULT_GITHUB_API` | The real service | For a stand-in on this machine. |
+| `AGENT_VAULT_BROWSE` | The first `browse` in `PATH`, else `~/.local/bin/browse` | The `browse` program that the broker starts to fill pages. |
 
 `AGENT_VAULT_RELAY` and `AGENT_VAULT_GITHUB_API` must be `https://` addresses. The broker accepts `http://` only for 127.0.0.1, localhost and [::1].
 
@@ -139,18 +152,33 @@ The paths follow `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. If you set those in you
 
 ## Agents
 
-Use the MCP server only with a client that runs tools inside scripts, such as OpenCode with `"codemode": true`. Other clients put the tool result, and so your password, into the model context.
+The agent fills a page in this order:
+
+1. `tools.browse.navigate` opens the page. It gives a `tab`.
+2. `tools.browse.snapshot` (interactive) shows the fields. Each field has a ref, such as `e7`.
+3. `tools.vault.fill_login({ url, reason, tab, username_ref, password_ref, totp_ref, submit_ref })` asks you, then fills the fields and clicks the button of `submit_ref`. The agent sends only the refs of fields that it can see now.
+
+The agent sends `submit_ref` each time, so that the page leaves the filled form at once. For a card, it sends `submit_ref` only when you agreed to pay now. The agent must never read the value of a filled field. The instructions say this, and nothing prevents it.
+
+For a sign-in with steps (Apple, Google, Microsoft), the agent calls `fill_login` again for each step, with only the field that is visible now. The approval of the login lasts 15 minutes, so you are not asked again. `totp_ref` fills the current TOTP code of the login.
+
+`fill_card` works the same way for a payment card. Each approval is for one use, so the agent sends all card refs in one call. The card fields can be in the iframe of a payment provider.
+
+`fill_identity` fills the title, the name, the email, the phone, the address and the username of an identity. The approval lasts 15 minutes. State and country can be lists.
 
 | Tool | Action |
 | --- | --- |
-| `get_login`, `get_card`, `get_identity` | Get an item after you approve. |
-| `change_password`, `save_new_login` | Start a change. The broker makes the password. |
+| `fill_login`, `fill_card`, `fill_identity` | Fill a login, a card or an identity (title, name, email, phone, address, username) into a browser tab after you approve. The result has only the names of the fields that the broker filled, `submitted` and the item name. The agent sends the refs of the fields it wants filled. |
+| `change_password`, `save_new_login` | Start a change. The broker makes the password and fills it into the form. |
+| `fill_write` | Fill an open change into a form later, for example the next step of a form. Needs no new approval. |
 | `save_totp` | Start saving a TOTP key to a login. Returns the current code for the site. |
 | `one_time_code` | Get the current code for a TOTP key that the agent has, or the accounts of a Google Authenticator export. No approval. |
 | `confirm_write`, `cancel_write` | Save the change to Bitwarden, or drop it. |
 | `status`, `revoke_approvals` | Show the vault state. Remove all approvals. |
 
-The broker also has an HTTP API. See [docs/api.md](docs/api.md).
+Only `save_totp` and `one_time_code` return a value, and it is a code for a key that the agent gave. Some results also have an item name or a login username. A client that does not run tools inside scripts puts these values into the model context. Use `"codemode": true` with OpenCode, and do not return these values from the script.
+
+The broker has no REST API. Its only way in for agents is the MCP server at `http://127.0.0.1:8787/mcp`: any local program can reach 127.0.0.1, and one way in keeps one set of rules. See [docs/api.md](docs/api.md) for each tool.
 
 ## Limits
 
@@ -159,14 +187,16 @@ The broker also has an HTTP API. See [docs/api.md](docs/api.md).
 - The broker accepts only `http` and `https` pages. A saved website with the match type "Regular expression" matches nothing.
 - At most 3 prompts can be open for one agent session, and 8 in total. A request above this gets 429.
 - Two-step login works with an authenticator app or with email codes. Security keys, Duo and YubiKey OTP do not work.
-- After an agent has a password, the agent controls where it goes. Approve only requests that you expect.
-- A card or an identity has no saved website. The site in the prompt is what the agent says.
+- The agent chooses which field gets a value. For a login, the broker accepts only a field on a site that the login is saved for, with the top page and the frames around it. A card or an identity has no saved website. The top page must be the site in the prompt, which is what the agent says. For a card, a frame of that site or of a payment provider in a fixed list can get the card if the agent sends its ref. For an identity, only a frame with the exact top origin gets the values.
+- An identity has no company field (the Bitwarden library has none). The broker never fills the SSN, the passport number or the license number.
+- A filled field is not hidden from the page. The page, and the scripts in it, can read the value. The agent can also read it with `browse` while the page still shows the form: the instructions forbid this, but nothing prevents it.
+- `browse` and its relay see the script that holds the values, in memory. It is not in a file, but `browse` is outside the control of agent-vault. See [docs/security.md](docs/security.md).
 - Each commit on `main` that changes the app reaches each paired PC with automatic updates on, and no person approves it.
 - The Windows build on GitHub keeps compiled dependencies in a cache that each job on `main` can write, so code in one commit can change the app that a later commit builds.
 
 ## More
 
 - [docs/security.md](docs/security.md): what the broker protects, and what it does not.
-- [docs/api.md](docs/api.md): the HTTP API and the instructions for agents.
+- [docs/api.md](docs/api.md): the MCP tools.
 - [docs/development.md](docs/development.md): the source, the checks, the app's scenes and the measured numbers.
 - [ios/README.md](ios/README.md): the iPhone app, and how to build it on Linux.

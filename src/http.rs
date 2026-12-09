@@ -1,5 +1,5 @@
-//! The HTTP API on 127.0.0.1, with the MCP server at `/mcp`. Every route refuses requests from
-//! web pages.
+//! The HTTP server on 127.0.0.1: only the MCP server at `/mcp`. Agents use agent-vault only
+//! through MCP. The server refuses requests from web pages.
 
 use std::{
     collections::HashMap,
@@ -9,21 +9,18 @@ use std::{
 
 use axum::{
     Router,
-    body::Bytes,
     extract::{DefaultBodyLimit, Request, State},
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use rmcp::transport::streamable_http_server::{
     SessionId, SessionManager, StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::{app::App, approvals::Caller, codes, log, mcp::VaultMcp, reply::Reply, secrets, vault::VaultState, writes};
+use crate::{app::App, log, mcp::VaultMcp, reply::Reply, vault::VaultState};
 
 pub const MAX_BODY_BYTES: usize = 4096;
 /// Each open MCP session holds memory until it is idle for 5 minutes. A real client keeps one
@@ -31,67 +28,7 @@ pub const MAX_BODY_BYTES: usize = 4096;
 const MAX_MCP_SESSIONS: usize = 32;
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
 
-fn parse<T: DeserializeOwned>(body: &Bytes, usage: &str) -> Result<T, Reply> {
-    serde_json::from_slice(body).map_err(|_| Reply::bad_request(usage))
-}
-
-fn either(result: Result<Reply, Reply>) -> Reply {
-    result.unwrap_or_else(|reply| reply)
-}
-
-async fn secret(State(app): State<Arc<App>>, body: Bytes) -> Reply {
-    const USAGE: &str = "Send a JSON body of at most 4 KiB. 'type' is login, card, or identity.";
-    match parse(&body, USAGE) {
-        Ok(request) => either(secrets::release(&app, &Caller::http(), request).await),
-        Err(reply) => reply,
-    }
-}
-
-const WRITE_USAGE: &str = "Send a JSON body of at most 4 KiB.";
-const WRITE_ID_USAGE: &str = "Send 'write_id'.";
-
-async fn change(State(app): State<Arc<App>>, body: Bytes) -> Reply {
-    match parse(&body, WRITE_USAGE) {
-        Ok(request) => either(writes::change(&app, &Caller::http(), request).await),
-        Err(reply) => reply,
-    }
-}
-
-async fn create(State(app): State<Arc<App>>, body: Bytes) -> Reply {
-    match parse(&body, WRITE_USAGE) {
-        Ok(request) => either(writes::create(&app, &Caller::http(), request).await),
-        Err(reply) => reply,
-    }
-}
-
-async fn set_totp(State(app): State<Arc<App>>, body: Bytes) -> Reply {
-    match parse(&body, WRITE_USAGE) {
-        Ok(request) => either(writes::set_totp(&app, &Caller::http(), request).await),
-        Err(reply) => reply,
-    }
-}
-
-async fn code(body: Bytes) -> Reply {
-    match parse(&body, "Send 'secret'.") {
-        Ok(request) => either(codes::generate(request)),
-        Err(reply) => reply,
-    }
-}
-
-async fn confirm(State(app): State<Arc<App>>, body: Bytes) -> Reply {
-    match parse(&body, WRITE_ID_USAGE) {
-        Ok(write) => either(writes::confirm(&app, &Caller::http(), write).await),
-        Err(reply) => reply,
-    }
-}
-
-async fn cancel(State(app): State<Arc<App>>, body: Bytes) -> Reply {
-    match parse(&body, WRITE_ID_USAGE) {
-        Ok(write) => either(writes::cancel(&app, &Caller::http(), write).await),
-        Err(reply) => reply,
-    }
-}
-
+/// For the MCP `status` tool.
 pub async fn status(app: &App) -> Reply {
     let state = app.vault.state().await;
     Reply::ok(json!({
@@ -101,6 +38,7 @@ pub async fn status(app: &App) -> Reply {
     }))
 }
 
+/// For the MCP `revoke_approvals` tool and the control socket.
 pub fn revoke_all(app: &App) -> Reply {
     app.approvals.revoke_all();
     log::event(json!({ "event": "revoke_all" }));
@@ -191,15 +129,6 @@ pub fn router(app: Arc<App>, stop: &CancellationToken) -> Router {
     let mcp = Router::new().fallback_service(mcp).layer(middleware::from_fn_with_state(sessions, limit_mcp_sessions));
     Router::new()
         .nest_service("/mcp", mcp)
-        .route("/health", get(|State(app): State<Arc<App>>| async move { status(&app).await }))
-        .route("/revoke", post(|State(app): State<Arc<App>>| async move { revoke_all(&app) }))
-        .route("/secret", post(secret))
-        .route("/change", post(change))
-        .route("/create", post(create))
-        .route("/totp", post(set_totp))
-        .route("/code", post(code))
-        .route("/confirm", post(confirm))
-        .route("/cancel", post(cancel))
         .fallback(|| async { Reply::error(StatusCode::NOT_FOUND, "Not found.") })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(allowed_hosts, local_programs_only))

@@ -1,151 +1,268 @@
-# API
+# MCP tools
 
-The broker listens on `http://127.0.0.1:8787`. The MCP server at `/mcp` (Streamable HTTP) uses the same approvals and rules.
+The broker has no REST API. The HTTP server on `127.0.0.1:8787` serves only the MCP server at `/mcp` (Streamable HTTP). Each other path gives 404. The server refuses requests from web pages (`Origin` header) and requests with a foreign `Host` header.
 
-## Get an item
+Agents use agent-vault only through these tools. The reason: any local program can reach `127.0.0.1`, and one way in keeps one set of rules.
 
-`POST /secret`
+The tools never return a password, a card or an identity value. To use a login, a card or an identity, the agent sends the `tab`, the refs of the fields from its [browse](../README.md#install) snapshot, and the ref of the submit button. The broker fills the values into the page itself, and clicks the button. See [docs/security.md](security.md#how-a-fill-works) for the reason and the checks.
 
-| Field | Use |
-| --- | --- |
-| `type` | `login` (default), `card` or `identity`. |
-| `url` | The page where the values go: an `http` or `https` URL, or a host name, which gets `https://`. Required. |
-| `reason` | A short reason. The person sees it. Required. The broker keeps the first 160 characters. |
-| `name` | Card or identity: the item name. Not necessary if the vault has only one item of that type. |
-| `user` | Login: the username, when several logins match the site. |
-| `totp` | Login: `true` to also get the one-time code. |
+## Add the server to OpenCode
+
+Use a client that runs tools inside scripts. In `~/.config/opencode/opencode.json`:
 
 ```json
-{ "url": "https://github.com/login", "reason": "Sign in to check Actions" }
-{ "type": "card", "name": "Visa", "url": "https://shop.example/checkout", "reason": "Pay for order 123" }
-{ "type": "identity", "url": "https://shop.example/checkout", "reason": "Fill the shipping address" }
+{
+  "mcp": {
+    "servers": {
+      "vault": { "type": "remote", "url": "http://127.0.0.1:8787/mcp", "oauth": false, "codemode": true }
+    }
+  }
+}
 ```
+
+The server sends its rules as MCP instructions, and OpenCode adds them to the system prompt. Approvals are for one OpenCode session. A request without an OpenCode session ID has the scope `mcp`, and all such requests share it.
+
+## Results and errors
+
+Each tool waits until the person answers, so the agent needs no retry loop. A tool never throws: a failure is a normal result.
+
+| Field | Meaning |
+| --- | --- |
+| `ok` | `true` or `false`. |
+| `status` | Only if `ok` is `false`: an HTTP-style status. |
+| `error` | Only if `ok` is `false`: a text or a fixed code. |
+| `hint`, `step`, `field`, `ref`, `filled` | Only for a fill error. See below. |
 
 | Status | Meaning |
 | --- | --- |
-| 200 | Approved. Login: `{name, username, password, totp?}`. Card: `{name, cardholder_name, brand, number, exp_month, exp_year, code}`. Identity: `{name, title, first_name, middle_name, last_name, email, phone, address1, address2, address3, city, state, postal_code, country, username}`. |
-| 202 | Waiting for the person. Send the same request again. |
-| 400 | The request is not valid. |
-| 403 | Denied or expired. `status: "used"`: the one-use card approval was already used. Also: the request came from a web page, or the item has "Master password re-prompt" on. |
-| 404 | No item matches. For cards and identities, `available` lists the item names. |
-| 409 | Several items match. Send `user` or `name`. |
-| 413 | The body is larger than 4 KiB. |
-| 429 | Too many prompts wait for the person: 3 for one caller, or 8 in total. Wait for an answer, then send the request again. |
+| 400 | The request is not valid: a missing parameter, a `tab` or a ref that is not valid, or a kind that this tool cannot fill. |
+| 403 | Denied or expired. `status: "used"`: the one-use card approval was already used. Also: the item has "Master password re-prompt" on, or the fill code is `origin_mismatch` or `tab_read_only`. Do not ask again unless the user says so. |
+| 404 | No item matches. For cards and identities, `available` lists the item names. Also: the fill code is `ref_not_found` or `tab_not_found`, or the `write_id` is not open for this session. |
+| 409 | Several items match: send `user` or `name`. Also: the login exists (`save_new_login`), or a change or a TOTP key for the item is open (the result has its `write_id`). |
+| 422 | The fill failed. `error` is one of the fill codes. |
+| 429 | Too many prompts wait for the person: 3 for one session, or 8 in total. Wait for an answer, then call again. |
 | 502 | The broker cannot read the item, or the Bitwarden server failed. |
-| 503 | The vault is locked, the vault locked while the request waited, no Bitwarden account is set up, or no device is paired to approve. |
+| 503 | The vault is locked (ask the user to run `agent-vault unlock`), no Bitwarden account is set up, no device is paired to approve, or the fill code is `browse_unavailable` or `browse_unsafe`. |
 
-`GET /health` answers 200 while the broker runs: `{ok, unlocked, state}`. `state` is `logged_out`, `locked` or `unlocked`.
+A fill error has `{error, step, hint, field?, ref?, filled?}`. `error` is a fixed code. The broker never forwards text from browse. `filled` is there only when a field keeps a value after the failure, because the clear also failed.
 
-## Change a password or save a new login
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `ref_not_found` | 404 | The ref is not on the page. Take a new snapshot. |
+| `ref_stale` | 422 | The page changed after the snapshot, or the field changed its label. Take a new snapshot. |
+| `not_a_password_field` | 422 | A password goes only into a visible password input. |
+| `not_a_text_field` | 422 | The field cannot hold this value: wrong tag or type. |
+| `not_a_button` | 422 | `submit_ref` is not the ref of a button. |
+| `field_hidden` | 422 | The field or the button is not visible. |
+| `field_disabled` | 422 | The field or the button is disabled, or the field is read-only. |
+| `value_too_long` | 422 | The field accepts fewer characters than the value has. |
+| `no_matching_option` | 422 | The list has no option for the value. |
+| `no_value` | 422 | The vault item has no value for this kind. |
+| `origin_mismatch` | 403 | The top page, a frame or the button is not on a site that is allowed. Do not try another way. |
+| `page_changed` | 422 | The page or the field changed between the check and the fill. |
+| `tab_not_found` | 404 | The tab is not a browse tab, or browse does not list it. |
+| `tab_read_only` | 403 | The tab is read-only. Use a tab that is not read-only. |
+| `submit_failed` | 422 | The click on the button failed. The broker cleared the fields. |
+| `browse_unavailable` | 503 | The broker cannot use browse, or no browser is connected. |
+| `browse_unsafe` | 503 | The self-check found that browse writes script text to disk. The broker does not fill. Tell the person. |
+| `fill_failed` | 422 | The fill did not complete, or the value in the field was not the value that the broker set. |
+
+| Step | Meaning |
+| --- | --- |
+| `start` | The start of browse and the self-check. |
+| `check` | The check of the fields and the button. |
+| `fill` | The fill script. |
+| `verify` | The check of the value in the field. |
+| `submit` | The check and the click of the button. |
+| `result` | The result of the script. |
+
+The broker checks the fields before it sends the prompt, so a wrong ref, a wrong page, a read-only tab, a missing value or a value that does not fit gets an error and uses no approval. The values stay in the broker. Only `no_matching_option`, `page_changed`, `fill_failed` and `submit_failed` normally come after the approval. A change or a new login has no values in the check, because the password does not exist yet. A fill that fails clears the fields that it filled.
+
+Scrub: before a result goes out, the broker looks for each secret value (a password, a TOTP code, a card number, a card code) and for each part of 8 characters of it, in the raw answer of browse and in the result. If it finds one, the result is only `{error: "fill_failed", step}`. Identity values and the identity username are checked only when they have 8 characters or more. The broker adds the item name after this check, because an identity item can be named after the person.
+
+## Common parameters
+
+| Parameter | Use |
+| --- | --- |
+| `url` | The page or the site: an `http` or `https` URL, or a host name, which gets `https://`. The person sees its site in the prompt. |
+| `reason` | A short, true reason. The person reads it on the phone. The broker keeps the first 160 characters. |
+| `tab` | The browse tab: the number or the name that browse gave. The tab must not be read-only. |
+| `*_ref` | The ref of a field from the browse snapshot, such as `"e7"`. A ref has letters and digits only, at most 16. |
+| `submit_ref` | The ref of the button to click after all fields are filled and verified. The page then leaves the filled form at once. Not necessary, but recommended. For a card or an identity, send it only when the person agreed to pay or to send the form. |
+
+## Fill tools
+
+A fill result is `{ok: true, status: "filled", filled, submitted, page, name}`. `filled` lists the kinds that the broker filled. `submitted` is `true` if the broker clicked the button. `page` is the origin of the top page. `name` is the item name.
+
+### fill_login
+
+Fills a login. The approval lasts 15 minutes for the same session, site and login, so call again for the next step of a sign-in with only the field that is visible now.
+
+| Parameter | Use |
+| --- | --- |
+| `url`, `reason`, `tab` | Required. |
+| `user` | The username, when several logins match the site. |
+| `username_ref`, `password_ref` | The username and the password input. |
+| `totp_ref` | The input for the one-time code. The broker fills the current TOTP code of the login. |
+| `submit_ref` | The sign-in or Next button. |
+
+The result also has `username`. The top page, the frame of each field and each frame between them must be covered by a website saved in the login.
+
+### fill_card
+
+Fills a card. Each approval is for one use, so send all card refs in one call.
+
+| Parameter | Use |
+| --- | --- |
+| `url`, `reason`, `tab` | Required. `url` is the checkout page. |
+| `name` | The item name. Not necessary if the vault has only one card. |
+| `cardholder_name_ref`, `number_ref`, `code_ref` | The cardholder name, the card number and the security code. |
+| `exp_month_ref`, `exp_year_ref` | The expiry month and year (an input or a list). |
+| `exp_ref` | One input for the expiry date, MM/YY. |
+| `submit_ref` | The pay button. |
+
+The top page must be on the site of `url` (match type Host). The frame of each field, and each frame between it and the top page, must be the top origin or an origin of a payment provider in a fixed list. A frame without a known chain of parent origins is refused.
+
+### fill_identity
+
+Fills an identity. The approval lasts 15 minutes for the same session, site and item. The broker never fills and never gives the SSN, the passport number or the license number. An identity has no company field, because the Bitwarden library of the broker (rbw 1.15) has none.
+
+| Parameter | Use |
+| --- | --- |
+| `url`, `reason`, `tab` | Required. |
+| `name` | The item name. Not necessary if the vault has only one identity. |
+| `title_ref`, `first_name_ref`, `middle_name_ref`, `last_name_ref` | The title and the names. |
+| `full_name_ref` | One input for the whole name: the first, middle and last name, joined with spaces. |
+| `email_ref`, `phone_ref`, `username_ref` | The email, the phone number and the username. |
+| `address1_ref`, `address2_ref`, `address3_ref`, `city_ref`, `postal_code_ref` | The address. |
+| `state_ref`, `country_ref` | An input or a list. The broker matches the value with the value or the text of an option, not case-sensitive. |
+| `submit_ref` | The button that sends the form. |
+
+The top page must be on the site of `url` (match type Host). Each field must be in a frame with exactly the origin of the top page. A payment provider and a subdomain are not allowed. A phone number is compared by letters and digits.
+
+## Password tools
 
 ```mermaid
 sequenceDiagram
     participant A as Agent
     participant B as agent-vault
+    participant W as browse (own process)
     participant H as Person
     participant S as Website
     participant V as Bitwarden server
-    A->>B: POST /change {url, reason}
+    A->>B: change_password {url, reason, tab, refs, submit_ref}
+    B->>W: Check the fields and the button (no values)
     B->>H: Approval prompt
     H-->>B: Approve
-    B-->>A: {write_id, old_password, new_password}
-    A->>S: Fill the change-password form
+    B->>W: Fill the old and the new password, click submit
+    W->>S: The form has the values, and it is sent
+    B-->>A: {write_id, filled, submitted}
+    A->>S: Look at the page
     alt The site accepted it
-        A->>B: POST /confirm {write_id}
+        A->>B: confirm_write {write_id}
         B->>V: Save the item
     else The site refused it
-        A->>B: POST /cancel {write_id}
+        A->>B: cancel_write {write_id}
     end
 ```
 
-`POST /change` changes the password of a login. `POST /create` saves a new login. `POST /totp` saves a TOTP key to a login and keeps its password.
+The broker makes the password. The agent never gets it. An approval is for what its prompt showed and for the values that the change saves. A request with other values gets a prompt of its own.
 
-| Field | Use |
+### change_password
+
+Starts a password change for an existing login.
+
+| Parameter | Use |
 | --- | --- |
-| `url` | The site: an `http` or `https` URL, or a host name. Required. |
-| `reason` | A short reason. Required. |
-| `user` | `/change`, `/totp`: the username, when several logins match. `/create`: the username of the new account. Required for `/create`. |
-| `name` | `/create`: the item name. Default: the site host. |
+| `url`, `reason` | Required. `url` is the site of the login. |
+| `user` | The username, when several logins match. |
 | `length` | Password length, 12 to 128. Default: 24. |
 | `symbols` | `false` if the site does not accept symbols. Default: `true`. |
-| `totp` | `/create`, `/totp`: the TOTP key, an `otpauth://totp/` URL, a `steam://` URL or a base32 key. Required for `/totp`. `/change` refuses it with 400. |
+| `tab` | The tab with the change-password form. Needed if you send a ref. |
+| `username_ref`, `old_password_ref`, `new_password_ref`, `confirm_password_ref`, `submit_ref` | Not necessary. With them, the broker fills the form as soon as the person approves. |
 
-- `/change` returns `{write_id, name, username, old_password, new_password, expires_in}`.
-- `/create` returns `{write_id, name, username, password, code?, expires_in}`. `code` is the current code of `totp`.
-- `/totp` returns `{write_id, name, username, code, expires_in}`. Give `code` to the site if it asks for one before it turns on two-step login.
-- `POST /confirm {"write_id": "..."}` saves to Bitwarden. If the save fails, the answer is 502 with `saved: false`. While the vault is locked, the answer is 503 and the change stays open.
-- `POST /cancel {"write_id": "..."}` does not save.
-- The answer is 409 if the login exists (`/create`), or if a change or a TOTP key for the item is open.
-- `/totp` replaces a key that the login has. The prompt then has the title "REPLACE" and the fact "Replaces the saved TOTP key.".
-- An approval is for what its prompt showed and for the values that the change saves. A request with other values gets a prompt of its own.
+The result is `{write_id, name, username, expires_in, next}`. `next` tells the agent what to do next. With a `tab` and refs, the result also has the fill result (`status: "filled"`, `filled`, `submitted`, `page`). If the fill fails, the result is the fill error with the `write_id`, and the change stays open: call `fill_write`.
+
+### save_new_login
+
+Starts saving a new login after a sign-up.
+
+| Parameter | Use |
+| --- | --- |
+| `url`, `user`, `reason` | Required. `user` is the username or email of the new account. |
+| `name` | The item name. Default: the site host. |
+| `length`, `symbols` | As for `change_password`. |
+| `totp` | A TOTP key to save with the login: an `otpauth://totp/` URL, a `steam://` URL or a base32 key. |
+| `tab` | The tab with the sign-up form. Needed if you send a ref. |
+| `username_ref`, `password_ref`, `confirm_password_ref`, `submit_ref` | Not necessary. With them, the broker fills the form at once. |
+
+The result is as for `change_password`, and it has `code` (the current code of `totp`) if the request has `totp`. The result is 409 if the login exists. The fields must be on the host of the request (match type Host). The top page and each frame around a field must also be on an allowed site, as for a login.
+
+### fill_write
+
+Fills the passwords of an open change into a form. It needs no new approval. Use it for a form with steps, or when the first fill failed. Only the session that started the change can use it.
+
+| Parameter | Use |
+| --- | --- |
+| `write_id`, `tab` | Required. |
+| `username_ref` | The username input. |
+| `old_password_ref`, `new_password_ref` | For `change_password`. |
+| `password_ref` | For `save_new_login`. |
+| `confirm_password_ref`, `submit_ref` | The input that repeats the new password, and the button. |
+
+The result is `{status: "filled", filled, submitted, page, write_id}`, or a fill error. A TOTP write has no fill.
+
+### save_totp
+
+Starts saving a TOTP key to an existing login. The password stays the same.
+
+| Parameter | Use |
+| --- | --- |
+| `url`, `secret`, `reason` | Required. `secret` is the TOTP key. |
+| `user` | The username, when several logins match. |
+
+The result is `{write_id, name, username, code, expires_in, next}`. Give `code` to the site if it asks for one before it turns on two-step login. The key came from the agent, so `code` is not a new secret. If the login has a key, the prompt has the title "REPLACE" and the fact "Replaces the saved TOTP key.".
+
+### confirm_write
+
+Saves the change to Bitwarden. Call it only after the site accepted the password or the code. Parameter: `write_id`. The result is `{ok: true, saved: true}`. If the save fails, the status is 502 with `saved: false`, and the agent must not try again. While the vault is locked, the status is 503 and the change stays open.
+
+### cancel_write
+
+Does not save the change. Parameter: `write_id`. The result is `{ok: true, saved: false}`. The user can still see the change with `agent-vault pending`.
 
 A change is not lost:
 
-- The broker writes each change to its `pending` directory before it returns the password.
-- If the agent cancels, does not confirm within 30 minutes, or the save fails, the file stays. `agent-vault pending` shows it.
+- The broker writes each change to its `pending` directory before it fills the password.
+- If the agent cancels, does not confirm within 30 minutes, or the save fails, the file stays. `agent-vault pending` shows it. `agent-vault pending show <id>` shows the password. It needs the master password, and it is the only way to see the password of a change.
 - Before it saves, the broker reads the item from the server again. It refuses the change if the password or the notes changed after the request. For a TOTP key, it also refuses if the saved key changed.
 - A change keeps all other parts of the item: notes, fields, passkeys, attachments.
 
-## Get a code for a TOTP key
+## Other tools
 
-`POST /code {"secret": "..."}` returns the current code for a key that the agent has. It needs no approval and does not use the vault, so it also works when the vault is locked.
+### one_time_code
 
-- For an `otpauth://totp/` URL, a `steam://` URL or a base32 key, the answer is `{code, expires_in}`.
-- For an `otpauth-migration://` URL (an export from Google Authenticator), the answer is `{accounts, skipped}`. Each account has `issuer`, `account`, `secret` (an `otpauth://totp/` URL to send to `/totp`), `code` and `expires_in`. HOTP accounts are in `skipped`, because Bitwarden cannot use them.
-- The answer is 400 if the key is not valid. In an `otpauth://` URL, `digits` must be from 1 to 9 and `period` from 1 to 3600 seconds.
+Gives the current code for a TOTP key that the agent has. It needs no approval and does not use the vault, so it also works when the vault is locked. Parameter: `secret`.
 
-## MCP tools
+- For an `otpauth://totp/` URL, a `steam://` URL or a base32 key, the result is `{code, expires_in}`.
+- For an `otpauth-migration://` URL (an export from Google Authenticator), the result is `{accounts, skipped}`. Each account has `issuer`, `account`, `secret` (an `otpauth://totp/` URL to send to `save_totp`), `code` and `expires_in`. HOTP accounts are in `skipped`, because Bitwarden cannot use them.
+- The status is 400 if the key is not valid. In an `otpauth://` URL, `digits` must be from 1 to 9 and `period` from 1 to 3600 seconds.
 
-| Tool | Secret | Action |
-| --- | --- | --- |
-| `get_login` | Yes | Username, password and optional one-time code for a site. |
-| `get_card` | Yes | A card, for one use. |
-| `get_identity` | Yes | Name, email, phone and address. |
-| `change_password` | Yes | Start a password change. Returns `write_id`. |
-| `save_new_login` | Yes | Start saving a new login, optionally with a TOTP key. Returns `write_id`. |
-| `save_totp` | Yes | Start saving a TOTP key to a login. Returns `write_id` and the current code. |
-| `one_time_code` | Yes | The current code for a TOTP key from the agent, or the accounts of a Google Authenticator export. No approval. |
-| `confirm_write` | No | Save the change to Bitwarden. |
-| `cancel_write` | No | Do not save the change. |
-| `status` | No | Shows if the vault is unlocked. |
-| `revoke_approvals` | No | Removes all approvals. |
+### status
 
-Each tool waits until the person answers, so the agent needs no retry loop. Each result has `ok`. If `ok` is `false`, the result also has `status` and `error`.
+Shows the vault state: `{ok, unlocked, state}`. `state` is `logged_out`, `locked` or `unlocked`.
 
-The server sends its rules as MCP instructions, and OpenCode adds them to the system prompt.
+### revoke_approvals
 
-## Instructions for agents that use the HTTP API
+Removes all approvals, so each next request asks the person again. The result is `{ok: true}`.
 
-With the MCP server, the server's own instructions replace these. Add this to `~/.config/opencode/AGENTS.md`:
+## Secrets in results
 
-````markdown
-## Passwords
-
-- To sign in to a website in the browser, get the credentials from agent-vault inside one `execute` script, and fill them in the same script.
-- Never return, print, or log the credentials. Return only a status such as "filled".
-- Never call agent-vault with the shell (`curl`). Shell output goes into the conversation.
-- Give a short, true reason. The user sees it on their phone.
-- On 202, send the same request again. On 403, stop and tell the user. On 429, wait for the user to answer the open requests. On 503, ask the user to run `agent-vault unlock`.
-- For payment and address forms, send `"type": "card"` or `"type": "identity"`, the checkout page URL, and `name` if several items exist. A card approval is for one use: get and fill the card in the same script, and do not ask again for the same payment.
-- Card fields are often in a payment provider iframe. Use a frame selector, for example `iframe[title*="card"] >> frame >> [name="cardnumber"]`.
-- To save a TOTP key to a login, for example when you turn on two-step login, use `POST /totp`. Enter the returned `code` on the site, then confirm only if the site accepted it.
-- To change a password, use `POST /change`. To save a new account after a sign-up, use `POST /create`. Never make a password yourself. Fill the form in the same script. Then send `POST /confirm` only if the site accepted the password, or `POST /cancel` if it did not. Look at the page before you decide. If you are not sure, do not confirm or cancel, and tell the user.
-
-```js
-let res;
-do {
-  res = await fetch("http://127.0.0.1:8787/secret", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url: "https://github.com/login", reason: "Sign in to check Actions" }),
-  });
-} while (res.status === 202);
-if (!res.ok) return `agent-vault ${res.status}: ${(await res.json()).error}`;
-const { username, password } = await res.json();
-await tools.browse.fill({ tab, fields: [
-  { ref: usernameRef, value: username },
-  { ref: passwordRef, value: password },
-], submit: true });
-return "filled";
-```
-````
+| Tool | Value in the result |
+| --- | --- |
+| `fill_login` | The `username` of the login, the item `name` and `page`. |
+| `fill_card`, `fill_identity` | The item `name` and `page`. |
+| `change_password`, `save_new_login` | `name` and `username`. `code` for a TOTP key that the agent sent. |
+| `save_totp` | `code` of the key that the agent sent. |
+| `one_time_code` | The code of the key that the agent sent. |
+| Other tools | None. |

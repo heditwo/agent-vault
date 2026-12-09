@@ -11,6 +11,7 @@
 //! | GitHub repository | `AGENT_VAULT_GITHUB_REPO` | `heditwo/agent-vault` |
 //! | GitHub API | `AGENT_VAULT_GITHUB_API` | `https://api.github.com` |
 //! | Push relay | `AGENT_VAULT_RELAY` | The relay of the published iPhone app. `off` sends no pushes. |
+//! | browse program | `AGENT_VAULT_BROWSE` | The first `browse` in `PATH`, else `~/.local/bin/browse` |
 //!
 //! The GitHub API gets the GitHub token and the relay gets the push tokens, so both must be
 //! `https://`. `http://` is accepted only for this machine, for a stand-in.
@@ -44,7 +45,7 @@
 //! | `history.jsonl` | The prompts of the finished requests: sites, item names, reasons, who answered. Never a secret. | A false history, for the person and for the paired apps. |
 //! | `github-token` (in the config directory) | A program can read the private repository: the code, its history, and the releases. The token needs only Contents: Read-only for one repository. | The broker reads the file at each check. A token that cannot read the releases stops the updates, with one log line for each check. The repository is a setting, not in the file, so the file alone cannot send the broker to other builds. |
 //! | `control.sock` | — | A program can see the state and the paired device names, lock, sync, remove the approvals, get the newest desktop build, list and delete pending changes, remove devices, and try master passwords. After five wrong passwords it must wait, but a restart of the broker clears that count. `pending show` and `device add` need the master password in the request. |
-//! | The HTTP port | — | Any local program can ask for a secret. A person approves each one. |
+//! | The HTTP port (`/mcp`) | — | Any local program can ask for a fill. A person approves each one. |
 //!
 //! The desktop build comes to the paired PCs without a person's approval. Each app installs what
 //! the broker serves when it matches the hash that the same broker gives. The broker serves what
@@ -73,7 +74,7 @@ pub struct Config {
     pub grant: Duration,
     /// How long a prompt waits for the person.
     pub prompt: Duration,
-    /// How long one HTTP request waits before it answers 202.
+    /// How long one wait for the person lasts before the MCP tool asks the approvals again.
     pub wait: Duration,
     /// How long a password change waits for confirm or cancel.
     pub write_timeout: Duration,
@@ -82,6 +83,8 @@ pub struct Config {
     pub github_api: String,
     /// The push relay for the iPhone app. `None` sends no pushes.
     pub relay: Option<String>,
+    /// The browse program that fills the browser. `None` looks for it at each fill.
+    pub browse: Option<PathBuf>,
     pub github_token_file: PathBuf,
     pub data_dir: PathBuf,
     pub pending_dir: PathBuf,
@@ -137,6 +140,7 @@ impl Config {
                 Some(url) => secure_url("AGENT_VAULT_RELAY", Some(url.to_owned()))?,
                 None => Some(DEFAULT_RELAY.to_owned()),
             },
+            browse: var("AGENT_VAULT_BROWSE").map(PathBuf::from),
             github_token_file: path("AGENT_VAULT_GITHUB_TOKEN_FILE", &|| config_file("github-token"))?,
             pending_dir: path("AGENT_VAULT_STATE_DIR", &|| Ok(data_dir.join("pending")))?,
             control_socket: path("AGENT_VAULT_CONTROL_SOCKET", &|| runtime("control.sock"))?,

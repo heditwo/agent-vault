@@ -1,5 +1,5 @@
-//! The answer to an agent: an HTTP status and a JSON body. The HTTP API sends it as it is, and
-//! the MCP server puts both in a tool result.
+//! An answer: an HTTP status and a JSON body. The MCP server puts both in a tool result, and the
+//! control socket sends it as it is.
 
 use axum::{
     Json,

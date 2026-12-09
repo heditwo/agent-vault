@@ -1,7 +1,9 @@
-//! The MCP server (`/mcp`): the same requests and rules as the HTTP API, as tools. A tool waits
-//! until the person answers, so the agent needs no retry loop.
+//! The MCP server (`/mcp`): the only way in for agents. A tool waits
+//! until the person answers, so the agent needs no retry loop. No tool gives a password or a
+//! card: the broker fills them into the agent's browser tab itself, because OpenCode records the
+//! input of each tool call, its script and its return value.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use rmcp::{
@@ -18,30 +20,50 @@ use serde_json::{Map, Value};
 use crate::{
     app::App,
     approvals::Caller,
+    browse::Tab,
     codes::{self, CodeRequest},
+    fill::{FieldKind, Target},
     http,
     reply::Reply,
     secrets::{self, SecretRequest},
     vault::Kind,
-    writes::{self, WriteId, WriteRequest},
+    writes::{self, WriteFill, WriteId, WriteRequest},
 };
 
 const INSTRUCTIONS: &str = "\
-agent-vault gives Bitwarden logins, cards, and identities after the user approves each request on their phone.
+agent-vault signs in to sites with the user's Bitwarden logins and fills payment cards and addresses, after the user approves each request on their phone. You never get a password, a card, or identity details: agent-vault fills them into your browse tab itself.
+When a task needs you to sign in to a site, pay with a card, or fill in an address, use these tools.
 
-Rules:
-- Call get_login, get_card, get_identity, change_password, and save_new_login only inside an `execute` script. Fill the values into the page in the same script with tools.browse.fill. Never return, print, or log the values. Return only a status such as \"filled\".
-- Give a short, true reason. The user reads it on their phone.
-- A tool waits until the user answers. If the result has `ok: false`, stop and tell the user the `error`. Do not ask again for the same thing unless the user says so.
-- With status 503 (vault locked), ask the user to run `agent-vault unlock`.
-- With status 409 or 404, the result can list `available` item names; send `name` (cards, identities) or `user` (logins).
-- A card approval is for one use. Do not ask again for the same payment.
-- Card fields are often in a payment provider iframe: use a selector such as `iframe[title*=\"card\"] >> frame >> [name=\"cardnumber\"]`.
-- change_password and save_new_login make the password. Never make one yourself. Fill the form, look at the page, then call confirm_write only if the site accepted the password, or cancel_write if it refused it. If you are not sure, call neither and tell the user. Never retry a failed confirm_write.
+Sign in:
+1. Open the sign-in page with browse navigate. Take a snapshot (interactive) of the tab.
+2. Find the refs (for example \"e7\") of the username field, the password field, and the button that sends the form.
+3. Call fill_login with url (the page), a short true reason (the user reads it on their phone), tab, username_ref, password_ref, and submit_ref. The tool waits until the user answers. agent-vault fills the fields and clicks submit_ref, so the filled form does not stay on the page.
+4. Take a new snapshot to see the result.
+- Send only the refs of fields that you can see now. On a sign-in with steps (Apple, Google, Microsoft), call fill_login with username_ref and submit_ref (the Next button), take a new snapshot, then call fill_login again with password_ref and submit_ref. When the site asks for a one-time code, call fill_login with totp_ref and submit_ref. The approval lasts 15 minutes, so the user is not asked again.
+- Call these tools directly. In an `execute` script, never put a value that you read from a page into the script.
+- Never read the value of a filled field (no eval, no inputValue, no page content), and never take a screenshot of a filled form.
+
+Pay with a card: call fill_card with url (the checkout page), reason, tab, and the refs of the card fields (number_ref, exp_ref or exp_month_ref and exp_year_ref, code_ref, cardholder_name_ref) in one call. The fields can be in a payment iframe. Send submit_ref (the pay button) only when the user agreed to pay now. An approval is for one use: do not ask again for the same payment.
+
+Address and contact details: call fill_identity with url (the page), reason, tab, the refs of the fields, and submit_ref only when the user agreed to send the form. Field refs: title_ref, first_name_ref, middle_name_ref, last_name_ref, full_name_ref (one field for the whole name), email_ref, phone_ref, address1_ref, address2_ref, address3_ref, city_ref, state_ref, postal_code_ref, country_ref, username_ref. State and country can be lists. You never get the values: the result gives only the names of the filled fields and the item name.
+
+If `ok` is false, read `error` (and `hint`):
+- ref_not_found, ref_stale, page_changed, field_hidden, submit_failed, fill_failed: take a new snapshot and call again with the new refs. If it fails again, tell the user.
+- not_a_password_field, not_a_text_field, not_a_button: you sent the wrong ref. Find the correct input or button in the snapshot and call again.
+- field_disabled: make the field editable (for example, select an option first), take a new snapshot, and call again.
+- tab_not_found: send the tab from your browse navigate result. tab_read_only: open the page in a normal browse tab (not read-only).
+- origin_mismatch: the page or the field is not on the site that the login or the approval is for. Do not try another way. Tell the user.
+- value_too_long, no_matching_option, no_value: tell the user. For a new password that is too long, send a smaller `length`.
+- browse_unavailable: check browse status and tell the user. browse_unsafe: stop and tell the user.
+- Denied or expired (status 403): stop and tell the user. Do not ask again unless the user says so.
+- Status 404 or 409: the result can list `available` names. Send `user` (logins) or `name` (cards, identities).
+- Status 429: wait for the user to answer the open requests. Status 503 with a locked vault: ask the user to run `agent-vault unlock`.
+
+Passwords and keys:
+- change_password and save_new_login make the password. Never make one yourself. Send tab, the refs, and submit_ref to fill the form at once, or call fill_write later with write_id (also for each step of a form). Look at the page, then call confirm_write only if the site accepted the password, or cancel_write if it refused it. If you are not sure, call neither and tell the user. Never retry a failed confirm_write.
 - To turn on two-step login at a site, read the TOTP key from the page (the text key, or the otpauth:// URL of the QR code). Call save_totp with it, enter the returned `code` on the site, then confirm_write only if the site accepted the code. Use one_time_code only for a key that is not for a login in the vault.
 - For an export from Google Authenticator (otpauth-migration://), call one_time_code to get one otpauth:// URL for each account, then save_totp for each account that has a login in the vault.
 - Use the browse handoff for passkeys, captchas, and 2FA other than TOTP.";
-
 const SESSION_META: &str = "ai.opencode/sessionID";
 const ROOTS_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -53,19 +75,76 @@ pub struct LoginParams {
     reason: String,
     /// Username, when several logins match the site.
     user: Option<String>,
-    /// Also return the current one-time code (TOTP).
-    #[serde(default)]
-    totp: bool,
+    /// The browse tab: the `tab` from browse navigate or tabs.
+    tab: Tab,
+    /// Ref of the username or email input, from your browse snapshot.
+    username_ref: Option<String>,
+    /// Ref of the password input.
+    password_ref: Option<String>,
+    /// Ref of the one-time code input. agent-vault fills the current TOTP code of the login.
+    totp_ref: Option<String>,
+    /// Ref of the button to click after the fill (for example "Sign in" or "Next"). Recommended:
+    /// the page then leaves the filled form at once.
+    submit_ref: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ItemParams {
-    /// The page where the values go, for example the checkout page.
+pub struct CardParams {
+    /// The checkout page URL. The card goes only to a tab whose top page is on this site.
     url: String,
     /// Short, true reason. The user reads it on their phone.
     reason: String,
-    /// Item name, not case-sensitive. Not necessary when only one item of this type exists.
+    /// Card item name, not case-sensitive. Not necessary when only one card exists.
     name: Option<String>,
+    /// The browse tab: the `tab` from browse navigate or tabs.
+    tab: Tab,
+    /// Ref of the cardholder name input.
+    cardholder_name_ref: Option<String>,
+    /// Ref of the card number input.
+    number_ref: Option<String>,
+    /// Ref of the expiry month input or list.
+    exp_month_ref: Option<String>,
+    /// Ref of the expiry year input or list.
+    exp_year_ref: Option<String>,
+    /// Ref of one expiry input for MM/YY.
+    exp_ref: Option<String>,
+    /// Ref of the security code (CVC) input.
+    code_ref: Option<String>,
+    /// Ref of the pay button to click after the fill. Send it only when the user agreed to pay now.
+    submit_ref: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct IdentityParams {
+    /// The page with the form, for example the checkout page. The identity goes only to a tab whose
+    /// top page is on this site.
+    url: String,
+    /// Short, true reason. The user reads it on their phone.
+    reason: String,
+    /// Identity item name, not case-sensitive. Not necessary when only one identity exists.
+    name: Option<String>,
+    /// The browse tab: the `tab` from browse navigate or tabs.
+    tab: Tab,
+    title_ref: Option<String>,
+    first_name_ref: Option<String>,
+    middle_name_ref: Option<String>,
+    last_name_ref: Option<String>,
+    /// Ref of one input for the whole name.
+    full_name_ref: Option<String>,
+    email_ref: Option<String>,
+    phone_ref: Option<String>,
+    address1_ref: Option<String>,
+    address2_ref: Option<String>,
+    address3_ref: Option<String>,
+    city_ref: Option<String>,
+    /// Ref of the state input or list.
+    state_ref: Option<String>,
+    postal_code_ref: Option<String>,
+    /// Ref of the country input or list.
+    country_ref: Option<String>,
+    username_ref: Option<String>,
+    /// Ref of the button to click after the fill. Send it only when the user agreed to send the form.
+    submit_ref: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -80,6 +159,18 @@ pub struct ChangeParams {
     length: Option<u32>,
     /// Set false when the site does not accept symbols. Default true.
     symbols: Option<bool>,
+    /// The browse tab with the change-password form. With refs, agent-vault fills the form at once.
+    tab: Option<Tab>,
+    /// Ref of the username input, if the form has one.
+    username_ref: Option<String>,
+    /// Ref of the current password input.
+    old_password_ref: Option<String>,
+    /// Ref of the new password input.
+    new_password_ref: Option<String>,
+    /// Ref of the input that repeats the new password.
+    confirm_password_ref: Option<String>,
+    /// Ref of the button to click after the fill.
+    submit_ref: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -98,6 +189,36 @@ pub struct CreateParams {
     symbols: Option<bool>,
     /// A TOTP key to save with the new login. The result then has its current `code`.
     totp: Option<String>,
+    /// The browse tab with the sign-up form. With refs, agent-vault fills the form at once.
+    tab: Option<Tab>,
+    /// Ref of the username or email input.
+    username_ref: Option<String>,
+    /// Ref of the password input.
+    password_ref: Option<String>,
+    /// Ref of the input that repeats the password.
+    confirm_password_ref: Option<String>,
+    /// Ref of the button to click after the fill.
+    submit_ref: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FillWriteParams {
+    /// The write_id from change_password or save_new_login.
+    write_id: String,
+    /// The browse tab with the form.
+    tab: Tab,
+    /// Ref of the username input.
+    username_ref: Option<String>,
+    /// change_password: ref of the current password input.
+    old_password_ref: Option<String>,
+    /// change_password: ref of the new password input.
+    new_password_ref: Option<String>,
+    /// save_new_login: ref of the password input.
+    password_ref: Option<String>,
+    /// Ref of the input that repeats the new password.
+    confirm_password_ref: Option<String>,
+    /// Ref of the button to click after the fill.
+    submit_ref: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -125,16 +246,64 @@ pub struct WriteParams {
     write_id: String,
 }
 
-impl ItemParams {
-    fn request(&self, kind: Kind) -> SecretRequest {
-        SecretRequest {
-            kind,
-            url: Some(self.url.clone()),
-            name: self.name.clone(),
-            user: None,
-            reason: Some(self.reason.clone()),
-            totp: false,
-        }
+/// The fill target from the tab and the refs that the agent sent. `None` when it sent neither.
+fn target(tab: Option<&Tab>, refs: &[(FieldKind, &Option<String>)], submit: &Option<String>) -> Option<Target> {
+    let refs: BTreeMap<FieldKind, String> =
+        refs.iter().filter_map(|(kind, reference)| Some((*kind, (*reference).clone()?))).collect();
+    let submit = submit.clone();
+    match tab {
+        Some(tab) => Some(Target { tab: tab.clone(), refs, submit }),
+        // An empty tab name fails the check, with a message about the tab.
+        None if !refs.is_empty() || submit.is_some() => Some(Target { tab: Tab::Name(String::new()), refs, submit }),
+        None => None,
+    }
+}
+
+impl LoginParams {
+    fn target(&self) -> Target {
+        let refs = [
+            (FieldKind::Username, &self.username_ref),
+            (FieldKind::Password, &self.password_ref),
+            (FieldKind::Totp, &self.totp_ref),
+        ];
+        target(Some(&self.tab), &refs, &self.submit_ref).expect("tab")
+    }
+}
+
+impl CardParams {
+    fn target(&self) -> Target {
+        let refs = [
+            (FieldKind::CardholderName, &self.cardholder_name_ref),
+            (FieldKind::Number, &self.number_ref),
+            (FieldKind::ExpMonth, &self.exp_month_ref),
+            (FieldKind::ExpYear, &self.exp_year_ref),
+            (FieldKind::Exp, &self.exp_ref),
+            (FieldKind::Code, &self.code_ref),
+        ];
+        target(Some(&self.tab), &refs, &self.submit_ref).expect("tab")
+    }
+}
+
+impl IdentityParams {
+    fn target(&self) -> Target {
+        let refs = [
+            (FieldKind::Title, &self.title_ref),
+            (FieldKind::FirstName, &self.first_name_ref),
+            (FieldKind::MiddleName, &self.middle_name_ref),
+            (FieldKind::LastName, &self.last_name_ref),
+            (FieldKind::FullName, &self.full_name_ref),
+            (FieldKind::Email, &self.email_ref),
+            (FieldKind::Phone, &self.phone_ref),
+            (FieldKind::Address1, &self.address1_ref),
+            (FieldKind::Address2, &self.address2_ref),
+            (FieldKind::Address3, &self.address3_ref),
+            (FieldKind::City, &self.city_ref),
+            (FieldKind::State, &self.state_ref),
+            (FieldKind::PostalCode, &self.postal_code_ref),
+            (FieldKind::Country, &self.country_ref),
+            (FieldKind::Username, &self.username_ref),
+        ];
+        target(Some(&self.tab), &refs, &self.submit_ref).expect("tab")
     }
 }
 
@@ -236,13 +405,13 @@ impl VaultMcp {
         }
     }
 
-    async fn secret(
+    async fn fill(
         &self,
         context: &RequestContext<RoleServer>,
-        request: impl Fn() -> SecretRequest,
+        request: impl Fn() -> (SecretRequest, Target),
     ) -> CallToolResult {
-        self.until_answered(context, request, async |app, caller, request| {
-            secrets::release(&app, &caller, request).await
+        self.until_answered(context, request, async |app, caller, (request, target)| {
+            secrets::fill(&app, &caller, request, target).await
         })
         .await
     }
@@ -251,48 +420,70 @@ impl VaultMcp {
 #[tool_router]
 impl VaultMcp {
     #[tool(
-        description = "Get the username and password (and optionally the TOTP code) of a login for a site, after the user approves on their phone. Approval lasts 15 minutes for that site and login. Secret: call only inside an execute script and never return the values."
+        description = "Fill a saved login into your browse tab, after the user approves on their phone. Send the tab, the refs of the visible fields from your snapshot, and submit_ref (the sign-in or Next button). agent-vault fills the values itself and clicks submit_ref: you never get the password. Returns filled, submitted, username and page, or an error code with a hint. Approval lasts 15 minutes for that site and login, so call again for the next step of a sign-in."
     )]
-    async fn get_login(
+    async fn fill_login(
         &self,
         Parameters(params): Parameters<LoginParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.secret(&context, || SecretRequest {
-            kind: Kind::Login,
-            url: Some(params.url.clone()),
-            name: None,
-            user: params.user.clone(),
-            reason: Some(params.reason.clone()),
-            totp: params.totp,
+        self.fill(&context, || {
+            let request = SecretRequest {
+                kind: Kind::Login,
+                url: Some(params.url.clone()),
+                name: None,
+                user: params.user.clone(),
+                reason: Some(params.reason.clone()),
+            };
+            (request, params.target())
         })
         .await
     }
 
     #[tool(
-        description = "Get a payment card (cardholder_name, brand, number, exp_month, exp_year, code) after the user approves on their phone. Each approval is for one use. Secret: call only inside an execute script and never return the values."
+        description = "Fill a saved payment card into your browse tab, after the user approves on their phone. Send the tab and the refs of the card fields from your snapshot (they can be in a payment iframe). The top page must be on the site of url. Send submit_ref (the pay button) only when the user agreed to pay now. agent-vault fills the values itself: you never get the card. Each approval is for one use."
     )]
-    async fn get_card(
+    async fn fill_card(
         &self,
-        Parameters(params): Parameters<ItemParams>,
+        Parameters(params): Parameters<CardParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.secret(&context, || params.request(Kind::Card)).await
+        self.fill(&context, || {
+            let request = SecretRequest {
+                kind: Kind::Card,
+                url: Some(params.url.clone()),
+                name: params.name.clone(),
+                user: None,
+                reason: Some(params.reason.clone()),
+            };
+            (request, params.target())
+        })
+        .await
     }
 
     #[tool(
-        description = "Get identity details (name, email, phone, address; never ID numbers) after the user approves on their phone. Approval lasts 15 minutes for that site. Private: call only inside an execute script and never return the values."
+        description = "Fill a saved identity (name, email, phone, address, username) into your browse tab, after the user approves on their phone. Send the tab and the refs of the form fields from your snapshot. The top page must be on the site of url. agent-vault fills the values itself: you never get them. Returns the names of the filled fields and the item name. Approval lasts 15 minutes for that site and identity."
     )]
-    async fn get_identity(
+    async fn fill_identity(
         &self,
-        Parameters(params): Parameters<ItemParams>,
+        Parameters(params): Parameters<IdentityParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.secret(&context, || params.request(Kind::Identity)).await
+        self.fill(&context, || {
+            let request = SecretRequest {
+                kind: Kind::Identity,
+                url: Some(params.url.clone()),
+                name: params.name.clone(),
+                user: None,
+                reason: Some(params.reason.clone()),
+            };
+            (request, params.target())
+        })
+        .await
     }
 
     #[tool(
-        description = "Start a password change for an existing login, after the user approves on their phone. Returns write_id, old_password, and a new_password made by the vault. Fill the site's change-password form, then call confirm_write or cancel_write. Nothing is saved before confirm_write. Secret: call only inside an execute script."
+        description = "Start a password change for an existing login, after the user approves on their phone. The vault makes the new password, and agent-vault fills it into your browse tab: send tab and the refs now, or call fill_write later with the write_id. You never get the passwords. Then call confirm_write or cancel_write. Nothing is saved before confirm_write."
     )]
     async fn change_password(
         &self,
@@ -307,6 +498,16 @@ impl VaultMcp {
             length: params.length,
             symbols: params.symbols,
             totp: None,
+            fill: target(
+                params.tab.as_ref(),
+                &[
+                    (FieldKind::Username, &params.username_ref),
+                    (FieldKind::OldPassword, &params.old_password_ref),
+                    (FieldKind::NewPassword, &params.new_password_ref),
+                    (FieldKind::ConfirmPassword, &params.confirm_password_ref),
+                ],
+                &params.submit_ref,
+            ),
         };
         self.until_answered(&context, request, async |app, caller, request| {
             writes::change(&app, &caller, request).await
@@ -315,7 +516,7 @@ impl VaultMcp {
     }
 
     #[tool(
-        description = "Start saving a new login after a sign-up, after the user approves on their phone. Returns write_id and a password made by the vault. Fill the sign-up form, then call confirm_write or cancel_write. Nothing is saved before confirm_write. Secret: call only inside an execute script."
+        description = "Start saving a new login after a sign-up, after the user approves on their phone. The vault makes the password, and agent-vault fills it into your browse tab: send tab and the refs now, or call fill_write later with the write_id. You never get the password. Then call confirm_write or cancel_write. Nothing is saved before confirm_write."
     )]
     async fn save_new_login(
         &self,
@@ -330,6 +531,15 @@ impl VaultMcp {
             length: params.length,
             symbols: params.symbols,
             totp: params.totp.clone(),
+            fill: target(
+                params.tab.as_ref(),
+                &[
+                    (FieldKind::Username, &params.username_ref),
+                    (FieldKind::Password, &params.password_ref),
+                    (FieldKind::ConfirmPassword, &params.confirm_password_ref),
+                ],
+                &params.submit_ref,
+            ),
         };
         self.until_answered(&context, request, async |app, caller, request| {
             writes::create(&app, &caller, request).await
@@ -338,7 +548,7 @@ impl VaultMcp {
     }
 
     #[tool(
-        description = "Start saving a TOTP key to an existing login, after the user approves on their phone. The password stays the same. Returns write_id and the current `code` of the key. Give the code to the site if it asks for one, then call confirm_write or cancel_write. Nothing is saved before confirm_write. Secret: call only inside an execute script."
+        description = "Start saving a TOTP key to an existing login, after the user approves on their phone. The password stays the same. Returns write_id and the current `code` of the key. Give the code to the site if it asks for one, then call confirm_write or cancel_write. Nothing is saved before confirm_write."
     )]
     async fn save_totp(
         &self,
@@ -353,6 +563,7 @@ impl VaultMcp {
             length: None,
             symbols: None,
             totp: Some(params.secret.clone()),
+            fill: None,
         };
         self.until_answered(&context, request, async |app, caller, request| {
             writes::set_totp(&app, &caller, request).await
@@ -365,6 +576,29 @@ impl VaultMcp {
     )]
     async fn one_time_code(&self, Parameters(params): Parameters<CodeParams>) -> CallToolResult {
         tool_result(codes::generate(CodeRequest { secret: Some(params.secret) }).unwrap_or_else(|reply| reply))
+    }
+
+    #[tool(
+        description = "Fill the passwords of an open change_password or save_new_login into your browse tab. Needs no new approval. Use it for a form with steps, or when the first fill failed."
+    )]
+    async fn fill_write(
+        &self,
+        Parameters(params): Parameters<FillWriteParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let caller = self.caller(&context).await;
+        let refs = [
+            (FieldKind::Username, &params.username_ref),
+            (FieldKind::OldPassword, &params.old_password_ref),
+            (FieldKind::NewPassword, &params.new_password_ref),
+            (FieldKind::Password, &params.password_ref),
+            (FieldKind::ConfirmPassword, &params.confirm_password_ref),
+        ];
+        let request = WriteFill {
+            write_id: params.write_id,
+            fill: target(Some(&params.tab), &refs, &params.submit_ref).expect("tab"),
+        };
+        tool_result(writes::fill_write(&self.app, &caller, request).await.unwrap_or_else(|reply| reply))
     }
 
     #[tool(
