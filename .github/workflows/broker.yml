@@ -2,7 +2,7 @@ name: broker
 
 on:
   push:
-    branches: [main]
+    branches: [main, macos]
     paths-ignore: ["README.md"]
   pull_request:
   workflow_dispatch:
@@ -39,3 +39,50 @@ jobs:
           tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/shellcheck-v0.11.0" >>"$GITHUB_PATH"
       - run: shellcheck --exclude=SC2016 agent-vault install.sh
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - run: cargo build --locked --release
+      - run: cargo test --locked --release
+      - name: Check installation and control requests with Windows PowerShell
+        shell: powershell
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'vault stage'
+          $base = Join-Path $stage 'agent-vault'
+          $env:APPDATA = Join-Path $stage 'config'
+          $env:LOCALAPPDATA = Join-Path $stage 'data'
+          $log = Join-Path $env:LOCALAPPDATA 'agent-vault\agent-vault.log'
+          .\install.ps1 -Prefix $stage -Binary .\target\release\agent-vaultd.exe
+          $process = Start-Process "$base\bin\agent-vaultd.exe" -PassThru -WindowStyle Hidden
+          try {
+            for ($i = 0; $i -lt 40; $i++) {
+              if ($process.HasExited) { throw "Broker stopped: $($process.ExitCode)" }
+              Start-Sleep -Milliseconds 500
+              if ((Test-Path $log) -and (Select-String -Quiet -Path $log -Pattern '"event":"listening"')) { break }
+            }
+            $state = & "$base\bin\agent-vault.cmd" status
+            if ($LASTEXITCODE -ne 0 -or $state[0] -notlike 'No Bitwarden account*') { throw 'No answer from the broker' }
+          } finally {
+            if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+          }
+          .\install.ps1 -Prefix $stage -Uninstall
+          if ((Test-Path "$base\bin\agent-vaultd.exe") -or (Test-Path "$base\bin\agent-vault.cmd")) {
+            throw 'The installer did not remove the broker.'
+          }
+      - name: Package the Windows broker
+        run: |
+          Compress-Archive -Path target/release/agent-vaultd.exe,install.ps1,crates/rbw-windows/LICENSE -DestinationPath agent-vault-windows-x86_64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: broker-windows-x86_64
+          path: agent-vault-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 1
