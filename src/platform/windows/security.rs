@@ -150,12 +150,15 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
 }
 
 pub fn make_private_dir(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+    // access_mode overrides read(true). SetSecurityInfo must also enumerate children
+    // to propagate the inheritable access rules.
     let dir = fs::OpenOptions::new()
-        .read(true)
-        .access_mode(WRITE_DAC)
+        .access_mode(FILE_GENERIC_READ | WRITE_DAC)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    restrict(&dir, "OICI")
+        .open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("Cannot open directory for access control: {e}")))?;
+    restrict(&dir, "OICI").map_err(|e| io::Error::new(e.kind(), format!("Cannot set directory access rules: {e}")))
 }
 
 pub fn open_private(path: &Path, append: bool) -> io::Result<fs::File> {
@@ -171,4 +174,22 @@ pub fn open_private(path: &Path, append: bool) -> io::Result<fs::File> {
         .open(path)?;
     restrict(&file, "")?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secure_a_new_directory_and_reopen_it_with_existing_data() {
+        let dir = std::env::temp_dir().join(format!("agent-vault-{}", crate::files::random_id()));
+        create_private_dir(&dir).unwrap();
+        let path = dir.join("state");
+        crate::files::replace_private(&path, b"first").unwrap();
+        make_private_dir(&dir).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        crate::files::replace_private(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
