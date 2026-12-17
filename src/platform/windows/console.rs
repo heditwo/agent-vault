@@ -30,7 +30,7 @@ unsafe extern "system" fn interrupted(_: u32) -> i32 {
     0
 }
 
-fn console_line(input: HANDLE, echo: bool) -> io::Result<String> {
+fn console_line(input: HANDLE, echo: bool, prompt: &str) -> io::Result<String> {
     let mut mode = 0;
     // SAFETY: only the CLI thread reads the console. Keep the original mode available
     // to the control handler until ReadConsoleW ends and the console is restored.
@@ -43,6 +43,9 @@ fn console_line(input: HANDLE, echo: bool) -> io::Result<String> {
         let mut line = [0u16; 8192];
         let mut count = 0;
         let read = check(SetConsoleMode(input, flags | ENABLE_LINE_INPUT)).and_then(|()| {
+            if !prompt.is_empty() {
+                fs::OpenOptions::new().write(true).open("CONOUT$")?.write_all(prompt.as_bytes())?;
+            }
             check(ReadConsoleW(input, line.as_mut_ptr().cast(), line.len() as u32, &mut count, null_mut()))
         });
         let restored = check(SetConsoleMode(input, mode));
@@ -66,11 +69,9 @@ pub fn terminal_line(prompt: &str, echo: bool) -> Result<String, String> {
         .write(true)
         .open("CONIN$")
         .map_err(|_| "There is no console. Use --password-stdin, or --stdin for 'github-token'.")?;
-    let mut output = fs::OpenOptions::new().write(true).open("CONOUT$").map_err(|e| e.to_string())?;
-    output.write_all(prompt.as_bytes()).map_err(|e| e.to_string())?;
-    let result = console_line(input.as_raw_handle(), echo);
+    let result = console_line(input.as_raw_handle(), echo, prompt);
     if !echo {
-        let _ = output.write_all(b"\r\n");
+        eprintln!();
     }
     result.map_err(|e| format!("Cannot read the console: {e}"))
 }
@@ -83,7 +84,7 @@ pub fn stdin_line() -> Result<String, String> {
     }
     let mut mode = 0;
     if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
-        return console_line(handle, false).map_err(|e| format!("Cannot read the console: {e}"));
+        return console_line(handle, false, "").map_err(|e| format!("Cannot read the console: {e}"));
     }
     let stdin = ManuallyDrop::new(unsafe { fs::File::from_raw_handle(handle) });
     read_line(&*stdin)

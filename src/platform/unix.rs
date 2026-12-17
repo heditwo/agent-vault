@@ -114,24 +114,29 @@ pub fn terminal_line(prompt: &str, echo: bool) -> Result<String, String> {
     let no_terminal =
         |_| "There is no terminal to type in. Use --password-stdin, or --stdin for 'github-token'.".to_owned();
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").map_err(no_terminal)?;
-    (&tty).write_all(prompt.as_bytes()).map_err(no_terminal)?;
     let fd = tty.as_raw_fd();
     // SAFETY: `termios` is plain data, and `tcgetattr` fills it for an open terminal.
     let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    let is_terminal = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
-    let quiet = !echo && is_terminal;
-    let old = if quiet {
+    let old = if !echo {
+        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+            return Err(format!("Cannot read the terminal settings: {}", io::Error::last_os_error()));
+        }
         let old = catch_signals(fd, &saved);
         let mut settings = saved;
         settings.c_lflag &= !libc::ECHO;
         settings.c_lflag |= libc::ECHONL;
         // SAFETY: `settings` is a valid `termios` from `tcgetattr`.
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) };
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) } != 0 {
+            let error = io::Error::last_os_error();
+            SAVED_TERMINAL.active.store(false, Ordering::Relaxed);
+            restore_signals(&old);
+            return Err(format!("Cannot turn off terminal echo: {error}"));
+        }
         Some(old)
     } else {
         None
     };
-    let read = read_line(&tty);
+    let read = (&tty).write_all(prompt.as_bytes()).and_then(|()| read_line(&tty));
     if let Some(old) = old {
         // SAFETY: `saved` is the terminal's own setting from `tcgetattr`.
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
@@ -220,6 +225,7 @@ pub fn exchange(socket: &Path, head: &[u8], bytes: Vec<u8>, timeout: Duration) -
     written?.read_to_end(&mut answer)?;
     Ok(answer)
 }
+
 /// Where the `browse` program is: the configured path; else the first executable `browse` in
 /// `PATH`; else `$HOME/.local/bin/browse`. The last place is there because systemd user services
 /// and launchd agents often have no `~/.local/bin` in `PATH`.
