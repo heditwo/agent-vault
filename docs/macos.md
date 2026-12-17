@@ -102,7 +102,9 @@ To remove the broker and keep your data, run `./install.sh --uninstall` from the
 
    ```sh
    openssl x509 -inform DER -in developer.cer -out developer.pem
-   openssl pkcs12 -export -inkey developer.key -in developer.pem -out developer.p12 \
+   curl -fsSLo g2.cer https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+   openssl x509 -inform DER -in g2.cer -out g2.pem
+   openssl pkcs12 -export -inkey developer.key -in developer.pem -certfile g2.pem -out developer.p12 \
      -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
    base64 -w0 developer.p12 | gh secret set MACOS_DEVELOPER_ID_P12 -R heditwo/agent-vault
    gh secret set MACOS_DEVELOPER_ID_P12_PASSWORD -R heditwo/agent-vault
