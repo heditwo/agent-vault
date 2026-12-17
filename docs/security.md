@@ -201,6 +201,7 @@ The TestFlight job that holds the signing keys runs no build code from outside t
 
 ## Other limits
 
+- `rbw` 1.15 requires `rsa` 0.9, which has a [timing risk](https://rustsec.org/advisories/RUSTSEC-2023-0071.html). The fix requires 0.10. The broker uses the account's RSA private key only to decrypt Bitwarden organization keys (RSA-OAEP) at login and unlock, and for missing keys during sync while the vault is open. No MCP tool accepts an encrypted organization key or signs data with this key. A malicious Bitwarden server can supply encrypted keys, but it would also need to measure the time of many local decryptions. The broker sends no decryption result to the server.
 - The session ID comes from the agent. It keeps different sessions apart, but a hostile local process can send the ID of another session. All requests without an OpenCode session ID share one scope, `mcp`.
 - Cards and identities have no saved website. The broker checks that the top page is on the site that the agent names, which is what the agent says. The phone prompt shows this site. For a card, the top origin and each frame that the prompt shows can get the card. You decide from the prompt if a frame is a real payment provider. The same holds for an identity.
 - A filled field is a normal field. The page, and the scripts in it (also scripts of third parties), can read its value. The broker cannot prevent this.
