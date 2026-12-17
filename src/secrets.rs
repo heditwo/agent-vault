@@ -120,14 +120,15 @@ async fn find(app: &Arc<App>, request: &SecretRequest) -> Result<Found, Reply> {
 }
 
 /// Asks the person, or uses a grant that covers the request.
-/// `frames` are the card frames that are not the shop. The approval is for them only.
+/// `frames` are the card or identity frames that are not the top page. The approval is for them
+/// only.
 async fn approve(app: &Arc<App>, caller: &Caller, kind: Kind, found: &Found, frames: &[String]) -> Result<(), Reply> {
     let Found { entry, site, reason, item } = found;
     let mut wanted = wanted(kind, entry);
     if !site.is_encrypted() {
         wanted.facts.push(prompt::NOT_ENCRYPTED);
     }
-    let frames_line = prompt::card_frames(frames);
+    let frames_line = prompt::frames(kind, frames);
     let mut facts: Vec<&str> = wanted.facts.clone();
     facts.extend(frames_line.as_deref());
     let ask = Ask {
@@ -248,7 +249,7 @@ pub async fn fill(app: &Arc<App>, caller: &Caller, request: SecretRequest, targe
     let rule = match kind {
         Kind::Login => login_rule(&found.site, &app.vault.login_websites(found.entry.id()).await),
         Kind::Card => Rule::card(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
-        Kind::Identity => Rule::Identity(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
+        Kind::Identity => Rule::identity(Website { uri: found.site.target(), match_type: Some(UriMatchType::Host) }),
     };
     let entry = &found.entry;
     let values = |code: Option<&str>| match kind {
@@ -266,7 +267,7 @@ pub async fn fill(app: &Arc<App>, caller: &Caller, request: SecretRequest, targe
     let frames = fill::precheck(program.as_deref(), &target, &rule, Some(&values(stand_in)))
         .await
         .map_err(|failure| failure.reply())?;
-    let frames = if kind == Kind::Card { frames } else { Vec::new() };
+    let frames = if kind == Kind::Login { Vec::new() } else { frames };
     drop(place);
     approve(app, caller, kind, &found, &frames).await?;
     let rule = rule.approved(&frames);

@@ -45,14 +45,16 @@ Sign in:
 
 Pay with a card: call fill_card with url (the checkout page), reason, tab, and the refs of the card fields (number_ref, exp_ref or exp_month_ref and exp_year_ref, code_ref, cardholder_name_ref) in one call. The fields can be in a payment iframe. Send submit_ref (the pay button) only when the user agreed to pay now. An approval is for one use: do not ask again for the same payment.
 
-Address and contact details: call fill_identity with url (the page), reason, tab, the refs of the fields, and submit_ref only when the user agreed to send the form. Field refs: title_ref, first_name_ref, middle_name_ref, last_name_ref, full_name_ref (one field for the whole name), email_ref, phone_ref, address1_ref, address2_ref, address3_ref, city_ref, state_ref, postal_code_ref, country_ref, username_ref. State and country can be lists. You never get the values: the result gives only the names of the filled fields and the item name.
+Address and contact details: call fill_identity with url (the page), reason, tab, the refs of the fields, and submit_ref only when the user agreed to send the form. The fields can be in a payment iframe, as for a card. Field refs: title_ref, first_name_ref, middle_name_ref, last_name_ref, full_name_ref (one field for the whole name), email_ref, phone_ref, address1_ref, address2_ref, address3_ref, city_ref, state_ref, postal_code_ref, country_ref, username_ref. State and country can be lists. You never get the values: the result gives only the names of the filled fields and the item name.
 
 If `ok` is false, read `error` (and `hint`):
 - ref_not_found, ref_stale, page_changed, field_hidden, submit_failed, fill_failed: take a new snapshot and call again with the new refs. If it fails again, tell the user.
+- page_not_rendering: the browser window is minimized or hidden, so no field looks visible. Ask the user to show the window, or use another browser.
 - not_a_password_field, not_a_text_field, not_a_button: you sent the wrong ref. Find the correct input or button in the snapshot and call again.
 - field_disabled: make the field editable (for example, select an option first), take a new snapshot, and call again.
 - tab_not_found: send the tab from your browse navigate result. tab_read_only: open the page in a normal browse tab (not read-only).
-- origin_mismatch: the page or a field is not on the site of the URL that you sent, or not on a site that the vault item is for. If the tab is on another host, send the URL of the page that the tab shows and call again. The user sees that site in the prompt. If it fails again, stop and tell the user.
+- origin_mismatch without `frame`: the top page is not on the site of the URL that you sent (for a login: or not on a website saved in the login). If the tab is on another host, send the URL of the page that the tab shows and call again. The user sees that site in the prompt. If it fails again, stop and tell the user.
+- origin_mismatch with `frame`: the field is in a frame that this fill does not allow. Another URL does not help: stop and tell the user.
 - value_too_long, no_matching_option, no_value: tell the user. For a new password that is too long, send a smaller `length`.
 - browse_unavailable: check browse status and tell the user. browse_unsafe: stop and tell the user.
 - A failure that has `filled` names the fields that can keep a value. Do not read them. Tell the user.

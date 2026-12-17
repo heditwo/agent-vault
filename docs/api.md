@@ -56,11 +56,12 @@ A fill error has `{error, step, hint, field?, ref?, filled?, name?, username?}`.
 | `not_a_text_field` | 422 | The field cannot hold this value: wrong tag or type. |
 | `not_a_button` | 422 | `submit_ref` is not the ref of a button. |
 | `field_hidden` | 422 | The field or the button is not visible. |
+| `page_not_rendering` | 422 | A field looked hidden, and the tab draws no frames: its window is minimized or hidden. Show the window, or use another browser. |
 | `field_disabled` | 422 | The field or the button is disabled, or the field is read-only. |
 | `value_too_long` | 422 | The field accepts fewer characters than the value has. |
 | `no_matching_option` | 422 | The list has no option for the value. |
 | `no_value` | 422 | The vault item has no value for this kind. |
-| `origin_mismatch` | 403 | The top page, a frame or the button is not on the site of `url` or of the vault item, or the field is in a frame deeper than 3. If the tab is on another host, send the URL of the page that the tab shows and call again; the person sees that site in the prompt. If it fails again, stop and tell the person. |
+| `origin_mismatch` | 403 | Without `frame`: the top page is not on the site of `url` (for a login: or not on a website saved in the login). If the tab is on another host, send the URL of the page that the tab shows and call again; the person sees that site in the prompt. With `frame`: the field or the button is in that frame, and the rule of the fill does not allow it, or the frame is deeper than 3. Another URL does not help. If it fails again, stop and tell the person. |
 | `page_changed` | 422 | The page or the field changed between the check and the fill. |
 | `tab_not_found` | 404 | The tab is not a browse tab, or browse does not list it. |
 | `tab_read_only` | 403 | The tab is read-only. Use a tab that is not read-only. |
@@ -140,7 +141,7 @@ Fills an identity. The approval lasts 15 minutes for the same session, site and 
 | `state_ref`, `country_ref` | An input or a list. The broker matches the value with the value or the text of an option, not case-sensitive. |
 | `submit_ref` | The button that sends the form. |
 
-The top page must be on the site of `url` (match type Host). Each field must be in a frame with exactly the origin of the top page. A payment provider and a subdomain are not allowed. A phone number is compared by letters and digits.
+The top page must be on the site of `url` (match type Host). As for a card, the frame of each field must be the top origin or an `https` origin without a port, and each frame between it and the top page must be the top origin or the field's own origin. Payment providers put the billing address in the frame of the card fields (Stripe Checkout, for example). The prompt shows each frame that is not the top page, at most 3 (`Address fields in: js.stripe.com`), and the approval is for these frames only. A phone number is compared by letters and digits.
 
 ## Password tools
 

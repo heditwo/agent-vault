@@ -4,6 +4,8 @@
 
 use agent_vault_protocol::Parts;
 
+use crate::vault::Kind;
+
 /// The longest prompt that the phone and the desktop app show in full.
 const MAX_PROMPT: usize = 240;
 pub const MAX_REASON: usize = 160;
@@ -141,14 +143,15 @@ pub fn compose(
     }
 }
 
-/// The fact line for the frames of a card fill. The frame origin comes from the page, so each
-/// host gets the same cleaning and limit as the site.
-pub fn card_frames(origins: &[String]) -> Option<String> {
+/// The fact line for the frames of a card or identity fill. The frame origin comes from the page,
+/// so each host gets the same cleaning and limit as the site.
+pub fn frames(kind: Kind, origins: &[String]) -> Option<String> {
+    let label = if kind == Kind::Identity { "Address fields in" } else { "Card fields in" };
     let hosts: Vec<String> = origins
         .iter()
         .map(|origin| keep_end(&clean(origin.strip_prefix("https://").unwrap_or(origin), usize::MAX), MAX_HOST))
         .collect();
-    (!hosts.is_empty()).then(|| format!("Card fields in: {}", hosts.join(", ")))
+    (!hosts.is_empty()).then(|| format!("{label}: {}", hosts.join(", ")))
 }
 
 pub fn last4(number: &str) -> String {
@@ -161,16 +164,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn card_frames_show_each_host_on_one_line() {
+    fn frames_show_each_host_on_one_line() {
         let origins = ["https://flex.cybersource.com".to_owned(), "https://js.stripe.com".to_owned()];
-        assert_eq!(card_frames(&origins).as_deref(), Some("Card fields in: flex.cybersource.com, js.stripe.com"));
-        assert_eq!(card_frames(&[]), None);
+        assert_eq!(
+            frames(Kind::Card, &origins).as_deref(),
+            Some("Card fields in: flex.cybersource.com, js.stripe.com")
+        );
+        assert_eq!(frames(Kind::Card, &[]), None);
     }
 
     #[test]
-    fn card_frames_clean_and_limit_each_host() {
+    fn identity_frames_have_their_own_label() {
+        let origins = ["https://js.stripe.com".to_owned()];
+        assert_eq!(frames(Kind::Identity, &origins).as_deref(), Some("Address fields in: js.stripe.com"));
+    }
+
+    #[test]
+    fn frames_clean_and_limit_each_host() {
         let long = format!("https://{}.pay.example", "a".repeat(100));
-        let line = card_frames(&[long, "https://x\u{202e}y.example".to_owned()]).unwrap();
+        let line = frames(Kind::Card, &[long, "https://x\u{202e}y.example".to_owned()]).unwrap();
         assert!(is_plain(&line));
         let hosts: Vec<&str> = line.trim_start_matches("Card fields in: ").split(", ").collect();
         assert_eq!(hosts[0].chars().count(), MAX_HOST);

@@ -71,8 +71,8 @@ const SCRUB_WINDOW: usize = 8;
 /// Shorter secrets (a card code of 3 digits) match too much other text to be checked.
 const MIN_SCRUBBED: usize = 4;
 
-/// The prompt shows each frame of a card fill, and the apps never cut a fact line.
-const MAX_CARD_FRAMES: usize = 3;
+/// The prompt shows each frame of a card or identity fill, and the apps never cut a fact line.
+const MAX_SHOWN_FRAMES: usize = 3;
 
 /// A field that the broker can fill.
 #[derive(Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
@@ -276,9 +276,9 @@ pub enum Rule {
     /// A card: the top page must be the approved site. A field can also be in an `https` frame
     /// without a port. After the approval, `frames` holds the frames that the prompt showed.
     Card { site: Website, frames: Option<Vec<String>> },
-    /// An identity: the top page must be the approved site, and each field must be in a frame of
-    /// the top origin.
-    Identity(Website),
+    /// An identity: the same as a card. Payment providers put the billing address in the frame
+    /// of the card fields.
+    Identity { site: Website, frames: Option<Vec<String>> },
 }
 
 /// The site of a web origin, and nothing else: no path, and no `null` of a sandboxed frame.
@@ -320,10 +320,15 @@ impl Rule {
         Rule::Card { site, frames: None }
     }
 
-    /// The card rule after the approval: only the frames that the prompt showed.
+    pub fn identity(site: Website) -> Rule {
+        Rule::Identity { site, frames: None }
+    }
+
+    /// The card or identity rule after the approval: only the frames that the prompt showed.
     pub fn approved(self, shown: &[String]) -> Rule {
         match self {
             Rule::Card { site, .. } => Rule::Card { site, frames: Some(shown.to_vec()) },
+            Rule::Identity { site, .. } => Rule::Identity { site, frames: Some(shown.to_vec()) },
             other => other,
         }
     }
@@ -332,9 +337,7 @@ impl Rule {
     pub(crate) fn allows_top(&self, url: &str) -> bool {
         match self {
             Rule::Login { site, websites } => covers_url(websites, url) && covers_url(std::slice::from_ref(site), url),
-            Rule::Card { site: website, .. } | Rule::Identity(website) => {
-                covers_url(std::slice::from_ref(website), url)
-            }
+            Rule::Card { site, .. } | Rule::Identity { site, .. } => covers_url(std::slice::from_ref(site), url),
         }
     }
 
@@ -347,26 +350,25 @@ impl Rule {
     fn allows_frame(&self, top: &str, origin: &str) -> bool {
         match self {
             Rule::Login { websites, .. } => covers_origin(websites, origin),
-            Rule::Card { frames, .. } => {
+            Rule::Card { frames, .. } | Rule::Identity { frames, .. } => {
                 (web_site(origin).is_some() && origin == top)
                     || (is_secure_frame(origin)
                         && frames.as_ref().is_none_or(|frames| frames.iter().any(|f| f == origin)))
             }
-            Rule::Identity(_) => web_site(origin).is_some() && origin == top,
         }
     }
 
     /// For a frame between the frame of a field (`own`) and the top page.
     fn allows_ancestor(&self, top: &str, own: &str, origin: &str) -> bool {
         match self {
-            Rule::Card { .. } => origin == top || origin == own,
-            _ => self.allows_frame(top, origin),
+            Rule::Card { .. } | Rule::Identity { .. } => origin == top || origin == own,
+            Rule::Login { .. } => self.allows_frame(top, origin),
         }
     }
 
-    /// A card frame may sit only in its own origin or in the top page.
+    /// A card or identity frame may sit only in its own origin or in the top page.
     fn own_chain(&self) -> bool {
-        matches!(self, Rule::Card { .. })
+        matches!(self, Rule::Card { .. } | Rule::Identity { .. })
     }
 }
 
@@ -427,6 +429,7 @@ pub enum Code {
     NotATextField,
     NotAButton,
     FieldHidden,
+    PageNotRendering,
     FieldDisabled,
     ValueTooLong,
     NoMatchingOption,
@@ -442,13 +445,14 @@ pub enum Code {
 }
 
 impl Code {
-    const ALL: [Code; 18] = [
+    const ALL: [Code; 19] = [
         Code::RefNotFound,
         Code::RefStale,
         Code::NotAPasswordField,
         Code::NotATextField,
         Code::NotAButton,
         Code::FieldHidden,
+        Code::PageNotRendering,
         Code::FieldDisabled,
         Code::ValueTooLong,
         Code::NoMatchingOption,
@@ -471,6 +475,7 @@ impl Code {
             Code::NotATextField => "not_a_text_field",
             Code::NotAButton => "not_a_button",
             Code::FieldHidden => "field_hidden",
+            Code::PageNotRendering => "page_not_rendering",
             Code::FieldDisabled => "field_disabled",
             Code::ValueTooLong => "value_too_long",
             Code::NoMatchingOption => "no_matching_option",
@@ -506,6 +511,9 @@ impl Code {
             Code::FieldHidden => {
                 "The field is not visible. Show it (for example, click Next), take a new snapshot, and call again."
             }
+            Code::PageNotRendering => {
+                "The browser does not draw this tab: its window is minimized or hidden, or the tab is in the background. So agent-vault cannot see if the field is visible. Ask the user to show the browser window, or use another browser, and call again."
+            }
             Code::FieldDisabled => {
                 "The field is disabled or read-only. Make it editable, take a new snapshot, and call again."
             }
@@ -515,7 +523,7 @@ impl Code {
             Code::NoMatchingOption => "The list has no option for the value. Select it yourself or tell the user.",
             Code::NoValue => "The vault item has no value for this field. Tell the user.",
             Code::OriginMismatch => {
-                "The page or a field is not on the site of the URL that you sent, or not on a site that the vault item is for. If the tab is on another host, send the URL of the page that the tab shows and call again; the user sees that site in the prompt. If it fails again, stop and tell the user."
+                "The page or a frame changed, or it is not allowed for this fill. Take a new snapshot and call again. If it fails again, stop and tell the user."
             }
             Code::PageChanged => "The page changed during the fill. Take a new snapshot and call again.",
             Code::TabNotFound => "Send the tab from your browse navigate or tabs result.",
@@ -544,6 +552,13 @@ impl Code {
         }
     }
 }
+
+/// The hint when the top page is refused.
+const TOP_REFUSED: &str = "The top page of the tab is not on the site of the URL that you sent (for a login: or not on a website saved in the login). If the tab shows another host, send the URL of the page that the tab shows and call again; the user sees that site in the prompt. If it fails again, stop and tell the user.";
+/// The hint when the frame of a field or button is refused.
+const FRAME_REFUSED: &str = "The field is in the frame named in 'frame', and this fill does not allow that frame. For a login, a website saved in the login must cover each frame. For a card or an identity, a frame must be an https frame without a port, directly in the top page, and at most 3 such frames. Another URL does not help: stop and tell the user.";
+/// The longest frame origin in a failure.
+const MAX_SHOWN_ORIGIN: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
@@ -587,22 +602,31 @@ pub struct Failure {
     /// The fields that keep a value after the failure. The fill script clears the fields that it
     /// filled, so this is empty unless the clear also failed.
     pub filled: Vec<FieldKind>,
+    /// For `origin_mismatch` at a field: the origin of the frame that the rule refused. It comes
+    /// from the page, so it is cleaned. It tells the agent that another URL does not help.
+    pub frame: Option<String>,
 }
 
 impl Failure {
     fn new(code: Code, step: Step) -> Self {
-        Failure { code, step, field: None, reference: None, filled: Vec::new() }
+        Failure { code, step, field: None, reference: None, filled: Vec::new(), frame: None }
     }
 
     fn at(code: Code, step: Step, field: Option<FieldKind>, reference: &str) -> Self {
-        Failure { code, step, field, reference: Some(reference.to_owned()), filled: Vec::new() }
+        Failure { code, step, field, reference: Some(reference.to_owned()), filled: Vec::new(), frame: None }
+    }
+
+    fn in_frame(self, origin: &str) -> Self {
+        Failure { frame: Some(crate::prompt::clean(origin, MAX_SHOWN_ORIGIN)), ..self }
     }
 
     fn hint(&self) -> &'static str {
-        match (self.code, self.filled.is_empty()) {
-            (Code::BrowseUnavailable, false) => {
+        match (self.code, self.filled.is_empty(), &self.frame, self.step) {
+            (Code::BrowseUnavailable, false, _, _) => {
                 "The fill stopped and a field can keep a value. Do not read it: tell the user. Then make sure that a browser is connected (browse status), and call again."
             }
+            (Code::OriginMismatch, _, Some(_), _) => FRAME_REFUSED,
+            (Code::OriginMismatch, _, None, Step::Check) if self.reference.is_none() => TOP_REFUSED,
             _ => self.code.hint(),
         }
     }
@@ -617,6 +641,9 @@ impl Failure {
         }
         if !self.filled.is_empty() {
             body["filled"] = self.filled.iter().map(|kind| kind.as_str()).collect::<Vec<_>>().into();
+        }
+        if let Some(frame) = &self.frame {
+            body["frame"] = frame.clone().into();
         }
         body
     }
@@ -693,6 +720,10 @@ struct CheckResult {
     read_only: Option<bool>,
     fields: Vec<Probed>,
     submit: Option<Probed>,
+    /// Read only when a field looks hidden: `Some(false)` when the tab draws no frames, so a
+    /// field can look hidden although the page shows it. `None` when it was not read.
+    #[serde(default)]
+    rendering: Option<bool>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -756,6 +787,18 @@ const tabId = {tab};
 const refs = {refs};
 const submit = {submit};
 const opts = {{ timeout: {ELEMENT_TIMEOUT_MS} }};
+// True when the tab draws a frame within a second. A minimized or hidden window draws none.
+const rendering = async () => {{
+  let drawn;
+  try {{ drawn = Promise.resolve(page.evaluate(() => new Promise((resolve) => {{
+    let done = false;
+    const finish = (v) => {{ if (!done) {{ done = true; resolve(v); }} }};
+    requestAnimationFrame(() => finish(document.visibilityState !== "hidden"));
+    setTimeout(() => finish(false), 1000);
+  }}))).catch(() => null); }} catch (e) {{ return null; }}
+  const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 3000));
+  return await Promise.race([drawn, timeout]);
+}};
 const probe = async (r) => {{
   try {{ return await ref(r).evaluate({PROBE}, null, opts); }} catch (e) {{ return {{ code: classify(e) }}; }}
 }};
@@ -770,6 +813,8 @@ try {{
   }} catch (e) {{}}
   for (const r of refs) out.fields.push(await probe(r));
   if (submit !== null) out.submit = await probe(submit);
+  const looksHidden = (p) => p && (p.code === "field_hidden" || p.visible === false);
+  if (out.fields.some(looksHidden) || looksHidden(out.submit)) out.rendering = await rendering();
   return {marker} + JSON.stringify(out);
 }} catch (e) {{
   return {marker} + JSON.stringify({{ error: "fill_failed" }});
@@ -1077,6 +1122,11 @@ enum Length {
     Skip,
 }
 
+/// `field_hidden` becomes `hidden`, which is `page_not_rendering` when the tab draws no frames.
+fn not_hidden_if_stalled(code: Code, hidden: Code) -> Code {
+    if code == Code::FieldHidden { hidden } else { code }
+}
+
 /// Checks the top page and each element against the rule. Returns the origins that the fill
 /// may use: the top page, the frames of the fields and the frames around them.
 fn check_fields(
@@ -1095,6 +1145,7 @@ fn check_fields(
     if checked.fields.len() != target.refs.len() || checked.submit.is_some() != target.submit.is_some() {
         return Err(fail(Code::FillFailed));
     }
+    let hidden = if checked.rendering == Some(false) { Code::PageNotRendering } else { Code::FieldHidden };
     let top = checked.top.as_str();
     let top_url = if checked.top_url.is_empty() { top } else { checked.top_url.as_str() };
     let same_origin = Site::parse(top_url).is_some_and(|site| site.origin == top);
@@ -1102,33 +1153,32 @@ fn check_fields(
         return Err(fail(Code::OriginMismatch));
     }
     let mut allowed = BTreeSet::from([top.to_owned()]);
-    let mut frames_of = |info: &FieldInfo| {
+    // Returns the origin that the rule refused, if any.
+    let mut frames_of = |info: &FieldInfo| -> Option<String> {
         let framed_without_chain = info.framed && info.ancestors.is_empty();
-        let origins = std::iter::once(&info.origin).chain(&info.ancestors);
-        if framed_without_chain
-            || info.ancestors.len() > MAX_FRAME_DEPTH
-            || !rule.allows_frame(top, &info.origin)
-            || !info.ancestors.iter().all(|origin| rule.allows_ancestor(top, &info.origin, origin))
-        {
-            return false;
+        if framed_without_chain || info.ancestors.len() > MAX_FRAME_DEPTH || !rule.allows_frame(top, &info.origin) {
+            return Some(info.origin.clone());
         }
-        allowed.extend(origins.cloned());
-        true
+        if let Some(refused) = info.ancestors.iter().find(|origin| !rule.allows_ancestor(top, &info.origin, origin)) {
+            return Some(refused.clone());
+        }
+        allowed.extend(std::iter::once(&info.origin).chain(&info.ancestors).cloned());
+        None
     };
     for ((kind, reference), probed) in target.refs.iter().zip(&checked.fields) {
         let fail = |code| Failure::at(code, Step::Check, Some(*kind), reference);
         let info = match probed {
             Probed::Info(info) => info,
-            Probed::Failed { code } => return Err(fail(Code::parse(code))),
+            Probed::Failed { code } => return Err(fail(not_hidden_if_stalled(Code::parse(code), hidden))),
         };
-        if !frames_of(info) {
-            return Err(fail(Code::OriginMismatch));
+        if let Some(refused) = frames_of(info) {
+            return Err(fail(Code::OriginMismatch).in_frame(&refused));
         }
         if !kind.accepts(info) {
             return Err(fail(kind.wrong_field()));
         }
         if !info.visible {
-            return Err(fail(Code::FieldHidden));
+            return Err(fail(hidden));
         }
         if info.disabled || info.readonly {
             return Err(fail(Code::FieldDisabled));
@@ -1148,22 +1198,22 @@ fn check_fields(
         let fail = |code| Failure::at(code, Step::Check, None, reference);
         let info = match probed {
             Probed::Info(info) => info,
-            Probed::Failed { code } => return Err(fail(Code::parse(code))),
+            Probed::Failed { code } => return Err(fail(not_hidden_if_stalled(Code::parse(code), hidden))),
         };
-        if !frames_of(info) {
-            return Err(fail(Code::OriginMismatch));
+        if let Some(refused) = frames_of(info) {
+            return Err(fail(Code::OriginMismatch).in_frame(&refused));
         }
         if !info.is_button() {
             return Err(fail(Code::NotAButton));
         }
         if !info.visible {
-            return Err(fail(Code::FieldHidden));
+            return Err(fail(hidden));
         }
         if info.disabled {
             return Err(fail(Code::FieldDisabled));
         }
     }
-    if rule.own_chain() && allowed.len() > MAX_CARD_FRAMES + 1 {
+    if rule.own_chain() && allowed.len() > MAX_SHOWN_FRAMES + 1 {
         return Err(fail(Code::OriginMismatch));
     }
     Ok(allowed.into_iter().collect())
@@ -1590,6 +1640,7 @@ mod tests {
             read_only: Some(false),
             fields,
             submit: None,
+            rendering: None,
         }
     }
 
@@ -1782,6 +1833,7 @@ mod tests {
                 field: Some(FieldKind::Password),
                 reference: Some("e7".to_owned()),
                 filled: vec![FieldKind::Username],
+                frame: None,
             };
             let outcome = Err(failure);
             let reply = reply(&outcome, &values, json!({ "username": format!("bob {LONG}") }));
@@ -2289,6 +2341,7 @@ mod tests {
                     field: Some(FieldKind::Password),
                     reference: Some("e2".to_owned()),
                     filled: vec![FieldKind::Username],
+                    frame: None,
                 }
             );
         }
@@ -2312,6 +2365,7 @@ mod tests {
                     field: None,
                     reference: Some("b9".to_owned()),
                     filled: vec![FieldKind::Username],
+                    frame: None,
                 }
             );
         }
@@ -2389,6 +2443,7 @@ mod tests {
                 field: Some(FieldKind::NewPassword),
                 reference: Some("e4".to_owned()),
                 filled: vec![FieldKind::Username, FieldKind::Password],
+                frame: None,
             };
             assert_eq!(
                 failure.body(),
@@ -2669,6 +2724,35 @@ mod tests {
         }
 
         #[test]
+        fn a_hidden_field_in_a_tab_that_draws_no_frames_is_page_not_rendering() {
+            let hidden = FieldInfo { visible: false, ..text_input() };
+            let stalled = CheckResult { rendering: Some(false), ..checked(vec![probed(hidden.clone())]) };
+            let target = target(&[(FieldKind::Username, "e1")]);
+            let failure = check_fields(&target, &login_rule(), &stalled, None, Length::Check).expect_err("failed");
+            assert_eq!(failure.code, Code::PageNotRendering);
+            let drawn = CheckResult { rendering: Some(true), ..checked(vec![probed(hidden.clone())]) };
+            let failure = check_fields(&target, &login_rule(), &drawn, None, Length::Check).expect_err("failed");
+            assert_eq!(failure.code, Code::FieldHidden);
+            let unknown = checked(vec![probed(hidden)]);
+            let failure = check_fields(&target, &login_rule(), &unknown, None, Length::Check).expect_err("failed");
+            assert_eq!(failure.code, Code::FieldHidden);
+        }
+
+        #[test]
+        fn a_hidden_error_from_browse_in_a_tab_that_draws_no_frames_is_page_not_rendering() {
+            let stalled = CheckResult { rendering: Some(false), ..checked(vec![failed("field_hidden")]) };
+            let failure =
+                check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &stalled, None, Length::Check)
+                    .expect_err("failed");
+            assert_eq!(failure.code, Code::PageNotRendering);
+            let stale = CheckResult { rendering: Some(false), ..checked(vec![failed("ref_stale")]) };
+            let failure =
+                check_fields(&target(&[(FieldKind::Username, "e1")]), &login_rule(), &stale, None, Length::Check)
+                    .expect_err("failed");
+            assert_eq!(failure.code, Code::RefStale);
+        }
+
+        #[test]
         fn a_tab_that_is_read_only_is_refused() {
             let result = CheckResult { read_only: Some(true), ..checked(vec![probed(text_input())]) };
             let failure =
@@ -2777,7 +2861,8 @@ mod tests {
             assert!(check_one(FieldKind::Username, probed(covered), None).is_ok());
             let framed_by_evil = in_frame("https://github.com", &["https://evil.example", "https://github.com"]);
             let failure = check_one(FieldKind::Username, probed(framed_by_evil), None).expect_err("failed");
-            assert_eq!(failure, Failure::at(Code::OriginMismatch, Step::Check, Some(FieldKind::Username), "e1"));
+            let refused = Failure::at(Code::OriginMismatch, Step::Check, Some(FieldKind::Username), "e1");
+            assert_eq!(failure, refused.in_frame("https://evil.example"));
         }
 
         #[test]
@@ -2844,7 +2929,7 @@ mod tests {
             let frames: Vec<String> = allowed.expect("allowed").into_iter().filter(|origin| origin != shop).collect();
             assert_eq!(frames, [frame]);
             assert_eq!(
-                crate::prompt::card_frames(&frames).as_deref(),
+                crate::prompt::frames(crate::vault::Kind::Card, &frames).as_deref(),
                 Some("Card fields in: pay.unknown-provider.example")
             );
         }
@@ -3265,7 +3350,7 @@ mod tests {
         const NAME: &str = "Johnathan Smith";
 
         fn identity_rule() -> Rule {
-            Rule::Identity(website("https://github.com", Some(UriMatchType::Host)))
+            Rule::identity(website("https://github.com", Some(UriMatchType::Host))).approved(&[])
         }
 
         fn is_list(kind: FieldKind) -> bool {
@@ -3408,20 +3493,49 @@ mod tests {
             }
 
             #[test]
-            fn allows_only_the_top_origin_as_a_frame() {
+            fn allows_the_top_origin_as_a_frame() {
                 assert!(allows_frame("https://github.com"));
             }
 
             #[test]
-            fn refuses_a_payment_origin_as_a_frame() {
-                assert!(!allows_frame("https://js.stripe.com"));
-                assert!(!allows_frame("https://www.paypal.com"));
+            fn allows_any_https_frame_before_the_approval() {
+                let rule = Rule::identity(website("https://github.com", Some(UriMatchType::Host)));
+                assert!(rule.allows_frame("https://github.com", "https://js.stripe.com"));
+                assert!(rule.allows_frame("https://github.com", "https://gist.github.com"));
+                assert!(!rule.allows_frame("https://github.com", "http://js.stripe.com"));
+                assert!(!rule.allows_frame("https://github.com", "https://js.stripe.com:444"));
             }
 
             #[test]
-            fn refuses_a_subdomain_of_the_top_as_a_frame() {
+            fn after_the_approval_allows_only_the_shown_frames() {
+                let rule = Rule::identity(website("https://github.com", Some(UriMatchType::Host)))
+                    .approved(&["https://js.stripe.com".to_owned()]);
+                assert!(rule.allows_frame("https://github.com", "https://js.stripe.com"));
+                assert!(!rule.allows_frame("https://github.com", "https://www.paypal.com"));
+            }
+
+            #[test]
+            fn refuses_a_frame_that_the_prompt_did_not_show() {
+                assert!(!allows_frame("https://js.stripe.com"));
                 assert!(!allows_frame("https://gist.github.com"));
                 assert!(!allows_frame("https://github.com:8443"));
+            }
+
+            #[test]
+            fn check_accepts_billing_fields_in_a_stripe_checkout_frame() {
+                let top = "https://checkout.stripe.com";
+                let frame = "https://js.stripe.com";
+                let rule = Rule::identity(website(top, Some(UriMatchType::Host)));
+                let refs = [(FieldKind::Address1, "e1"), (FieldKind::City, "e2"), (FieldKind::Country, "e3")];
+                let fields = vec![
+                    probed(in_frame(frame, &[top])),
+                    probed(in_frame(frame, &[top])),
+                    probed(FieldInfo { tag: "select".to_owned(), ..in_frame(frame, &[top]) }),
+                ];
+                let result =
+                    CheckResult { top: top.to_owned(), top_url: format!("{top}/g/pay/cs_live_x"), ..checked(fields) };
+                let allowed = check_fields(&target(&refs), &rule, &result, None, Length::Check).expect("allowed");
+                assert_eq!(allowed, [top, frame]);
             }
 
             #[test]
@@ -3462,7 +3576,7 @@ mod tests {
             }
 
             #[test]
-            fn check_refuses_a_field_in_a_cross_origin_iframe() {
+            fn check_refuses_a_frame_that_the_prompt_did_not_show_and_names_it() {
                 for origin in ["https://js.stripe.com", "https://gist.github.com", "https://evil.example"] {
                     let field = in_frame(origin, &["https://github.com"]);
                     let result = check_fields(
@@ -3473,7 +3587,12 @@ mod tests {
                         Length::Check,
                     );
                     let failure = result.expect_err(origin);
-                    assert_eq!(failure, Failure::at(Code::OriginMismatch, Step::Check, Some(FieldKind::City), "e1"));
+                    assert_eq!(
+                        failure,
+                        Failure::at(Code::OriginMismatch, Step::Check, Some(FieldKind::City), "e1").in_frame(origin)
+                    );
+                    assert_eq!(failure.body()["frame"], origin);
+                    assert_eq!(failure.body()["hint"], FRAME_REFUSED);
                 }
             }
 
@@ -3487,7 +3606,23 @@ mod tests {
                     None,
                     Length::Check,
                 );
-                assert_eq!(result.expect_err("failed").code, Code::OriginMismatch);
+                let failure = result.expect_err("failed");
+                assert_eq!(failure.code, Code::OriginMismatch);
+                assert_eq!(failure.frame.as_deref(), Some("https://js.stripe.com"));
+            }
+
+            #[test]
+            fn check_refuses_an_address_frame_nested_in_another_provider() {
+                let rule = Rule::identity(website("https://github.com", Some(UriMatchType::Host)));
+                let field = in_frame("https://js.stripe.com", &["https://evil.example", "https://github.com"]);
+                let result = check_fields(
+                    &target(&[(FieldKind::City, "e1")]),
+                    &rule,
+                    &checked(vec![probed(field)]),
+                    None,
+                    Length::Check,
+                );
+                assert_eq!(result.expect_err("failed").frame.as_deref(), Some("https://evil.example"));
             }
 
             #[test]
@@ -3495,8 +3630,11 @@ mod tests {
                 let result =
                     CheckResult { top: "https://other.example".to_owned(), ..checked(vec![probed(text_input())]) };
                 let failure =
-                    check_fields(&target(&[(FieldKind::City, "e1")]), &identity_rule(), &result, None, Length::Check);
-                assert_eq!(failure.expect_err("failed"), Failure::new(Code::OriginMismatch, Step::Check));
+                    check_fields(&target(&[(FieldKind::City, "e1")]), &identity_rule(), &result, None, Length::Check)
+                        .expect_err("failed");
+                assert_eq!(failure, Failure::new(Code::OriginMismatch, Step::Check));
+                assert_eq!(failure.body()["hint"], TOP_REFUSED);
+                assert!(failure.body().get("frame").is_none());
             }
 
             #[test]
@@ -4319,7 +4457,7 @@ mod live_tests {
             submit: None,
         };
         let site = |host: &str| {
-            Rule::Identity(Website { uri: format!("https://{host}"), match_type: Some(UriMatchType::Host) })
+            Rule::identity(Website { uri: format!("https://{host}"), match_type: Some(UriMatchType::Host) })
         };
         let program = crate::browse::program(None);
         let wrong = run(program.as_deref(), &target, &site("example.com"), &values).await;
