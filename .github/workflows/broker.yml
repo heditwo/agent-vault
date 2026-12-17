@@ -67,7 +67,8 @@ jobs:
           $env:LOCALAPPDATA = Join-Path $stage 'data'
           $log = Join-Path $env:LOCALAPPDATA 'agent-vault\agent-vault.log'
           .\install.ps1 -Prefix $stage -Binary .\target\release\agent-vaultd.exe
-          $process = Start-Process "$base\bin\agent-vaultd.exe" -PassThru -WindowStyle Hidden
+          $stderr = Join-Path $stage 'startup.err'
+          $process = Start-Process "$base\bin\agent-vaultd.exe" -PassThru -RedirectStandardError $stderr
           try {
             for ($i = 0; $i -lt 40; $i++) {
               if ($process.HasExited) { throw "Broker stopped: $($process.ExitCode)" }
@@ -76,6 +77,10 @@ jobs:
             }
             $state = & "$base\bin\agent-vault.cmd" status
             if ($LASTEXITCODE -ne 0 -or $state[0] -notlike 'No Bitwarden account*') { throw 'No answer from the broker' }
+          } catch {
+            Get-Content $stderr
+            if (Test-Path $log) { Get-Content $log }
+            throw
           } finally {
             if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
           }
