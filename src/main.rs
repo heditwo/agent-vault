@@ -66,7 +66,7 @@ fn command_holds_secret(args: &[String]) -> bool {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(error) = platform::protect_memory() {
-        let message = format!("Cannot stop other programs from reading the process's memory: {error}");
+        let message = format!("Cannot set the memory protections for this process: {error}");
         if args.is_empty() || command_holds_secret(&args) {
             fail(message);
         }
@@ -86,6 +86,7 @@ async fn broker() {
     files::create_private_dir(&config.data_dir)
         .and_then(|()| files::make_private_dir(&config.data_dir))
         .unwrap_or_else(|e| fail(format!("Cannot use {}: {e}", config.data_dir.display())));
+    platform::init_log(&config.data_dir).unwrap_or_else(|e| fail(format!("Cannot open the broker log: {e}")));
     // The port first: it is free only when no other broker runs with these settings. A broker
     // that cannot start must change nothing that the running broker uses.
     let port = config.port;

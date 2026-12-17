@@ -154,8 +154,14 @@ pub fn local_time(unix_seconds: u64) -> String {
 
 const PRIVATE: u32 = 0o600;
 
-pub fn open_private(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
-    let file = options.mode(PRIVATE).open(path)?;
+pub fn open_private(path: &Path, append: bool) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .write(!append)
+        .create_new(!append)
+        .append(append)
+        .create(append)
+        .mode(PRIVATE)
+        .open(path)?;
     // The mode above applies only to a new file. An older file keeps its mode without this.
     file.set_permissions(fs::Permissions::from_mode(PRIVATE))?;
     Ok(file)
@@ -277,4 +283,8 @@ pub fn paths(var: impl Fn(&str) -> Option<String>) -> Result<Paths, String> {
     let github_token_file = path("AGENT_VAULT_GITHUB_TOKEN_FILE", &|| config_file("github-token"))?;
     let control_socket = path("AGENT_VAULT_CONTROL_SOCKET", &|| runtime("control.sock"))?;
     Ok(Paths { data_dir, github_token_file, control_socket })
+}
+
+pub fn init_log(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }

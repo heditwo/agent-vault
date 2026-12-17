@@ -1,9 +1,10 @@
-//! The control socket: where the person logs in and out, unlocks and locks the vault, sees the
+//! The control channel: where the person logs in and out, unlocks and locks the vault, sees the
 //! changes that were not saved, and pairs devices, with the `agent-vault` subcommands (see
 //! `cli`). The master password comes only here. It never goes to the MCP server, which every
 //! program on the machine can call.
 //!
-//! The socket has mode 0600. Its directory has mode 0700 when it is the broker's own: a real
+//! Windows uses a local pipe with an access list for this user. On Unix the socket has mode
+//! 0600. Its directory has mode 0700 when it is the broker's own: a real
 //! directory, owned by this user, with the name `agent-vault`. A directory that a setting
 //! names keeps its mode. Other users cannot connect. A program that runs as the same user can
 //! connect. What protects the vault

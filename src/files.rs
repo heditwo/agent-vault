@@ -10,8 +10,9 @@ use std::{
 
 use crate::platform::open_private;
 pub use crate::platform::{create_private_dir, make_private_dir};
+
 pub fn append_private(path: &Path, line: &str) -> io::Result<()> {
-    let mut file = open_private(path, fs::OpenOptions::new().create(true).append(true))?;
+    let mut file = open_private(path, true)?;
     writeln!(file, "{line}")
 }
 
@@ -32,7 +33,7 @@ pub fn replace_private(path: &Path, contents: &[u8]) -> io::Result<()> {
         }
         Err(_) => {}
     }
-    let mut file = open_private(temporary, fs::OpenOptions::new().write(true).create_new(true))?;
+    let mut file = open_private(temporary, false)?;
     file.write_all(contents)?;
     file.sync_all()?;
     fs::rename(temporary, path)?;

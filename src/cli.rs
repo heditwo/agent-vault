@@ -1,11 +1,10 @@
-//! The subcommands of `agent-vaultd`. The `agent-vault` script forwards to them, so the text
+//! The subcommands of `agent-vaultd`. The `agent-vault` wrapper forwards to them, so the text
 //! for the person names `agent-vault`. `paths`, `github-token`, `history` and `logs` work without
-//! a broker. The others ask the running broker on the control socket (see `control`).
+//! a broker. The others ask the running broker on the control channel (see `control`).
 //!
 //! The master password and the GitHub token come from the terminal without echo, or
 //! from stdin with `--password-stdin` (`--stdin` for a token). They never come from an argument or an
-//! environment variable: other processes can read both (in `/proc/PID/cmdline` and
-//! `/proc/PID/environ`, and in `ps`). Each copy of the master password that this process makes
+//! environment variable: other processes can read both. Each copy of the master password that this process makes
 //! is set to zero after use.
 
 use std::{
@@ -49,7 +48,7 @@ const USAGE: &str = "Usage: agent-vault COMMAND
   device add [NAME]                    Show a one-time ticket to pair the iPhone or desktop app
   device list                          List the paired devices
   device remove NAME                   Remove a paired device
-  paths                                Show the files and sockets that the broker uses
+  paths                                Show the files and control channel that the broker uses
 
 agent-vaultd without a command runs the broker.
 SERVER-URL is https://vault.bitwarden.com when there is no account yet.
@@ -490,7 +489,7 @@ fn paths() -> Outcome {
     Ok(())
 }
 
-/// A token file has mode 0600. A directory that the broker makes for it has mode 0700.
+/// Only the user who runs the broker should have access to the token.
 fn save_token(file: &Path, token: &str) -> Result<(), String> {
     if let Some(dir) = file.parent() {
         files::create_private_dir(dir).map_err(|e| format!("Cannot make {}: {e}", dir.display()))?;
