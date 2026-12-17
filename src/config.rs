@@ -1,6 +1,6 @@
 //! Settings from the environment. Each one has a default that fits a broker that runs as the
-//! person, as a systemd user service. Each `AGENT_VAULT_*` variable replaces its default. An
-//! empty variable counts as unset.
+//! person, as a systemd user service or a launchd agent. Each `AGENT_VAULT_*` variable replaces
+//! its default. An empty variable counts as unset.
 //!
 //! | Setting | Variable | Default |
 //! | --- | --- | --- |
@@ -19,12 +19,14 @@
 //! # What the files give to a program that runs as you
 //!
 //! When the broker runs as you, every program that runs as you can read and change its files,
-//! connect to its sockets, and stop and start it (`systemctl --user restart`). AI agents are
+//! connect to its sockets, and stop and start it with systemctl or launchctl. AI agents are
 //! such programs. The broker cannot keep its own user out. Two things still hold:
 //!
-//! - The vault keys and the decrypted items exist only in the broker's memory. The broker turns
-//!   off `PR_SET_DUMPABLE`, so other processes of the same user cannot read that memory through
-//!   `/proc/PID/mem`, `ptrace` or a core dump. A secret leaves the broker only through a request
+//! - The vault keys and the decrypted items exist only in the broker's memory. On Linux,
+//!   `PR_SET_DUMPABLE=0` blocks access through `/proc/PID/mem`, `ptrace` and core dumps. On
+//!   macOS, the broker disables core dumps and blocks debuggers with `PT_DENY_ATTACH`. The
+//!   hardened runtime of the signed release also blocks `task_for_pid` for other programs of
+//!   the same user. macOS encrypts swap. A secret leaves the broker only through a request
 //!   that a person approved.
 //! - No file, and no set of files, is enough to read the vault without the master password.
 //!   But `session.json` lets a program guess the master password offline, as fast as its
@@ -59,12 +61,12 @@
 //! from programs that cannot write the broker's files.
 //!
 //! Outside the broker's files: the `agent-vaultd` binary, the `agent-vault` script and the
-//! systemd user unit. A program that can change one of them runs its own code as the broker at
-//! the next start, and gets the master password at the next unlock. A binary and a script where
-//! only root can write help, but a program that runs as you can always add a unit of its own
-//! in `~/.config/systemd/user`, which replaces the installed one. The broker cannot prevent
-//! that. When the vault is locked and you did not expect it, look at
-//! `systemctl --user cat agent-vault` before you unlock.
+//! systemd user unit or launchd agent. A program that can change one of them runs its own code
+//! as the broker at the next start, and gets the master password at the next unlock. Even if
+//! only root can write the binary and the script, a program that runs as you can replace the
+//! unit or agent. If the vault locks when you did not expect it, check
+//! `systemctl --user cat agent-vault` on Linux or
+//! `~/Library/LaunchAgents/dev.heditwo.agent-vault.plist` on macOS before you unlock.
 
 use std::{env, path::PathBuf, str::FromStr, time::Duration};
 

@@ -37,7 +37,9 @@ The broker runs as you, so a program that runs as you can replace its files. It 
 
 ## Install
 
-You need Linux with systemd, `cargo`, `curl`, a Bitwarden account, and the iPhone app ([ios/README.md](ios/README.md)) or the desktop app on a Windows PC.
+You need Linux with systemd or macOS 13 or later, `curl`, a Bitwarden account, and the iPhone app ([ios/README.md](ios/README.md)) or the desktop app on a Windows PC.
+
+On a Mac, follow the [macOS guide](docs/macos.md) to install the signed release with `./install.sh --binary ./agent-vaultd`. It runs as a launchd agent. To build from source on either system, install Cargo and use the steps below.
 
 To fill pages, you also need `browse`. This is a separate program from another vendor: the relay (`browse serve`) and its Chrome extension, which drive your real browser. The broker starts its own `browse mcp` process for each check and each fill, and stops it at the end. Without `browse`, the broker cannot fill a login, a card, an identity or a new password.
 
@@ -84,7 +86,7 @@ To fill pages, you also need `browse`. This is a separate program from another v
    agent-vault github-token
    ```
 
-To upgrade, run `git pull && ./install.sh`. To remove the broker and keep your data, run `./install.sh --uninstall`. `install.sh` always builds into `./target` and installs only the binary that it built.
+To upgrade a source build, run `git pull && ./install.sh`. For a release, repeat the installation with the new archive. To remove the broker and keep your data, run `./install.sh --uninstall`. Without `--binary`, `install.sh` builds into `./target` and installs only the binary that it built.
 
 Update the broker, the iPhone app and the push relay together. The iPhone app shows a push only if a broker of this version signed it.
 
@@ -94,7 +96,7 @@ The vault locks each time the broker stops: after an upgrade, a crash or a reboo
 
 A tray app for Windows. It shows each request in a card in the corner of the screen, with Approve and Deny, and it can unlock and lock the vault. It needs no open port.
 
-1. Download `agent-vault.exe` from the newest GitHub release and start it. It installs itself for your user. Windows SmartScreen warns the first time, because the app has no code signature.
+1. Download `agent-vault.exe` from the GitHub release marked **Latest** and start it. It installs itself for your user. Windows SmartScreen warns the first time, because the app has no code signature.
 2. On the vault machine, run `agent-vault device add "Windows PC"`. It shows a ticket.
 3. Paste the ticket into the app and press Continue. The app shows the vault fingerprint. Press Pair only if it is the same as the fingerprint that `agent-vault device add` shows.
 
@@ -117,7 +119,7 @@ Pair only a PC that you trust: a program that runs as you on that PC can approve
 | `agent-vault status` | Show the vault state, the broker's fingerprint and the paired devices. |
 | `agent-vault sync` | Get the newest items from Bitwarden. The broker also does this every 15 minutes. |
 | `agent-vault history [n]` | Show the last `n` finished requests. |
-| `agent-vault logs` | Follow the request log. It has sites, reasons and fill results (`filled`, `fill_failed` with a code and a step), never values or text from browse. |
+| `agent-vault logs` | Follow the request log in the systemd journal on Linux or `~/Library/Logs/agent-vault.log` on macOS. It has sites, reasons and fill results (`filled`, `fill_failed` with a code and a step), never values or text from browse. |
 | `agent-vault pending` | List password changes and TOTP keys that were not saved to Bitwarden. `show <id>` and `clear <id>` handle one. `show` needs the master password and an unlocked vault, and it is the only way to see the password of a change; it cannot read an older change after the vault key changes. `clear` also ends the change in memory. |
 | `agent-vault device add [name]` | Show a ticket and the broker's fingerprint, to pair the iPhone app or the desktop app. |
 | `agent-vault device list` | List the paired devices and the broker's fingerprint. |
@@ -141,7 +143,7 @@ The broker reads these environment variables. The service sets none of them.
 | `AGENT_VAULT_DATA_DIR` | `~/.local/state/agent-vault` | The vault files, the history and the paired devices. |
 | `AGENT_VAULT_STATE_DIR` | `<data dir>/pending` | Password changes that are not saved. |
 | `AGENT_VAULT_GITHUB_TOKEN_FILE` | `~/.config/agent-vault/github-token` | The GitHub token. |
-| `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock` | The socket for the commands. The broker sets the mode of the socket's directory to 0700 only for its own directory (`agent-vault`); an existing directory with another name keeps its mode, and a missing one gets 0700. |
+| `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock`, else `<data dir>/control.sock` | The socket for the commands. The broker sets the mode of the socket's directory to 0700 only for its own directory (`agent-vault`); an existing directory with another name keeps its mode, and a missing one gets 0700. |
 | `AGENT_VAULT_GITHUB_REPO` | `heditwo/agent-vault` | The repository with the desktop releases. |
 | `AGENT_VAULT_RELAY` | The relay of the published iPhone app | The push relay for the iPhone app ([relay/README.md](relay/README.md)). `off` sends no pushes. |
 | `AGENT_VAULT_GITHUB_API` | The real service | For a stand-in on this machine. |
@@ -149,7 +151,7 @@ The broker reads these environment variables. The service sets none of them.
 
 `AGENT_VAULT_RELAY` and `AGENT_VAULT_GITHUB_API` must be `https://` addresses. The broker accepts `http://` only for 127.0.0.1, localhost and [::1].
 
-The paths follow `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. If you set those in your shell, set them for the systemd user manager too, so that the service and your commands use the same files.
+The paths follow `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. If you set those in your shell, set them for the systemd user manager or the launchd agent too, so that the service and your commands use the same files.
 
 ## Agents
 

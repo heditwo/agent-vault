@@ -1,19 +1,20 @@
 # Security
 
-The broker runs as you, as a systemd user service. It needs no root and no other user. This protects less than a broker that runs as a separate user would.
+The broker runs as you, as a systemd user service on Linux or a launchd agent on macOS. It needs no root and no other user. This protects less than a broker that runs as a separate user would.
 
 ## What holds
 
 The vault:
 
-- The vault keys are only in the broker's memory. The broker sets `PR_SET_DUMPABLE=0`, so other processes of the same user cannot read that memory through `/proc/PID/mem`, ptrace, gdb or a core dump. The broker stops at start when it cannot set this, and so do the commands that hold the master password, an API key or the GitHub token in memory: `login`, `register`, `unlock`, `pending show`, `device add` and `github-token`. Each other command prints a warning and goes on.
+- The vault keys are only in the broker's memory. On Linux, the broker sets `PR_SET_DUMPABLE=0`, so other processes of the same user cannot read that memory through `/proc/PID/mem`, ptrace, gdb or a core dump. On macOS, the broker sets `RLIMIT_CORE` to zero to prevent core dumps and uses `ptrace(PT_DENY_ATTACH)` to stop a debugger from attaching. The signed release also uses the hardened runtime to block other programs of the same user from getting the task port with `task_for_pid`. A local Cargo build lacks this last protection. macOS can move memory to swap, which it encrypts.
+- The broker stops at start if it cannot set the memory protections for its system, and so do the commands that hold the master password, an API key or the GitHub token in memory: `login`, `register`, `unlock`, `pending show`, `device add` and `github-token`. Each other command prints a warning and goes on.
 - No file has the master password, the vault key unencrypted, a password, a TOTP key, a card number, a card code or an identity value in plain text. The files have the items as Bitwarden encrypts them, and the vault key encrypted with a key that only the master password gives. The pending files and `history.jsonl` hold the site, the item name and the username in plain text.
 - The master password goes only to the control socket (mode 0600) or from a paired PC over its encrypted connection. It never goes to the MCP server, an argument or an environment variable. The broker sets the mode of the socket's directory to 0700 only for its own directory: a real directory, owned by you, with the name `agent-vault`. An existing directory that `AGENT_VAULT_CONTROL_SOCKET` names keeps its mode; the broker creates a missing directory with mode 0700.
 - After 5 wrong master passwords, each attempt must wait: 30 seconds, then twice as long each time, to a maximum of 10 minutes. The terminal and the paired PCs share this limit, so a paired device, or a local program, that sends wrong passwords can keep the wait at 10 minutes.
 - A locked vault gives no item value and sends no prompt. A lock removes all approvals and ends all open prompts: the waiting requests get 503, and an answer after the lock gives no approval, also after the next unlock. A lock also ends each open password change and TOTP key: the plain secrets leave memory, and the broker refuses a fill or a save of that change with 409. The pending file keeps the secrets, encrypted with the vault key, so `agent-vault pending show` gives the new password after the next unlock, while the vault key stays the same. When such a change reaches its time, the broker sends the notice "The change of ITEM for HOST ended when the vault locked. Run 'agent-vault pending' to see it." to the paired iPhones that registered for pushes. The desktop app does not show it.
 - A lock stops a fill that did not start. The broker checks the vault again right before it fills. A fill that already runs cannot be called back.
 - The files that the broker writes have mode 0600. The broker replaces a file through a new temporary file, and that file does not follow a symbolic link. It refuses a type 2 encrypted value without its MAC, so a program cannot change a type 2 value in the cache without the vault key.
-- The service keeps the broker's memory out of swap and zswap, and writes no core dump (`MemorySwapMax=0`, `MemoryZSwapMax=0`, `LimitCORE=0`). It also holds the broker to 3 GiB of memory (`MemoryMax=3G`), so the kernel stops the broker, and not another program, when a peer or a server makes it use much memory.
+- On Linux, the systemd service keeps the broker's memory out of swap and zswap, and writes no core dump (`MemorySwapMax=0`, `MemoryZSwapMax=0`, `LimitCORE=0`). It also holds the broker to 3 GiB of memory (`MemoryMax=3G`), so the kernel stops the broker, and not another program, when a peer or a server makes it use much memory.
 - The broker refuses key derivation settings below the minimum of the official Bitwarden clients: PBKDF2 with 5 000 iterations, or Argon2id with 2 iterations, 16 MiB and 1 thread. A false server cannot make the master password cheap to guess. A saved login with settings below that minimum gets a text that names `agent-vault logout` and a new login. A lock that comes while an unlock runs stops that unlock: the vault stays locked. A sync that brings a new vault key does the same.
 - The server URL must be `https`, or `http` for this machine only, with no user name, no password and no control character. A request to the server has a time limit: 30 seconds for the prelogin, the register and the email code, and 120 seconds for a sync. The answers that the broker reads itself (not the sync, which rbw reads) are limited to 16 MiB. The text of the server in an error has no control character and is cut at 300 characters.
 
@@ -147,7 +148,7 @@ The broker has no REST API, only the MCP server at `/mcp`. Any local program can
 
 The broker's files and program belong to you, so every program that runs as you can change them. An agent that sets out to attack the machine can:
 
-- Replace `agent-vaultd` or the `agent-vault` script, or put a false one earlier in `PATH`. It then gets the master password at the next unlock.
+- Replace `agent-vaultd` or the `agent-vault` script, put a false one earlier in `PATH`, or change the systemd user unit or launchd agent to start another program. It then gets the master password at the next unlock.
 - Edit `devices.json` to pair a device of its own, and then approve its own requests.
 - Replace the desktop build in the data directory. Paired apps with automatic updates on install it and run it.
 - Read the Bitwarden refresh token in `session.json`, and with it change or delete vault items. It cannot read them.
@@ -155,7 +156,7 @@ The broker's files and program belong to you, so every program that runs as you 
 - Start the broker again to remove the limit on wrong passwords.
 - Edit `devices.json` to point a phone's push address to another phone. The prompts then show on that phone, but only a paired device's key can answer them.
 - Read the GitHub token, and with it read the private repository.
-- Put a false `browse` at `~/.local/bin/browse` or earlier in `PATH`, or edit the unit to set `AGENT_VAULT_BROWSE`. The broker then sends it the fill scripts, with the values, at the next fill.
+- Put a false `browse` at `~/.local/bin/browse` or earlier in `PATH`, or edit the unit or agent to set `AGENT_VAULT_BROWSE`. The broker then sends it the fill scripts, with the values, at the next fill.
 - Start its own `browse mcp` client. It then reads and drives your browser with no help from agent-vault, and no approval.
 - Put a false socket at the control socket path while the broker does not run. The next `agent-vault` command then talks to that program, and a command that needs the master password (for example `unlock`) gives it to that program. The `agent-vault` command starts `qrencode` from `PATH` to draw the pairing code, so a false `qrencode` also gets the ticket.
 
