@@ -9,7 +9,8 @@
 //! | `fill`, `browse` | The fill of vault values into the agent's browser tab, through the broker's own browse client. |
 //! | `approvals`, `prompt` | Who may get what, and the text the person decides from. |
 //! | `vault`, `devices`, `push`, `github` | The outside: the Bitwarden vault, the paired devices, the iPhone's pushes, the desktop builds on GitHub. |
-//! | `control`, `cli` | The person's way in: the control socket and the subcommands that use it. |
+//! | `control`, `cli` | The person's way in: the control channel and the subcommands that use it. |
+//! | `platform` | The operating system interface, including the local control channel and memory protection. |
 //! | `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
 mod app;

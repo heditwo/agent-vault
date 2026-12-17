@@ -4,7 +4,7 @@ You need macOS 13 or later, OpenCode, a browser, your own Bitwarden account and 
 
 ## Install a release
 
-Download these two files from the same [GitHub release](https://github.com/heditwo/agent-vault/releases). Choose the newest tag that starts with `macos-v`. The release marked **Latest** is for Windows. Save the files together in an empty directory.
+Download these two files from the same [GitHub release](https://github.com/heditwo/agent-vault/releases). Choose the newest tag that starts with `macos-v`. The release marked **Latest** is the Windows approval app. Save the files together in an empty directory.
 
 - `agent-vault-macos-universal.tar.gz`
 - `agent-vault-macos-universal.tar.gz.sha256`
@@ -46,7 +46,7 @@ If the shell cannot find `agent-vault`, add `export PATH="$HOME/.local/bin:$PATH
 
 ## Log in to Bitwarden
 
-Run `agent-vault login` for bitwarden.com. For another server, give its URL, for example `agent-vault login https://vault.example.com`. Check the server name before you type your master password. Enter the email code if Bitwarden asks for one. Run `agent-vault status` to check that the vault is unlocked. You can ignore the GitHub token message. Only Windows updates need that token.
+Run `agent-vault login` for bitwarden.com. For another server, give its URL, for example `agent-vault login https://vault.example.com`. Check the server name before you type your master password. Enter the email code if Bitwarden asks for one. Run `agent-vault status` to check that the vault is unlocked. You can ignore the GitHub token message. Only updates to the Windows approval app need that token.
 
 ## Pair your iPhone
 

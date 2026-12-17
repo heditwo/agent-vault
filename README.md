@@ -23,8 +23,8 @@ OpenCode saves the input of each tool call, the source of each script, and each 
 
 ## Security
 
-- The vault keys are only in the broker's memory. Other processes that run as you cannot read that memory.
-- The master password goes only to the control socket or from a paired PC. It is in no file.
+- The vault keys are only in the broker's memory. The broker limits access to that memory. See the [limits on each system](docs/security.md).
+- The master password goes only to the control channel or from a paired PC. It is in no file.
 - A password, a card or an identity value never goes to the agent. The agent sends only the tab and the refs of the fields from its browse snapshot. The broker checks each field, fills it, and gives the agent no secret value.
 - The broker fills a password only into a visible password input, and only on a site that the login is saved for: the top page must be on the origin of the request and on a saved website of the login, and each frame around the field must be on a saved website. A card or an identity goes only to a page on the site of the prompt, to frames of that site, and to the `https` frames that the prompt shows. The broker runs the checks before the prompt, so a wrong ref or a missing value does not use an approval. It checks the length of a value only after the approval, because the page can read the `maxlength` of a field.
 - The broker clicks the submit button itself, in the same step as the fill, so the page leaves the filled form at once.
@@ -37,17 +37,41 @@ The broker runs as you, so a program that runs as you can replace its files. It 
 
 ## Install
 
-You need Linux with systemd or macOS 13 or later, `curl`, a Bitwarden account, and the iPhone app ([ios/README.md](ios/README.md)) or the desktop app on a Windows PC.
+Run the broker on the computer that runs your browser. You need a Bitwarden account and the [iPhone app](ios/README.md) or the [Windows desktop app](#desktop-app) to approve requests. For a Mac and an iPhone, see the [step-by-step guide](docs/macos.md).
 
-On a Mac, follow the [macOS guide](docs/macos.md) to install the signed release with `./install.sh --binary ./agent-vaultd`. It runs as a launchd agent. To build from source on either system, install Cargo and use the steps below.
+| System | How the broker starts | Control channel | Memory protection | `agent-vault logs` |
+| --- | --- | --- | --- | --- |
+| Linux with systemd | User service, `agent-vault.service` | Unix socket, mode 0600 | `PR_SET_DUMPABLE=0`, service limits on swap and core dumps | User journal |
+| Other Linux | Run `~/.local/bin/agent-vaultd` or use OpenRC or runit | Unix socket, mode 0600 | `PR_SET_DUMPABLE=0` | `<data dir>/agent-vault.log` |
+| macOS 13 or later | `launchd` agent at login | Unix socket, mode 0600 | `PT_DENY_ATTACH`, no core dumps, hardened runtime in the signed release | `~/Library/Logs/agent-vault.log` |
+| Windows | Task Scheduler at logon, as your user | Local named pipe for your user SID | Process access list and limits on crash reporting | `<data dir>\agent-vault.log` |
 
-To fill pages, you also need `browse`. This is a separate program from another vendor: the relay (`browse serve`) and its Chrome extension, which drive your real browser. The broker starts its own `browse mcp` process for each check and each fill, and stops it at the end. Without `browse`, the broker cannot fill a login, a card, an identity or a new password.
+For page fills, install `browse` from its vendor. Its relay (`browse serve`) and Chrome extension drive your browser. The broker starts its own `browse mcp` process for each check and each fill, and stops it at the end.
 
-1. Install the broker. Do not use `sudo`.
+### Get the broker
 
-   ```sh
-   ./install.sh
-   ```
+On the [releases page](https://github.com/heditwo/agent-vault/releases), choose the newest `broker-v` release for Linux or Windows, or `macos-v` for Mac. **Latest** is for the Windows approval app. Download the archive and its `.sha256` file to an empty directory. Check the hash before you extract the archive.
+
+- **Linux:** Use `agent-vault-linux-x86_64.tar.gz` or `agent-vault-linux-aarch64.tar.gz` as shown by `uname -m`. Run `sha256sum -c agent-vault-linux-*.tar.gz.sha256`. If it reports `OK`, run `tar -xzf agent-vault-linux-*.tar.gz`.
+- **Mac:** Use `agent-vault-macos-universal.tar.gz`. Run `shasum -a 256 -c agent-vault-macos-universal.tar.gz.sha256`. If it reports `OK`, run `tar -xzf agent-vault-macos-universal.tar.gz`.
+- **Windows x64:** Use `agent-vault-windows-x86_64.zip`. In PowerShell, run `Get-FileHash .\agent-vault-windows-x86_64.zip`. Compare the SHA-256 with the first word in the `.sha256` file. If they match, extract the ZIP and open PowerShell in the extracted directory.
+
+To build from source instead, get the repository and install Rust with Cargo and a C compiler. On a Mac, install the Xcode Command Line Tools. On Windows, use the MSVC Rust toolchain and Visual Studio Build Tools with Desktop development with C++.
+
+### Install and connect
+
+1. Run the installer from the extracted directory or repository root as your own user, without administrator rights.
+
+   | System | From a release | From source | Remove and keep your data |
+   | --- | --- | --- | --- |
+   | Linux or Mac | `./install.sh --binary ./agent-vaultd` | `./install.sh` | `./install.sh --uninstall` |
+   | Windows PowerShell | `.\install.ps1 -Binary .\agent-vaultd.exe` | `.\install.ps1` | `.\install.ps1 -Uninstall` |
+
+   Linux and Mac use `~/.local/bin`. Add it to `PATH`. The systemd and launchd installers use `curl` to check startup. Without systemd, start `~/.local/bin/agent-vaultd` and keep that terminal open. To start it automatically, use that command in an OpenRC or runit user service.
+
+   On Windows, the installer adds `%LOCALAPPDATA%\agent-vault\bin` to your user `PATH`. Sign out and back in if other terminals cannot find `agent-vault`. If PowerShell blocks the downloaded script, check the hash and inspect the script before you run `Unblock-File .\install.ps1`. If you also use the Windows approval app, **update it to 0.5.1 or later before you uninstall it**. Older uninstallers delete the shared broker directories.
+
+   Run `agent-vault status` to check the connection.
 
 2. Log in to Bitwarden.
 
@@ -58,7 +82,7 @@ To fill pages, you also need `browse`. This is a separate program from another v
 
    On bitwarden.com, the first login also asks for a code that Bitwarden sends to your email address. Before it asks for the master password, `login` prints the server that it uses. A login for another account is refused while an account is set up: run `agent-vault logout` first. After a logout, a `login` without a URL goes to the default cloud, so give the URL for another server.
 
-3. Pair your iPhone or PC. Scan the QR code with the iPhone app, or paste the ticket into the desktop app.
+3. Pair your iPhone or PC. Install `qrencode` to scan a QR code with the iPhone app, or paste the ticket into either app.
 
    ```sh
    agent-vault device add "iPhone"
@@ -66,7 +90,7 @@ To fill pages, you also need `browse`. This is a separate program from another v
 
    The command shows the fingerprint of the broker. The app shows the fingerprint of the ticket. Confirm in the app only if the two are the same.
 
-4. Add the MCP server to `~/.config/opencode/opencode.json`.
+4. Add `vault` to `mcp.servers` in `~/.config/opencode/opencode.json`. Keep your other settings.
 
    ```json
    {
@@ -78,7 +102,7 @@ To fill pages, you also need `browse`. This is a separate program from another v
    }
    ```
 
-5. Install `browse` as its vendor says, and connect its Chrome extension. Run `browse status` to check. Also add the `browse` MCP server to the agent, so that the agent can open pages and take snapshots. The broker finds the program in `AGENT_VAULT_BROWSE`, else in `PATH`, else at `~/.local/bin/browse`.
+5. Run `browse install -a opencode` and connect the Chrome extension. Run `browse status` to check. Restart OpenCode. Ask it to sign in to a site with a saved login. Check the site and item on your phone or PC before you approve.
 
 6. For the desktop app only: save a GitHub token, so that the broker gets new builds of the app. Make a fine-grained token for this repository only, with Contents: Read-only.
 
@@ -86,7 +110,7 @@ To fill pages, you also need `browse`. This is a separate program from another v
    agent-vault github-token
    ```
 
-To upgrade a source build, run `git pull && ./install.sh`. For a release, repeat the installation with the new archive. To remove the broker and keep your data, run `./install.sh --uninstall`. Without `--binary`, `install.sh` builds into `./target` and installs only the binary that it built.
+To upgrade, repeat the installation with the new archive or run `git pull` and repeat the source installation. Without a service manager, stop the old broker first and start the new one after the upgrade.
 
 Update the broker, the iPhone app and the push relay together. The iPhone app shows a push only if a broker of this version signed it.
 
@@ -115,11 +139,11 @@ Pair only a PC that you trust: a program that runs as you on that PC can approve
 | `agent-vault unlock` | Unlock the vault. |
 | `agent-vault lock` | Lock the vault, remove all approvals, and end the open prompts and changes. |
 | `agent-vault logout [--discard]` | Forget the account and remove all paired devices. No master password. It refuses while unsaved changes exist, unless `--discard` deletes them. It waits for a save that runs. It removes each paired device and the pairing ticket, also when a later step fails, and it moves a damaged `devices.json` to `devices.json.damaged`. If it cannot remove a file of the saved login, the vault locks, the account stays, and the error says what it already did. For a server that is not the default cloud, the command says to run `agent-vault login` with the server URL, and it names the server that the account had. |
-| `agent-vault revoke` | Remove all approvals, through the control socket. The vault stays unlocked. A prompt that is open at the revoke still answers its waiting request once. |
+| `agent-vault revoke` | Remove all approvals, through the control channel. The vault stays unlocked. A prompt that is open at the revoke still answers its waiting request once. |
 | `agent-vault status` | Show the vault state, the broker's fingerprint and the paired devices. |
 | `agent-vault sync` | Get the newest items from Bitwarden. The broker also does this every 15 minutes. |
 | `agent-vault history [n]` | Show the last `n` finished requests. |
-| `agent-vault logs` | Follow the request log in the systemd journal on Linux or `~/Library/Logs/agent-vault.log` on macOS. It has sites, reasons and fill results (`filled`, `fill_failed` with a code and a step), never values or text from browse. |
+| `agent-vault logs` | Follow the [request log for your system](#install). It has sites, reasons and fill results (`filled`, `fill_failed` with a code and a step), never values or text from browse. |
 | `agent-vault pending` | List password changes and TOTP keys that were not saved to Bitwarden. `show <id>` and `clear <id>` handle one. `show` needs the master password and an unlocked vault, and it is the only way to see the password of a change; it cannot read an older change after the vault key changes. `clear` also ends the change in memory. |
 | `agent-vault device add [name]` | Show a ticket and the broker's fingerprint, to pair the iPhone app or the desktop app. |
 | `agent-vault device list` | List the paired devices and the broker's fingerprint. |
@@ -127,7 +151,7 @@ Pair only a PC that you trust: a program that runs as you on that PC can approve
 | `agent-vault github-token` | Save the GitHub token for the desktop builds. It warns if the token is not a fine-grained token. |
 | `agent-vault desktop-update` | Get the newest desktop build from GitHub now. |
 | `agent-vault register [server-url]` | Give the server your API key. Only if `login` fails and the server asks for it. It prints the server first. |
-| `agent-vault paths` | Show the files and sockets that the broker uses. |
+| `agent-vault paths` | Show the paths, control channel and port. |
 
 ## Settings
 
@@ -140,18 +164,18 @@ The broker reads these environment variables. The service sets none of them.
 | `AGENT_VAULT_PROMPT_SECONDS` | `180` | How long a prompt waits for you. |
 | `AGENT_VAULT_WAIT_SECONDS` | `45` | How long one wait for you lasts before the broker checks the approvals again. An MCP tool waits again until you answer or the prompt ends. |
 | `AGENT_VAULT_WRITE_SECONDS` | `1800` | How long a password change waits for confirm or cancel. |
-| `AGENT_VAULT_DATA_DIR` | `~/.local/state/agent-vault` | The vault files, the history and the paired devices. |
+| `AGENT_VAULT_DATA_DIR` | `~/.local/state/agent-vault` or `%LOCALAPPDATA%\agent-vault` | The vault files, the history and the paired devices. |
 | `AGENT_VAULT_STATE_DIR` | `<data dir>/pending` | Password changes that are not saved. |
-| `AGENT_VAULT_GITHUB_TOKEN_FILE` | `~/.config/agent-vault/github-token` | The GitHub token. |
-| `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock`, else `<data dir>/control.sock` | The socket for the commands. The broker sets the mode of the socket's directory to 0700 only for its own directory (`agent-vault`); an existing directory with another name keeps its mode, and a missing one gets 0700. |
+| `AGENT_VAULT_GITHUB_TOKEN_FILE` | `~/.config/agent-vault/github-token` or `%APPDATA%\agent-vault\github-token` | The GitHub token. |
+| `AGENT_VAULT_CONTROL_SOCKET` | `$XDG_RUNTIME_DIR/agent-vault/control.sock`, else `<data dir>/control.sock`; on Windows `\\.\pipe\agent-vault-<SID>` | The commands use a local pipe on Windows and a socket on Unix. The broker sets the mode of the socket's directory to 0700 only for its own directory (`agent-vault`); an existing directory with another name keeps its mode, and a missing one gets 0700. |
 | `AGENT_VAULT_GITHUB_REPO` | `heditwo/agent-vault` | The repository with the desktop releases. |
 | `AGENT_VAULT_RELAY` | The relay of the published iPhone app | The push relay for the iPhone app ([relay/README.md](relay/README.md)). `off` sends no pushes. |
 | `AGENT_VAULT_GITHUB_API` | The real service | For a stand-in on this machine. |
-| `AGENT_VAULT_BROWSE` | The first `browse` in `PATH`, else `~/.local/bin/browse` | The `browse` program that the broker starts to fill pages. |
+| `AGENT_VAULT_BROWSE` | The first `browse` in `PATH`, else `~/.local/bin/browse` | The browser driver. On Windows the broker checks `PATHEXT` for `browse.exe`, `.com`, `.cmd` and `.bat`. |
 
 `AGENT_VAULT_RELAY` and `AGENT_VAULT_GITHUB_API` must be `https://` addresses. The broker accepts `http://` only for 127.0.0.1, localhost and [::1].
 
-The paths follow `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. If you set those in your shell, set them for the systemd user manager or the launchd agent too, so that the service and your commands use the same files.
+On Unix the paths follow `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. Use the same settings in your terminal and in the service, task or agent that starts the broker.
 
 ## Agents
 
@@ -195,7 +219,7 @@ The broker has no REST API. Its only way in for agents is the MCP server at `htt
 - A filled field is not hidden from the page. The page, and the scripts in it, can read the value. The agent can also read it with `browse` while the page still shows the form: the instructions forbid this, but nothing prevents it.
 - `browse` and its relay see the script that holds the values, in memory. It is not in a file, but `browse` is outside the control of agent-vault. See [docs/security.md](docs/security.md).
 - Each commit on `main` that changes the app reaches each paired PC with automatic updates on, and no person approves it.
-- The Windows build on GitHub keeps compiled dependencies in a cache that only the Windows job writes, and only a later run of that job restores. Code in one commit can change the app that a later commit builds.
+- The Windows desktop app build on GitHub keeps compiled dependencies in a cache that only the Windows job writes, and only a later run of that job restores. Code in one commit can change the app that a later commit builds.
 
 ## More
 

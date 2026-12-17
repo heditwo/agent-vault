@@ -23,7 +23,7 @@
 //! # What the files give to a program that runs as you
 //!
 //! When the broker runs as you, every program that runs as you can read and change its files,
-//! connect to its sockets, and stop and start it with the service manager. AI agents are
+//! use the control channel, and stop and start the broker. AI agents are
 //! such programs. The broker cannot keep its own user out. Two things still hold:
 //!
 //! - The vault keys and the decrypted items exist only in the broker's memory. On Linux,
@@ -33,8 +33,7 @@
 //!   the same user. macOS encrypts swap. Windows limits new process handles with an access list,
 //!   suppresses crash reporting and excludes the heap from WER. A handle from startup or
 //!   administrator settings for local dumps can defeat these limits. See `docs/security.md`.
-//!   A secret leaves the broker only through a request
-//!   that a person approved.
+//!   A secret leaves the broker only through a request that a person approved.
 //! - No file, and no set of files, is enough to read the vault without the master password.
 //!   But `session.json` lets a program guess the master password offline, as fast as its
 //!   hardware allows. Only the key derivation slows it. A strong master password is what keeps
@@ -53,12 +52,12 @@
 //! | `pending/*.json` | The site, item name, username, status and time of each password change that was not saved. The passwords and notes are encrypted with the vault key. | A program can delete a change, and with it the only copy of a new password. |
 //! | `history.jsonl` | The prompts of the finished requests: sites, item names, reasons, who answered. Never a secret. | A false history, for the person and for the paired apps. |
 //! | `github-token` (in the config directory) | A program can read the private repository: the code, its history, and the releases. The token needs only Contents: Read-only for one repository. | The broker reads the file at each check. A token that cannot read the releases stops the updates, with one log line for each check. The repository is a setting, not in the file, so the file alone cannot send the broker to other builds. |
-//! | `control.sock` | — | A program can see the state, the account, whether the server refused the login, whether a GitHub token is saved, the fingerprint and the paired device names; lock, sync, remove the approvals, get the newest desktop build, list and delete pending changes, remove devices, and log out, which waits for a save that runs, removes each paired device and the pairing ticket (also when a later step fails), moves a damaged `devices.json` aside, and names the server that the account had. It can also try master passwords and pair a device; `pending show` and `device add` need the master password in the request. After five wrong passwords it must wait, but a restart of the broker clears that count. A login for another account is refused: run `agent-vault logout` first. |
+//! | `control.sock` or Windows pipe | — | A program can see the state, the account, whether the server refused the login, whether a GitHub token is saved, the fingerprint and the paired device names; lock, sync, remove the approvals, get the newest desktop build, list and delete pending changes, remove devices, and log out, which waits for a save that runs, removes each paired device and the pairing ticket (also when a later step fails), moves a damaged `devices.json` aside, and names the server that the account had. It can also try master passwords and pair a device; `pending show` and `device add` need the master password in the request. After five wrong passwords it must wait, but a restart of the broker clears that count. A login for another account is refused: run `agent-vault logout` first. |
 //! | The HTTP port (`/mcp`) | — | Any local program can ask for a fill. A person approves each one. |
 //!
 //! The desktop build comes to the paired PCs without a person's approval. Each app installs what
 //! the broker serves when it matches the hash that the same broker gives. The broker serves what
-//! the newest release of the repository holds when it matches the release's own `.sha256` and
+//! the `desktop-v` release marked as latest holds when it matches the release's own `.sha256` and
 //! its commit time is later than the served build's. The release holds what CI built from
 //! `main`. So a commit on `main` reaches each paired PC.
 //!
@@ -68,11 +67,12 @@
 //! from programs that cannot write the broker's files.
 //!
 //! Outside the broker's files: the `agent-vaultd` binary, the `agent-vault` script and the
-//! systemd user unit, launchd agent or Windows task. A program that can change one of them runs its own code
+//! service definition (systemd user unit, launchd agent, Windows task or another supervisor).
+//! A program that can change one of them runs its own code
 //! as the broker at the next start, and gets the master password at the next unlock. Even if
 //! only root can write the binary and the script, a program that runs as you can replace the
 //! unit, agent or task. If the vault locks when you did not expect it, check
-//! `systemctl --user cat agent-vault` on Linux or
+//! the start command on Linux (`systemctl --user cat agent-vault` with systemd),
 //! `~/Library/LaunchAgents/dev.heditwo.agent-vault.plist` on macOS, or check the task in
 //! Task Scheduler on Windows before you unlock.
 
