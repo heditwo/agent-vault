@@ -210,18 +210,21 @@ mod windows_install {
         }
         let _ = fs::remove_file(shortcut()?);
         let _ = fs::remove_file(programs()?.join("agent-vault.lnk"));
-        // This process runs from the install folder, so cmd.exe deletes it after this process
-        // ends. cmd.exe reads its own command line: with /s it removes only the first and the
-        // last quote, and the quotes around each path stay.
+        // Both directories can hold broker files. Remove only the desktop files after exit.
         let script = format!(
-            "\"\"{taskkill}\" /f /im agent-vault.exe >nul 2>&1 & \"{ping}\" -n 3 127.0.0.1 >nul & rmdir /s /q \"{install}\" & rmdir /s /q \"{settings}\"\"",
+            concat!(
+                r#"""{taskkill}" /f /im agent-vault.exe >nul 2>&1 & "{ping}" -n 3 127.0.0.1 >nul"#,
+                r#" & del /q "%AV_LOCAL%\agent-vault.exe" "%AV_LOCAL%\agent-vault.exe.old" "%AV_LOCAL%\agent-vault.exe.new""#,
+                r#" & del /q "%AV_SETTINGS%\settings.json" "%AV_SETTINGS%\settings.json.tmp" "%AV_SETTINGS%\icon.png""#,
+                r#" & rmdir "%AV_LOCAL%" & rmdir "%AV_SETTINGS%"""#,
+            ),
             taskkill = system.join("taskkill.exe").display(),
             ping = system.join("PING.EXE").display(),
-            install = install_dir.display(),
-            settings = settings.display(),
         );
         Command::new(system.join("cmd.exe"))
-            .raw_arg("/d /s /c")
+            .env("AV_LOCAL", install_dir)
+            .env("AV_SETTINGS", settings)
+            .raw_arg("/d /v:off /s /c")
             .raw_arg(script)
             .current_dir(&system)
             .creation_flags(CREATE_NO_WINDOW)

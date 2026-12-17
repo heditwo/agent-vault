@@ -135,6 +135,13 @@ if (!$Uninstall) {
 }
 
 if (!$Prefix) {
+    $desktop = Join-Path $base 'agent-vault.exe'
+    if (Test-Path -LiteralPath $desktop -PathType Leaf) {
+        $version = (Get-Item -LiteralPath $desktop).VersionInfo.ProductVersion
+        if ($version -notmatch '^(\d+\.\d+\.\d+)' -or [version]$Matches[1] -lt [version]'0.5.1') {
+            Write-Warning 'Update the desktop app to 0.5.1 or later before you uninstall it. Older versions delete broker data.'
+        }
+    }
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $taskName = "agent-vault-$sid"
     $scheduler = New-Object -ComObject Schedule.Service
