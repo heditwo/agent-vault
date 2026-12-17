@@ -25,6 +25,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- --deny warnings
+      - name: Check the Windows library against the locked rbw source
+        run: |
+          version="$(sed -n 's/^rbw = { version = "=\([^"]*\)".*/\1/p' Cargo.toml)"
+          test -n "$version"
+          sh crates/rbw-windows/import.sh "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/"rbw-$version.crate"
+          git diff --exit-code -- crates/rbw-windows
       # The desktop app gets only the format check: its build scripts need the fontconfig and
       # Wayland headers on Linux (libfontconfig1-dev, libwayland-dev), which the runner may not
       # have. The iPhone core needs nothing more than the broker. The cache above holds only the
@@ -86,3 +92,110 @@ jobs:
           path: agent-vault-windows-x86_64.zip
           if-no-files-found: error
           retention-days: 1
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - run: cargo build --locked --release
+      - run: cargo test --locked --release
+      - name: Check the installer and package the Linux broker
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          cp target/release/agent-vaultd .
+          stage="$RUNNER_TEMP/stage"
+          ./install.sh --prefix "$stage" --binary ./agent-vaultd
+          "$stage$HOME/.local/bin/agent-vault" help
+          ./install.sh --prefix "$stage" --uninstall
+          test ! -e "$stage$HOME/.local/bin/agent-vaultd"
+          tar -czf "agent-vault-linux-$ARCH.tar.gz" agent-vaultd agent-vault install.sh agent-vault.service
+      - name: Run without a service manager
+        run: |
+          export HOME="$RUNNER_TEMP/manual"
+          unset XDG_RUNTIME_DIR XDG_STATE_HOME XDG_CONFIG_HOME
+          mkdir -p "$HOME/bin"
+          for tool in bash uname dirname basename sed install id realpath mv mkdir rm; do
+            ln -s "$(command -v "$tool")" "$HOME/bin/$tool"
+          done
+          export PATH="$HOME/bin:$HOME/.local/bin"
+          ./install.sh --binary ./agent-vaultd
+          agent-vaultd &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in {1..40}; do
+            if agent-vault status >state 2>/dev/null; then break; fi
+            kill -0 "$pid"
+            /bin/sleep 0.5
+          done
+          /usr/bin/grep -q '^No Bitwarden account' state
+          /usr/bin/grep -q '"event":"listening"' "$HOME/.local/state/agent-vault/agent-vault.log"
+          kill "$pid"
+          wait "$pid"
+          trap - EXIT
+          ./install.sh --uninstall
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: broker-linux-${{ matrix.arch }}
+          path: agent-vault-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # Never run a compiler, build script or packaged program with the release token.
+  release:
+    needs: [check, linux, windows]
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: broker-*
+          path: packages
+          merge-multiple: true
+      - name: Publish the Linux and Windows brokers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+          time="$(git show -s --format=%ct "$GITHUB_SHA")"
+          tag="broker-v$version-$time-$GITHUB_SHA"
+          cd packages
+          assets=()
+          for file in agent-vault-linux-{x86_64,aarch64}.tar.gz agent-vault-windows-x86_64.zip; do
+            sha256sum "$file" > "$file.sha256"
+            assets+=("$file" "$file.sha256")
+          done
+          if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$draft" == true ]]; then
+              gh release upload "$tag" "${assets[@]}" --clobber
+              gh release edit "$tag" --draft=false --latest=false
+            else
+              echo "The release $tag is already published."
+            fi
+          else
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "$tag" --latest=false \
+              --notes "Linux and Windows brokers from $GITHUB_SHA. See the Install section of the README."
+          fi
