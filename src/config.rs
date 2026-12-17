@@ -1,6 +1,10 @@
 //! Settings from the environment. Each one has a default that fits a broker that runs as the
-//! person, as a systemd user service or a launchd agent. Each `AGENT_VAULT_*` variable replaces
+//! person, as a user service, a logon task or a foreground process. Each `AGENT_VAULT_*` variable replaces
 //! its default. An empty variable counts as unset.
+//!
+//! On Windows the defaults below change: data is in `%LOCALAPPDATA%\agent-vault`, the token
+//! is in `%APPDATA%\agent-vault\github-token`, and the control channel is a local named pipe
+//! for the current user. `browse` uses `PATHEXT` in absolute `PATH` entries.
 //!
 //! | Setting | Variable | Default |
 //! | --- | --- | --- |
@@ -19,14 +23,17 @@
 //! # What the files give to a program that runs as you
 //!
 //! When the broker runs as you, every program that runs as you can read and change its files,
-//! connect to its sockets, and stop and start it with systemctl or launchctl. AI agents are
+//! connect to its sockets, and stop and start it with the service manager. AI agents are
 //! such programs. The broker cannot keep its own user out. Two things still hold:
 //!
 //! - The vault keys and the decrypted items exist only in the broker's memory. On Linux,
 //!   `PR_SET_DUMPABLE=0` blocks access through `/proc/PID/mem`, `ptrace` and core dumps. On
 //!   macOS, the broker disables core dumps and blocks debuggers with `PT_DENY_ATTACH`. The
 //!   hardened runtime of the signed release also blocks `task_for_pid` for other programs of
-//!   the same user. macOS encrypts swap. A secret leaves the broker only through a request
+//!   the same user. macOS encrypts swap. Windows limits new process handles with an access list,
+//!   suppresses crash reporting and excludes the heap from WER. A handle from startup or
+//!   administrator settings for local dumps can defeat these limits. See `docs/security.md`.
+//!   A secret leaves the broker only through a request
 //!   that a person approved.
 //! - No file, and no set of files, is enough to read the vault without the master password.
 //!   But `session.json` lets a program guess the master password offline, as fast as its
@@ -61,12 +68,13 @@
 //! from programs that cannot write the broker's files.
 //!
 //! Outside the broker's files: the `agent-vaultd` binary, the `agent-vault` script and the
-//! systemd user unit or launchd agent. A program that can change one of them runs its own code
+//! systemd user unit, launchd agent or Windows task. A program that can change one of them runs its own code
 //! as the broker at the next start, and gets the master password at the next unlock. Even if
 //! only root can write the binary and the script, a program that runs as you can replace the
-//! unit or agent. If the vault locks when you did not expect it, check
+//! unit, agent or task. If the vault locks when you did not expect it, check
 //! `systemctl --user cat agent-vault` on Linux or
-//! `~/Library/LaunchAgents/dev.heditwo.agent-vault.plist` on macOS before you unlock.
+//! `~/Library/LaunchAgents/dev.heditwo.agent-vault.plist` on macOS, or check the task in
+//! Task Scheduler on Windows before you unlock.
 
 use std::{env, path::PathBuf, str::FromStr, time::Duration};
 
