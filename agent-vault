@@ -3,7 +3,8 @@
 # 'agent-vault help' lists the commands.
 set -euo pipefail
 
-bin="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/agent-vaultd"
+wrapper="$(realpath "${BASH_SOURCE[0]}")"
+bin="${wrapper%/*}/agent-vaultd"
 [[ -x "$bin" ]] || { echo "agent-vault is not installed. Run install.sh." >&2; exit 1; }
 # Without a command, agent-vaultd runs the broker. Here the person wants the list of commands.
 (($#)) || { "$bin" help >&2; exit 2; }

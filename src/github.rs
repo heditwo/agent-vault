@@ -63,11 +63,13 @@ fn read_token(file: &Path) -> Option<String> {
     std::fs::read_to_string(file).ok().map(|token| token.trim().to_owned()).filter(|token| !token.is_empty())
 }
 
-/// The commit time and the commit at the end of a release tag. Older releases have no time.
+/// Only desktop builds may reach paired PCs, even if a broker release is marked as latest.
 fn time_and_commit(tag: &str) -> Option<(u64, &str)> {
-    let mut parts = tag.rsplitn(3, '-');
+    let mut parts = tag.strip_prefix("desktop-v")?.rsplitn(3, '-');
     let (commit, time) = (parts.next()?, parts.next()?);
-    parts.next()?;
+    if parts.next()?.is_empty() {
+        return None;
+    }
     let is_commit = commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     let time = time.bytes().all(|b| b.is_ascii_digit()).then(|| time.parse().ok()).flatten()?;
     is_commit.then_some((time, commit))
@@ -174,7 +176,7 @@ impl GitHub {
             .map_err(|e| format!("GitHub: {}", e.without_url()))?;
         let tag = release["tag_name"].as_str().unwrap_or_default().to_owned();
         let (time, commit) = time_and_commit(&tag).ok_or_else(|| {
-            format!("The newest release '{tag}' has no commit time and commit in its tag (desktop-v<version>-<time>-<commit>). The broker keeps the served build.")
+            format!("The newest release '{tag}' has no valid desktop tag (desktop-v<version>-<time>-<commit>). The broker keeps the served build.")
         })?;
         match updates::time(data_dir) {
             Some(_) if updates::commit(data_dir).as_deref() == Some(commit) => {
@@ -233,5 +235,20 @@ pub async fn check_loop(app: Arc<App>) {
     loop {
         tick.tick().await;
         let _ = check_and_log(&app).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::time_and_commit;
+
+    #[test]
+    fn only_desktop_releases_reach_paired_pcs() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let suffix = format!("v1.2.3-1234-{sha}");
+        assert_eq!(time_and_commit(&format!("desktop-{suffix}")), Some((1234, sha)));
+        for other in ["broker", "macos", "linux", "windows"] {
+            assert_eq!(time_and_commit(&format!("{other}-{suffix}")), None);
+        }
     }
 }

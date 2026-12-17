@@ -9,7 +9,8 @@
 //! | `fill`, `browse` | The fill of vault values into the agent's browser tab, through the broker's own browse client. |
 //! | `approvals`, `prompt` | Who may get what, and the text the person decides from. |
 //! | `vault`, `devices`, `push`, `github` | The outside: the Bitwarden vault, the paired devices, the iPhone's pushes, the desktop builds on GitHub. |
-//! | `control`, `cli` | The person's way in: the control socket and the subcommands that use it. |
+//! | `control`, `cli` | The person's way in: the control channel and the subcommands that use it. |
+//! | `platform` | The operating system interface, including the local control channel and memory protection. |
 //! | `history`, `log`, `files`, `site`, `reply`, `config`, `app` | Shared parts. |
 
 mod app;
@@ -27,6 +28,7 @@ mod history;
 mod http;
 mod log;
 mod mcp;
+mod platform;
 mod prompt;
 mod push;
 mod reply;
@@ -38,7 +40,6 @@ mod writes;
 use std::{fmt::Display, sync::Arc, time::Duration};
 
 use serde_json::json;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
 use crate::{app::App, config::Config};
@@ -51,16 +52,8 @@ fn fail(message: impl Display) -> ! {
     std::process::exit(1)
 }
 
-async fn stop_signal() {
-    let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate.recv() => {}
-    }
-}
-
 /// True when the command keeps the master password, an API key or the GitHub token in its
-/// memory. Such a command stops without the prctl guard, as the broker does.
+/// memory. Such a command stops without the memory guard, as the broker does.
 fn command_holds_secret(args: &[String]) -> bool {
     let Some((command, rest)) = args.split_first() else { return false };
     match command.as_str() {
@@ -73,14 +66,8 @@ fn command_holds_secret(args: &[String]) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // The broker holds the vault keys and decrypted items in memory. Without this, any other
-    // process of the same user could read them through /proc/PID/mem, ptrace or a core dump.
-    // SAFETY: PR_SET_DUMPABLE takes one integer argument and changes only this process.
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        let message = format!(
-            "Cannot stop other programs from reading the process's memory: prctl(PR_SET_DUMPABLE, 0) failed: {}",
-            std::io::Error::last_os_error()
-        );
+    if let Err(error) = platform::protect_memory() {
+        let message = format!("Cannot set the memory protections for this process: {error}");
         if args.is_empty() || command_holds_secret(&args) {
             fail(message);
         }
@@ -100,6 +87,7 @@ async fn broker() {
     files::create_private_dir(&config.data_dir)
         .and_then(|()| files::make_private_dir(&config.data_dir))
         .unwrap_or_else(|e| fail(format!("Cannot use {}: {e}", config.data_dir.display())));
+    platform::init_log(&config.data_dir).unwrap_or_else(|e| fail(format!("Cannot open the broker log: {e}")));
     // The port first: it is free only when no other broker runs with these settings. A broker
     // that cannot start must change nothing that the running broker uses.
     let port = config.port;
@@ -122,7 +110,7 @@ async fn broker() {
         Ok(kept) => log::event(json!({ "event": "kept_changes", "count": kept, "hint": "Run 'agent-vault pending'." })),
         Err(e) => fail(format!("Cannot use {}: {e}", app.config.pending_dir.display())),
     }
-    let control = control::bind(&app.config.control_socket)
+    let control = platform::bind(&app.config.control_socket)
         .unwrap_or_else(|e| fail(format!("Cannot listen on {}: {e}", app.config.control_socket.display())));
     let devices = devices::serve(app.clone()).await;
     tokio::spawn(writes::after_start(app.clone()));
@@ -137,7 +125,7 @@ async fn broker() {
     log::event(json!({ "event": "listening", "port": port, "grant_seconds": app.config.grant.as_secs() }));
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            stop_signal().await;
+            platform::stop_signal().await;
             stop.cancel();
             if let Some(devices) = devices {
                 let _ = tokio::time::timeout(DEVICE_SHUTDOWN, devices.shutdown()).await;

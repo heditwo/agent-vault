@@ -1,4 +1,4 @@
-//! The request log: one JSON object per line on stdout, which systemd sends to the journal.
+//! The request log: one JSON object per line. The platform or service manager directs stdout.
 //! It holds sites, item names and reasons, never a secret.
 
 use std::time::SystemTime;

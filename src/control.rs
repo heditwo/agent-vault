@@ -1,9 +1,10 @@
-//! The control socket: where the person logs in and out, unlocks and locks the vault, sees the
+//! The control channel: where the person logs in and out, unlocks and locks the vault, sees the
 //! changes that were not saved, and pairs devices, with the `agent-vault` subcommands (see
 //! `cli`). The master password comes only here. It never goes to the MCP server, which every
 //! program on the machine can call.
 //!
-//! The socket has mode 0600. Its directory has mode 0700 when it is the broker's own: a real
+//! Windows uses a local pipe with an access list for this user. On Unix the socket has mode
+//! 0600. Its directory has mode 0700 when it is the broker's own: a real
 //! directory, owned by this user, with the name `agent-vault`. A directory that a setting
 //! names keeps its mode. Other users cannot connect. A program that runs as the same user can
 //! connect. What protects the vault
@@ -15,14 +16,6 @@
 //! that is set up. `/logout` needs no master password: it leaves a safe state and removes each
 //! paired device, so the person can leave an account that they cannot unlock.
 
-use std::{
-    ffi::OsStr,
-    fs, io,
-    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
-    path::Path,
-    sync::Arc,
-};
-
 use agent_vault_protocol::Password;
 use axum::{
     Router,
@@ -33,14 +26,14 @@ use axum::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
-use tokio::net::UnixListener;
+use std::sync::Arc;
 
 use crate::{
     app::App,
-    files,
     github::{self, Checked},
     http::{self, MAX_BODY_BYTES},
     log,
+    platform::Listener,
     reply::Reply,
     vault::{
         DEFAULT_SERVER, LoginError, LoginOutcome, TwoFactor, UnlockError, VaultState, normalize_server, same_server,
@@ -385,38 +378,7 @@ fn list_devices(app: &App) -> Reply {
     Reply::ok(devices.into())
 }
 
-/// Sets mode 0700 only for a directory that is the broker's own: a real directory, owned by
-/// this user, with the name that both default places end in. A directory that a setting names,
-/// such as `/tmp`, keeps its mode.
-fn make_broker_dir_private(dir: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(dir)?;
-    // SAFETY: `geteuid` has no arguments and no side effects.
-    let own = metadata.is_dir()
-        && metadata.uid() == unsafe { libc::geteuid() }
-        && dir.file_name() == Some(OsStr::new("agent-vault"));
-    if own {
-        files::make_private_dir(dir)?;
-    }
-    Ok(())
-}
-
-/// Makes the directory for the socket if it is missing, and replaces a socket that an earlier
-/// run left. A socket that answers belongs to a broker that runs: that one stays.
-pub fn bind(path: &Path) -> io::Result<UnixListener> {
-    if let Some(dir) = path.parent() {
-        files::create_private_dir(dir)?;
-        make_broker_dir_private(dir)?;
-    }
-    if std::os::unix::net::UnixStream::connect(path).is_ok() {
-        return Err(io::Error::new(io::ErrorKind::AddrInUse, "another broker uses this socket"));
-    }
-    let _ = fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
-}
-
-pub async fn serve(app: Arc<App>, listener: UnixListener) {
+pub async fn serve(app: Arc<App>, listener: Listener) {
     let router = Router::new()
         .route("/state", get(|State(app): State<Arc<App>>| async move { state(&app).await }))
         .route(

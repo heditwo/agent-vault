@@ -5,20 +5,22 @@
 | Path | Contents |
 | --- | --- |
 | `src/` | The broker (`agent-vaultd`): Rust, axum, one thread. It also has the subcommands of `agent-vault`. |
+| `src/platform/` | Memory protection, private files, default paths, terminal input, control transport, logs, signals and browser driver discovery. Linux and macOS share the Unix code. |
+| `crates/rbw-windows` | The portable parts of the Bitwarden library. See [Update rbw](#update-rbw). |
 | `crates/protocol` | The protocol between the broker and the desktop app. |
 | `crates/client` | The connection of the desktop app and the iPhone app to the broker, without a window. |
 | `desktop/` | The desktop app, made with [Rune](https://github.com/anomalyco/rune). |
 | `ios/` | The iPhone app: SwiftUI on the same connection code, built on Linux with xtool. See [ios/README.md](../ios/README.md). |
-| `agent-vault` | A short script that runs the `agent-vaultd` that is next to it. |
-| `install.sh`, `agent-vault.service` | The install and the systemd user service. |
-| `.github/workflows` | `broker.yml` runs the checks. `desktop.yml` builds `agent-vault.exe` and publishes it as a release; it runs on a push to `main` and by hand. `ios.yml` builds the iPhone app and uploads it to TestFlight; the TestFlight job runs only for `main`. Dependabot (`.github/dependabot.yml`) opens a pull request for a security advisory in a lock file; no workflow fails on one. |
+| `agent-vault` | The Unix wrapper. The Windows installer writes `agent-vault.cmd`. Each runs the broker next to it. |
+| `install.sh`, `install.ps1`, `agent-vault.service`, `dev.heditwo.agent-vault.plist` | User installation, the Windows task, the systemd unit and the launchd agent. Without systemd the installer prints the start command. |
+| `.github/workflows` | `broker.yml` builds and tests on Linux x86_64, Linux aarch64 and Windows x86_64. It publishes `broker-v` releases from `main`. `macos.yml` builds and tests the Mac broker. On `main`, it also signs, notarizes and publishes the [universal release](macos.md#for-hedi). `desktop.yml` builds `agent-vault.exe` and publishes it as a release; it runs on a push to `main` and by hand. `ios.yml` builds the iPhone app and uploads it to TestFlight; the TestFlight job runs only for `main`. Dependabot (`.github/dependabot.yml`) opens a pull request for a security advisory in a lock file; no workflow fails on one. |
 
 The broker's modules:
 
 | Module | Contents |
 | --- | --- |
 | `http`, `mcp` | The ways in for programs. `http` serves only `/mcp` on 127.0.0.1. |
-| `control`, `cli` | The control socket and the subcommands that use it. The master password goes only here. |
+| `control`, `cli` | HTTP over the local socket or named pipe, and the subcommands that use it. The master password goes only here. |
 | `secrets`, `writes` | Fill a login, a card or an identity. Change a password, save a new login, or save a TOTP key. No secret or identity value goes to the agent. |
 | `fill`, `browse` | `browse` is the client for the `browse mcp` program, which the broker starts for each check and each fill. `fill` has the self-check of browse, the scripts, the origin rules, the fixed error codes and the scrub of results. |
 | `codes` | The code for a TOTP key from the agent, and the accounts of a Google Authenticator export. |
@@ -38,13 +40,13 @@ The desktop app's modules:
 
 ## Checks
 
-Only the fill code has automatic tests, in `src/fill.rs` and `src/browse.rs`:
+Run the broker tests on the host platform:
 
 ```sh
 cargo test --locked
 ```
 
-Some of these tests run the fill scripts in `node`, and check that they parse and what they return. Without `node` in `PATH`, these tests return without a check. The other parts of the broker, the apps and the relay have no tests. CI does not run the tests.
+Some of these tests run the fill scripts in `node`, and check that they parse and what they return. Without `node` in `PATH`, these tests return without a check. CI runs the broker tests on all three systems. The Mac and Windows jobs also start a staged broker and check the answer to `agent-vault status`. Only `desktop-v` tags can reach the desktop updater. Each broker release uses `--latest=false` so the GitHub latest release stays with the desktop app.
 
 CI runs these checks, and you can run them before a commit:
 
@@ -58,7 +60,13 @@ shellcheck --exclude=SC2016 agent-vault install.sh
 
 CI builds with Rust 1.100.1. To change the version, change `toolchain:` in each workflow.
 
-`install.sh --prefix DIR` installs the files under `DIR` and starts nothing.
+Use `./install.sh --prefix DIR` or `.\install.ps1 -Prefix DIR` to stage the files without starting the broker or changing your services. Add `--binary PATH` or `-Binary PATH` to test an existing binary.
+
+## Update rbw
+
+The rbw library also builds Unix agent code that Windows cannot compile. The Windows dependency uses the same source for vault operations, without the Unix agent, file store or Diceware word list. Its license and import script are in `crates/rbw-windows`.
+
+When you update rbw, update both version pins in `Cargo.toml`, the Windows crate manifest and the version and SHA-256 in `import.sh`. Use the checksum of the registry package in `Cargo.lock`. On Linux, run `sh crates/rbw-windows/import.sh /path/to/rbw-VERSION.crate` with the archive from the Cargo registry cache. Review the changes to the imported files and check both native builds.
 
 ## Live fill test
 
