@@ -123,8 +123,15 @@ paths() {
   [[ "$state_home" == /* ]] || state_home="$HOME/.local/state"
   bin_dir="$prefix$HOME/.local/bin"
   case "$os" in
-    Linux) unit_file="$prefix$config_home/systemd/user/agent-vault.service" ;;
+    Linux)
+      manager=systemd
+      unit_file="$prefix$config_home/systemd/user/agent-vault.service"
+      if [[ -z "$prefix" ]] && { [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null; }; then
+        manager=manual
+      fi
+      ;;
     Darwin)
+      manager=launchd
       label=dev.heditwo.agent-vault
       domain="gui/$(id -u)"
       unit_file="$prefix$HOME/Library/LaunchAgents/$label.plist"
@@ -192,7 +199,8 @@ start_systemd() {
 install_broker() {
   [[ $EUID -ne 0 ]] || fail "Run install.sh as your own user, not as root."
   paths
-  need install realpath curl sed id
+  need install realpath sed id
+  [[ "$manager" == manual ]] || need curl
   if [[ -n "$binary" ]]; then
     [[ -f "$binary" && -x "$binary" ]] || fail "Not an executable file: $binary."
     built="$binary"
@@ -200,7 +208,7 @@ install_broker() {
     need_cargo
     need grep date stat env
   fi
-  if [[ -z "$prefix" ]]; then
+  if [[ -z "$prefix" && "$manager" != manual ]]; then
     local active=false
     if [[ "$os" == Darwin ]]; then
       need launchctl
@@ -220,12 +228,15 @@ install_broker() {
   [[ -n "$binary" ]] || build
   put "$built" "$bin_dir/agent-vaultd" 755
   put agent-vault "$bin_dir/agent-vault" 755
-  if [[ "$os" == Darwin ]]; then
-    install_agent
+  case "$manager" in
+    launchd) install_agent ;;
+    systemd) put agent-vault.service "$unit_file" 644 ;;
+  esac
+  if [[ "$manager" == manual ]]; then
+    echo "Installed $bin_dir/agent-vaultd and $bin_dir/agent-vault."
   else
-    put agent-vault.service "$unit_file" 644
+    echo "Installed $bin_dir/agent-vaultd, $bin_dir/agent-vault and $unit_file."
   fi
-  echo "Installed $bin_dir/agent-vaultd, $bin_dir/agent-vault and $unit_file."
   case ":$PATH:" in
     *":$HOME/.local/bin:"*)
       local found
@@ -237,6 +248,13 @@ install_broker() {
     *) echo "WARNING: $HOME/.local/bin is not in PATH, so the command 'agent-vault' is not found. Add it to PATH in your shell profile." >&2 ;;
   esac
 
+  if [[ "$manager" == manual ]]; then
+    echo "No systemd service was installed. Stop any earlier broker, then run this command as your own user:"
+    printf '  %q\n' "$bin_dir/agent-vaultd"
+    echo "Keep it running and use 'agent-vault status' in another terminal."
+    echo "For automatic starts, use this command in a user service for OpenRC or runit."
+    return
+  fi
   local before=""
   [[ -n "$prefix" ]] || before="$(vault_state)"
   if [[ "$os" == Darwin ]]; then
@@ -258,7 +276,9 @@ install_broker() {
 uninstall() {
   [[ $EUID -ne 0 ]] || fail "Run install.sh --uninstall as your own user, not as root."
   paths
-  if [[ "$os" == Darwin ]]; then
+  if [[ "$manager" == manual ]]; then
+    echo "Stop the broker and remove any OpenRC or runit service that you added."
+  elif [[ "$os" == Darwin ]]; then
     [[ -n "$prefix" ]] || need launchctl
     bootout
   elif [[ -z "$prefix" ]]; then
@@ -266,9 +286,14 @@ uninstall() {
   else
     run systemctl --user disable --now agent-vault
   fi
-  rm -f -- "$unit_file" "$bin_dir/agent-vaultd" "$bin_dir/agent-vault"
-  [[ "$os" == Darwin ]] || run systemctl --user daemon-reload
-  echo "Removed the service, agent-vaultd and agent-vault."
+  rm -f -- "$bin_dir/agent-vaultd" "$bin_dir/agent-vault"
+  if [[ "$manager" == manual ]]; then
+    echo "Removed agent-vaultd and agent-vault."
+  else
+    rm -f -- "$unit_file"
+    [[ "$manager" == systemd ]] && run systemctl --user daemon-reload
+    echo "Removed the service, agent-vaultd and agent-vault."
+  fi
   echo "Your data stays: the vault account, history, devices and pending changes in $state_home/agent-vault,"
   echo "and the GitHub token in $config_home/agent-vault. To delete them:"
   echo "  rm -rf $(printf '%q' "$state_home/agent-vault") $(printf '%q' "$config_home/agent-vault")"

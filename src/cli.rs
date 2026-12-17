@@ -184,7 +184,7 @@ fn call(method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), 
         format!(
             "Cannot reach the broker on {} ({e}). {} Check AGENT_VAULT_CONTROL_SOCKET.",
             socket.display(),
-            platform::START_HINT
+            platform::start_hint()
         )
     })
 }

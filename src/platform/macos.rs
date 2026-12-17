@@ -1,6 +1,8 @@
-use std::{os::unix::process::CommandExt as _, process::Command};
+use std::{io, path::Path};
 
-pub const START_HINT: &str = "Log in to your Mac or run install.sh again.";
+pub fn start_hint() -> &'static str {
+    "Log in to your Mac or run install.sh again."
+}
 
 /// On macOS, a debugger of the same user could attach and read the memory, and a crash could
 /// write a core dump. The hardened runtime of the signed build also refuses task_for_pid.
@@ -18,9 +20,12 @@ pub fn protect_memory() -> Result<(), String> {
     Ok(())
 }
 
+pub fn init_log(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 pub fn logs() -> Result<(), String> {
     let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set.".to_owned())?;
     let file = std::path::PathBuf::from(home).join("Library/Logs/agent-vault.log");
-    let error = Command::new("tail").arg("-F").arg(&file).exec();
-    Err(format!("Cannot run tail: {error}"))
+    super::follow_log(&file)
 }

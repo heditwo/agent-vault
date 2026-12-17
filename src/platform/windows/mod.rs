@@ -17,7 +17,9 @@ pub use pipe::{Listener, bind, exchange};
 use security::{Descriptor, user_sid};
 pub use security::{create_private_dir, make_private_dir, open_private, protect_memory};
 
-pub const START_HINT: &str = "Start the broker task in Task Scheduler or run install.ps1 again.";
+pub fn start_hint() -> &'static str {
+    "Start the broker task in Task Scheduler or run install.ps1 again."
+}
 
 pub fn paths(var: impl Fn(&str) -> Option<String>) -> Result<Paths, String> {
     let directory = |name: &str| {

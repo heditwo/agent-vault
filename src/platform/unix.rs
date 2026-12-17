@@ -244,7 +244,7 @@ fn path_programs(path: Option<&OsStr>) -> impl Iterator<Item = PathBuf> + '_ {
     path.into_iter().flat_map(std::env::split_paths).filter(|dir| dir.is_absolute()).map(|dir| dir.join("browse"))
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(super) fn is_executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
@@ -291,6 +291,8 @@ pub fn paths(var: impl Fn(&str) -> Option<String>) -> Result<Paths, String> {
     Ok(Paths { data_dir, github_token_file, control_socket })
 }
 
-pub fn init_log(_dir: &Path) -> io::Result<()> {
-    Ok(())
+pub(super) fn follow_log(file: &Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
+    let error = std::process::Command::new("tail").arg("-F").arg(file).exec();
+    Err(format!("Cannot run tail: {error}"))
 }
