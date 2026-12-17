@@ -3,13 +3,7 @@
 //! broker sends can hold a secret. So this module never logs the code, the text that `browse`
 //! returns, or the error output of `browse`, and its errors have no text from them.
 
-use std::{
-    ffi::OsStr,
-    fmt,
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{fmt, path::Path, process::Stdio, time::Duration};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -224,133 +218,11 @@ fn parse_output(result: &Value) -> Output {
     Output { is_error: result["isError"].as_bool().unwrap_or(false), text, raw: result.to_string() }
 }
 
-/// Where the `browse` program is: the configured path; else the first executable `browse` in
-/// `PATH`; else `$HOME/.local/bin/browse`. The last place is there because systemd user services
-/// often have no `~/.local/bin` in `PATH`.
-pub fn program(configured: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = configured {
-        return Some(path.to_path_buf());
-    }
-    let path = std::env::var_os("PATH");
-    let in_home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/browse"));
-    path_programs(path.as_deref()).chain(in_home).find(|path| is_executable(path))
-}
-
-/// The `browse` in each absolute directory of `PATH`. An empty or relative entry would find a
-/// `browse` in the working directory, which an agent can write.
-fn path_programs(path: Option<&OsStr>) -> impl Iterator<Item = PathBuf> + '_ {
-    path.into_iter().flat_map(std::env::split_paths).filter(|dir| dir.is_absolute()).map(|dir| dir.join("browse"))
-}
-
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
+pub use crate::platform::browse_program as program;
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
     use super::*;
-
-    const INIT_REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}"#;
-    const CALL_REPLY: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"one"},{"type":"image"},{"type":"text","text":"two"}],"isError":true}}"#;
-
-    struct Fake {
-        dir: PathBuf,
-        program: PathBuf,
-    }
-
-    impl Fake {
-        fn new(body: &str) -> Fake {
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "agent-vault-browse-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let program = dir.join("browse");
-            std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            Fake { dir, program }
-        }
-
-        /// Another test can fork while this script is still open for writing. Then the first
-        /// start fails with "text file busy", so the start tries again.
-        async fn start(&self) -> Result<Browse, BrowseError> {
-            for _ in 0..5 {
-                match Browse::start(&self.program).await {
-                    Err(BrowseError::NotFound) => tokio::time::sleep(Duration::from_millis(50)).await,
-                    other => return other,
-                }
-            }
-            Browse::start(&self.program).await
-        }
-    }
-
-    impl Drop for Fake {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    fn answering(prefix: &str) -> Fake {
-        Fake::new(&format!(
-            "read line\n{prefix}echo '{INIT_REPLY}'\nread line\nread line\necho '{CALL_REPLY}'\nsleep 1"
-        ))
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn execute_returns_text_and_error_flag() {
-        let fake = answering("");
-        let mut browse = fake.start().await.unwrap();
-        let output = browse.execute(&Tab::Id(3), "return 1", Duration::from_secs(2)).await.unwrap();
-        assert!(output.is_error);
-        assert_eq!(output.text, "one\ntwo");
-        assert_eq!(format!("{output:?}"), "Output { is_error: true, text: <7 bytes> }");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn skips_noise_before_the_response() {
-        let noise = r#"echo 'not json'; echo '{"jsonrpc":"2.0","method":"notifications/message","params":{}}'; echo '{"jsonrpc":"2.0","id":9,"result":{}}'; "#;
-        let fake = answering(noise);
-        let mut browse = fake.start().await.unwrap();
-        let output = browse.execute(&Tab::Name("work-mail".into()), "return 1", Duration::from_secs(2)).await.unwrap();
-        assert_eq!(output.text, "one\ntwo");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn missing_program_is_not_found() {
-        let result = Browse::start(Path::new("/nonexistent/agent-vault/browse")).await;
-        assert_eq!(result.err(), Some(BrowseError::NotFound));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn silent_server_times_out_and_stays_broken() {
-        let fake = Fake::new(&format!("read line\necho '{INIT_REPLY}'\nread line\nread line\nsleep 5"));
-        let mut browse = fake.start().await.unwrap();
-        let result = browse.execute(&Tab::Id(1), "return 1", Duration::from_millis(100)).await;
-        assert_eq!(result.err(), Some(BrowseError::Timeout));
-        let result = browse.execute(&Tab::Id(1), "return 1", Duration::from_millis(100)).await;
-        assert_eq!(result.err(), Some(BrowseError::Unavailable));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn ended_process_is_unavailable() {
-        let fake = Fake::new("exit 0");
-        assert_eq!(fake.start().await.err(), Some(BrowseError::Unavailable));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn long_line_is_unavailable() {
-        let fake = Fake::new("read line\nhead -c 1100000 /dev/zero | tr '\\0' 'a'\necho\nsleep 1");
-        assert_eq!(fake.start().await.err(), Some(BrowseError::Unavailable));
-    }
-
     #[test]
     fn tab_deserializes_numbers_and_names() {
         assert_eq!(serde_json::from_str::<Tab>("12").unwrap(), Tab::Id(12));

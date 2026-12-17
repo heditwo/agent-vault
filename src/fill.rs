@@ -1433,7 +1433,9 @@ async fn self_check(browse: &mut Browse) -> Result<(), Failure> {
         return Err(unavailable());
     }
     tokio::time::sleep(LOG_DELAY).await;
-    let found = tokio::task::spawn_blocking(move || dirs_hold(browse_dirs(), canary.as_bytes())).await.unwrap_or(true);
+    let found = tokio::task::spawn_blocking(move || dirs_hold(crate::platform::browse_dirs(), canary.as_bytes()))
+        .await
+        .unwrap_or(true);
     if found {
         log::event(json!({
             "event": "browse_unsafe",
@@ -1443,21 +1445,6 @@ async fn self_check(browse: &mut Browse) -> Result<(), Failure> {
     }
     *SELF_CHECK.lock().unwrap() = Some((browse.version.clone(), Instant::now(), !found));
     if found { Err(unsafe_browse()) } else { Ok(()) }
-}
-
-/// The directories where browse keeps its state and its logs.
-fn browse_dirs() -> Vec<PathBuf> {
-    let base = |variable: &str, fallback: &str| {
-        std::env::var_os(variable)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(fallback)))
-    };
-    [base("XDG_STATE_HOME", ".local/state"), base("XDG_DATA_HOME", ".local/share")]
-        .into_iter()
-        .flatten()
-        .map(|dir| dir.join("browse"))
-        .collect()
 }
 
 /// True when a browse directory holds the canary. Without a browse directory the check cannot
@@ -1682,7 +1669,7 @@ mod tests {
     }
 
     fn node_is_installed() -> bool {
-        std::process::Command::new("which").arg("node").output().is_ok_and(|output| output.status.success())
+        std::process::Command::new("node").arg("--version").output().is_ok_and(|output| output.status.success())
     }
 
     fn temp_path(name: &str, extension: &str) -> PathBuf {

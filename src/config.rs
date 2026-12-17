@@ -95,8 +95,6 @@ pub struct Config {
 /// The relay for the published app build. Its owner sees only push tokens and encrypted blobs.
 const DEFAULT_RELAY: &str = "https://agent-vault-relay.itshediog.workers.dev";
 
-const NO_HOME: &str = "Cannot find the home directory: HOME is not set. Set HOME, or set AGENT_VAULT_DATA_DIR and AGENT_VAULT_GITHUB_TOKEN_FILE.";
-
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         Self::from_vars(|name| env::var(name).ok())
@@ -105,27 +103,9 @@ impl Config {
     /// `var` gives the value of an environment variable.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|value| !value.is_empty());
-        // The XDG rules say to ignore a relative path in these variables.
-        let base = |name: &str| var(name).map(PathBuf::from).filter(|path| path.is_absolute());
-        let home = || base("HOME").ok_or(NO_HOME);
-        let path = |name: &str, default: &dyn Fn() -> Result<PathBuf, &'static str>| match var(name) {
-            Some(value) => Ok(PathBuf::from(value)),
-            None => default(),
-        };
+        let paths = crate::platform::paths(var)?;
         let seconds = |name: &str, default| Duration::from_secs(parsed(var(name)).unwrap_or(default));
 
-        let data_dir = path("AGENT_VAULT_DATA_DIR", &|| match base("XDG_STATE_HOME") {
-            Some(state) => Ok(state.join("agent-vault")),
-            None => Ok(home()?.join(".local/state/agent-vault")),
-        })?;
-        let runtime = |file: &str| match base("XDG_RUNTIME_DIR") {
-            Some(runtime) => Ok(runtime.join("agent-vault").join(file)),
-            None => Ok(data_dir.join(file)),
-        };
-        let config_file = |file: &str| match base("XDG_CONFIG_HOME") {
-            Some(config) => Ok(config.join("agent-vault").join(file)),
-            None => Ok(home()?.join(".config/agent-vault").join(file)),
-        };
         Ok(Self {
             port: parsed(var("AGENT_VAULT_PORT")).unwrap_or(8787),
             grant: seconds("AGENT_VAULT_GRANT_SECONDS", 900),
@@ -141,10 +121,12 @@ impl Config {
                 None => Some(DEFAULT_RELAY.to_owned()),
             },
             browse: var("AGENT_VAULT_BROWSE").map(PathBuf::from),
-            github_token_file: path("AGENT_VAULT_GITHUB_TOKEN_FILE", &|| config_file("github-token"))?,
-            pending_dir: path("AGENT_VAULT_STATE_DIR", &|| Ok(data_dir.join("pending")))?,
-            control_socket: path("AGENT_VAULT_CONTROL_SOCKET", &|| runtime("control.sock"))?,
-            data_dir,
+            github_token_file: paths.github_token_file,
+            pending_dir: var("AGENT_VAULT_STATE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.data_dir.join("pending")),
+            control_socket: paths.control_socket,
+            data_dir: paths.data_dir,
         })
     }
 }

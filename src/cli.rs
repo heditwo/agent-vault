@@ -9,18 +9,11 @@
 //! is set to zero after use.
 
 use std::{
-    cell::UnsafeCell,
     fs,
-    io::{self, Read as _, Write as _},
-    mem::ManuallyDrop,
+    io::{self, Write as _},
     ops::{Deref, DerefMut},
-    os::{
-        fd::{AsRawFd as _, FromRawFd as _},
-        unix::{net::UnixStream, process::CommandExt as _},
-    },
     path::Path,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
     time::Duration,
 };
 
@@ -30,7 +23,9 @@ use serde_json::{Value, json};
 use crate::{
     app,
     config::Config,
-    files, github, prompt,
+    files, github,
+    platform::{self, local_time, stdin_line, terminal_line},
+    prompt,
     vault::{DEFAULT_SERVER, same_server},
 };
 
@@ -89,7 +84,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "paths" => no_options(rest).and_then(|()| paths()),
         "github-token" => github_token(rest),
         "desktop-update" => no_options(rest).and_then(|()| desktop_update()),
-        "logs" => no_options(rest).and_then(|()| logs()),
+        "logs" => no_options(rest).and_then(|()| platform::logs().map_err(Failure::Message)),
         "history" => history(rest),
         "pending" => pending(rest),
         "device" => device(rest),
@@ -144,154 +139,6 @@ impl Input {
     }
 }
 
-/// Reads one line without a buffer of its own, one byte at a time, so that no copy stays in
-/// memory after the caller wipes the line. `None` when the input ends before any byte.
-fn read_line(mut input: impl io::Read) -> io::Result<Option<String>> {
-    let mut line = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        if input.read(&mut byte)? == 0 {
-            if line.is_empty() {
-                return Ok(None);
-            }
-            break;
-        }
-        if byte[0] == b'\n' {
-            break;
-        }
-        if line.len() == line.capacity() {
-            let mut larger = Vec::with_capacity(line.capacity() * 2);
-            larger.extend_from_slice(&line);
-            wipe(std::mem::replace(&mut line, larger));
-        }
-        line.push(byte[0]);
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    String::from_utf8(line).map(Some).map_err(|e| {
-        let error = e.utf8_error();
-        wipe(e.into_bytes());
-        io::Error::new(io::ErrorKind::InvalidData, error)
-    })
-}
-
-fn stdin_line() -> Result<String, String> {
-    // Not `io::stdin()`: its buffer would keep a copy of each line.
-    // SAFETY: fd 0 stays open for the life of the process, and ManuallyDrop does not close it.
-    let stdin = ManuallyDrop::new(unsafe { fs::File::from_raw_fd(0) });
-    read_line(&*stdin)
-        .map_err(|e| format!("Cannot read stdin: {e}"))?
-        .ok_or_else(|| "stdin ended before all values were read.".into())
-}
-
-/// The terminal settings that a signal handler restores. The handler can read only data that
-/// the main thread writes before it installs the handler.
-struct SavedTerminal {
-    fd: AtomicI32,
-    active: AtomicBool,
-    settings: UnsafeCell<libc::termios>,
-}
-
-// SAFETY: the handler reads this data only while `active` is true. The main thread writes the
-// settings and the descriptor before it installs the handler, and clears `active` after it
-// restores the terminal.
-unsafe impl Sync for SavedTerminal {}
-
-static SAVED_TERMINAL: SavedTerminal = SavedTerminal {
-    fd: AtomicI32::new(-1),
-    active: AtomicBool::new(false),
-    // SAFETY: all zero bits are a valid `termios`: it has only integer fields.
-    settings: UnsafeCell::new(unsafe { std::mem::zeroed() }),
-};
-
-const RESTORED_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
-
-/// Puts the terminal settings back, and ends the process as the signal usually does.
-extern "C" fn restore_terminal_and_end(signal: libc::c_int) {
-    // SAFETY: `tcsetattr`, `signal` and `raise` are async-signal-safe. The handler reads the
-    // settings that `catch_signals` wrote before it installed the handler.
-    unsafe {
-        if SAVED_TERMINAL.active.load(Ordering::Relaxed) {
-            let fd = SAVED_TERMINAL.fd.load(Ordering::Relaxed);
-            libc::tcsetattr(fd, libc::TCSANOW, SAVED_TERMINAL.settings.get());
-        }
-        libc::signal(signal, libc::SIG_DFL);
-        // The signal is blocked while its handler runs, so it stays pending until this handler
-        // returns. The default action then ends the process with the usual status.
-        libc::raise(signal);
-    }
-}
-
-/// Installs the handlers that restore the terminal, and returns the handlers that were there.
-fn catch_signals(fd: libc::c_int, saved: &libc::termios) -> [Option<libc::sigaction>; RESTORED_SIGNALS.len()] {
-    // SAFETY: the handler is installed after these values are set, and the main thread does not
-    // change them while the handlers are installed.
-    unsafe {
-        *SAVED_TERMINAL.settings.get() = *saved;
-        SAVED_TERMINAL.fd.store(fd, Ordering::Relaxed);
-        SAVED_TERMINAL.active.store(true, Ordering::Relaxed);
-    }
-    let mut old = [None; RESTORED_SIGNALS.len()];
-    for (index, signal) in RESTORED_SIGNALS.iter().enumerate() {
-        // SAFETY: `action` is plain data and is filled before `sigaction` reads it. `previous`
-        // gets the handler that was there.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = restore_terminal_and_end as *const () as usize;
-            action.sa_flags = 0;
-            libc::sigemptyset(&mut action.sa_mask);
-            let mut previous: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(*signal, &action, &mut previous) == 0 {
-                old[index] = Some(previous);
-            }
-        }
-    }
-    old
-}
-
-fn restore_signals(old: &[Option<libc::sigaction>; RESTORED_SIGNALS.len()]) {
-    for (signal, action) in RESTORED_SIGNALS.iter().zip(old) {
-        // SAFETY: `action` is the setting that `sigaction` returned for this signal.
-        if let Some(action) = action {
-            unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
-        }
-    }
-}
-
-/// Reads one line from the terminal. Without `echo`, the terminal does not show what the person
-/// types.
-fn terminal_line(prompt: &str, echo: bool) -> Result<String, String> {
-    let no_terminal =
-        |_| "There is no terminal to type in. Use --password-stdin, or --stdin for 'github-token'.".to_owned();
-    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").map_err(no_terminal)?;
-    (&tty).write_all(prompt.as_bytes()).map_err(no_terminal)?;
-    let fd = tty.as_raw_fd();
-    // SAFETY: `termios` is plain data, and `tcgetattr` fills it for an open terminal.
-    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    let is_terminal = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
-    let quiet = !echo && is_terminal;
-    let old = if quiet {
-        let old = catch_signals(fd, &saved);
-        let mut settings = saved;
-        settings.c_lflag &= !libc::ECHO;
-        settings.c_lflag |= libc::ECHONL;
-        // SAFETY: `settings` is a valid `termios` from `tcgetattr`.
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) };
-        Some(old)
-    } else {
-        None
-    };
-    let read = read_line(&tty);
-    if let Some(old) = old {
-        // SAFETY: `saved` is the terminal's own setting from `tcgetattr`.
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
-        SAVED_TERMINAL.active.store(false, Ordering::Relaxed);
-        restore_signals(&old);
-    }
-    Ok(read.map_err(|e| format!("Cannot read the terminal: {e}"))?.unwrap_or_default())
-}
-
 /// A request body that holds a secret. Each text in it is set to zero when it is dropped.
 struct SecretBody(Value);
 
@@ -336,8 +183,9 @@ fn call(method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), 
     let socket = Config::from_env()?.control_socket;
     call_at(&socket, method, path, body).map_err(|e| {
         format!(
-            "Cannot reach the broker on {} ({e}). Start it with 'systemctl --user start agent-vault', or set AGENT_VAULT_CONTROL_SOCKET.",
-            socket.display()
+            "Cannot reach the broker on {} ({e}). {} Check AGENT_VAULT_CONTROL_SOCKET.",
+            socket.display(),
+            platform::START_HINT
         )
     })
 }
@@ -352,8 +200,6 @@ fn call_ok(method: &str, path: &str, body: Option<&Value>) -> Result<Value, Fail
 }
 
 fn call_at(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> io::Result<(u16, Value)> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(ANSWER_TIME))?;
     // The body can hold the master password: one buffer, large enough that it does not grow
     // and leave a copy behind, and set to zero after use.
     let mut bytes = Vec::with_capacity(BODY_CAPACITY);
@@ -364,11 +210,7 @@ fn call_at(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> io:
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
-    let written = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&bytes));
-    wipe(bytes);
-    written?;
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer)?;
+    let answer = platform::exchange(socket, head.as_bytes(), bytes, ANSWER_TIME)?;
     let answer = String::from_utf8_lossy(&answer);
     let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
     let status = head
@@ -663,12 +505,6 @@ fn revoke() -> Outcome {
     Ok(())
 }
 
-/// Follows the broker's log in the journal of the systemd user service.
-fn logs() -> Outcome {
-    let error = Command::new("journalctl").args(["--user", "-u", "agent-vault", "-f", "-o", "cat"]).exec();
-    Err(Failure::Message(format!("Cannot run journalctl: {error}")))
-}
-
 fn history(rest: &[String]) -> Outcome {
     let count = match rest {
         [] => DEFAULT_HISTORY,
@@ -697,17 +533,6 @@ fn history(rest: &[String]) -> Outcome {
     }
     table(&rows);
     Ok(())
-}
-
-/// `YYYY-MM-DD HH:MM` in the local time zone.
-fn local_time(unix_seconds: u64) -> String {
-    let time = unix_seconds as libc::time_t;
-    // SAFETY: `tm` is plain data, and `localtime_r` fills it from a valid time.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
-        return unix_seconds.to_string();
-    }
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
 /// Saves the GitHub token after GitHub accepted it for the releases. Only this file holds it.
