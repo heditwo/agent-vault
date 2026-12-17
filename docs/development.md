@@ -10,8 +10,8 @@
 | `desktop/` | The desktop app, made with [Rune](https://github.com/anomalyco/rune). |
 | `ios/` | The iPhone app: SwiftUI on the same connection code, built on Linux with xtool. See [ios/README.md](../ios/README.md). |
 | `agent-vault` | A short script that runs the `agent-vaultd` that is next to it. |
-| `install.sh`, `agent-vault.service` | The install and the systemd user service. |
-| `.github/workflows` | `broker.yml` runs the checks. `desktop.yml` builds `agent-vault.exe` and publishes it as a release; it runs on a push to `main` and by hand. `ios.yml` builds the iPhone app and uploads it to TestFlight; the TestFlight job runs only for `main`. Dependabot (`.github/dependabot.yml`) opens a pull request for a security advisory in a lock file; no workflow fails on one. |
+| `install.sh`, `agent-vault.service`, `dev.heditwo.agent-vault.plist` | The installer, the systemd user service and the launchd agent. |
+| `.github/workflows` | `broker.yml` runs the Linux checks. `macos.yml` builds and tests the Mac broker. On `main`, it also signs, notarizes and publishes the [universal release](macos.md#for-hedi). `desktop.yml` builds `agent-vault.exe` and publishes it as a release; it runs on a push to `main` and by hand. `ios.yml` builds the iPhone app and uploads it to TestFlight; the TestFlight job runs only for `main`. Dependabot (`.github/dependabot.yml`) opens a pull request for a security advisory in a lock file; no workflow fails on one. |
 
 The broker's modules:
 
@@ -44,7 +44,7 @@ Only the fill code has automatic tests, in `src/fill.rs` and `src/browse.rs`:
 cargo test --locked
 ```
 
-Some of these tests run the fill scripts in `node`, and check that they parse and what they return. Without `node` in `PATH`, these tests return without a check. The other parts of the broker, the apps and the relay have no tests. CI does not run the tests.
+Some of these tests run the fill scripts in `node`, and check that they parse and what they return. Without `node` in `PATH`, these tests return without a check. The other parts of the broker, the apps and the relay have no tests. The macOS workflow runs `cargo test` and checks that the installed broker answers on its control socket.
 
 CI runs these checks, and you can run them before a commit:
 
