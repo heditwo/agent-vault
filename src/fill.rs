@@ -716,7 +716,9 @@ struct CheckResult {
     /// The whole URL of the top page, read before any value is set.
     #[serde(default)]
     top_url: String,
-    /// `None` when browse did not list the tab.
+    /// From the browse `tabs` tool, not from the script: browse 0.5 runs `browse.tabs` only
+    /// inside the relay. `None` when browse did not list the tab.
+    #[serde(skip)]
     read_only: Option<bool>,
     fields: Vec<Probed>,
     submit: Option<Probed>,
@@ -780,10 +782,9 @@ const PROBE: &str = r#"(el) => {
   };
 }"#;
 
-fn check_script(tab: &Tab, refs: &[&str], submit: Option<&str>, marker: &str) -> String {
+fn check_script(refs: &[&str], submit: Option<&str>, marker: &str) -> String {
     format!(
         r#"{PRELUDE}
-const tabId = {tab};
 const refs = {refs};
 const submit = {submit};
 const opts = {{ timeout: {ELEMENT_TIMEOUT_MS} }};
@@ -805,12 +806,7 @@ const probe = async (r) => {{
 try {{
   let topUrl = "";
   try {{ topUrl = String(page.url()); }} catch (e) {{}}
-  const out = {{ top: topOrigin(), topUrl, readOnly: null, fields: [], submit: null }};
-  try {{
-    const list = await browse.tabs({{}});
-    const mine = ((list && list.tabs) || []).find((t) => t.tab === tabId || t.id === tabId);
-    if (mine) out.readOnly = !!mine.readOnly;
-  }} catch (e) {{}}
+  const out = {{ top: topOrigin(), topUrl, fields: [], submit: null }};
   for (const r of refs) out.fields.push(await probe(r));
   if (submit !== null) out.submit = await probe(submit);
   const looksHidden = (p) => p && (p.code === "field_hidden" || p.visible === false);
@@ -819,11 +815,24 @@ try {{
 }} catch (e) {{
   return {marker} + JSON.stringify({{ error: "fill_failed" }});
 }}"#,
-        tab = js_literal(&tab.to_json()),
         refs = js_literal(&json!(refs)),
         submit = js_literal(&json!(submit)),
         marker = js_literal(&json!(marker)),
     )
+}
+
+/// The read-only flag of the tab in the result of the browse `tabs` tool, or `None` when the
+/// list does not have the tab. Browse takes a name of digits as a tab id.
+fn listed_read_only(list: &Value, tab: &Tab) -> Option<bool> {
+    let matches = |entry: &Value| match tab {
+        Tab::Id(id) => entry["tab"].as_u64() == Some(*id),
+        Tab::Name(name) => {
+            entry["id"].as_str() == Some(name.as_str())
+                || name.parse::<u64>().is_ok_and(|id| entry["tab"].as_u64() == Some(id))
+        }
+    };
+    let entry = list["tabs"].as_array()?.iter().find(|entry| matches(entry))?;
+    Some(entry["readOnly"].as_bool().unwrap_or(false))
 }
 
 /// One field of the fill script. `value` is the secret.
@@ -1394,12 +1403,20 @@ async fn start(program: Option<&Path>) -> Result<Browse, Failure> {
 async fn check(browse: &mut Browse, target: &Target) -> Result<CheckResult, Failure> {
     let refs: Vec<&str> = target.refs.values().map(String::as_str).collect();
     let marker = new_marker();
-    let script = check_script(&target.tab, &refs, target.submit.as_deref(), &marker);
-    let output = browse.execute(&target.tab, &script, CHECK_TIMEOUT).await.map_err(|error| match error {
+    let script = check_script(&refs, target.submit.as_deref(), &marker);
+    let browse_failure = |error| match error {
         BrowseError::Timeout => Failure::new(Code::FillFailed, Step::Check),
         _ => Failure::new(Code::BrowseUnavailable, Step::Check),
-    })?;
-    script_result(&output, Step::Check, &[], &marker)
+    };
+    let output = browse.execute(&target.tab, &script, CHECK_TIMEOUT).await.map_err(browse_failure)?;
+    let mut checked: CheckResult = script_result(&output, Step::Check, &[], &marker)?;
+    let tabs = browse.tool("tabs", json!({ "action": "list" }), CHECK_TIMEOUT).await.map_err(browse_failure)?;
+    if tabs.is_error {
+        return Err(Failure::new(browse_error_code(&tabs.text), Step::Check));
+    }
+    let list: Value = serde_json::from_str(&tabs.text).map_err(|_| Failure::new(Code::FillFailed, Step::Check))?;
+    checked.read_only = listed_read_only(&list, &target.tab);
+    Ok(checked)
 }
 
 /// The last self-check: the browse version, when, and if browse was safe.
@@ -1985,9 +2002,8 @@ mod tests {
         }
 
         #[test]
-        fn the_check_script_holds_only_the_tab_and_the_refs() {
-            let script = check_script(&Tab::Id(7), &["e1", "f2"], Some("b3"), TEST_MARKER);
-            assert!(script.contains("const tabId = 7;"));
+        fn the_check_script_holds_only_the_refs() {
+            let script = check_script(&["e1", "f2"], Some("b3"), TEST_MARKER);
             assert!(script.contains(r#"const refs = ["e1","f2"];"#));
             assert!(script.contains(r#"const submit = "b3";"#));
             assert!(!script.contains(".fill(") && !script.contains(".value") && !script.contains(SET));
@@ -1995,21 +2011,21 @@ mod tests {
 
         #[test]
         fn the_check_script_has_no_submit_without_a_ref() {
-            assert!(check_script(&Tab::Id(7), &["e1"], None, TEST_MARKER).contains("const submit = null;"));
+            assert!(check_script(&["e1"], None, TEST_MARKER).contains("const submit = null;"));
         }
 
         #[test]
-        fn the_check_script_escapes_the_tab_the_refs_and_the_submit_ref() {
-            let script = check_script(&Tab::Name(NASTY.to_owned()), &[NASTY], Some(NASTY), TEST_MARKER);
+        fn the_check_script_escapes_the_refs_and_the_submit_ref() {
+            let script = check_script(&[NASTY], Some(NASTY), TEST_MARKER);
             assert_encoded_safely(&script, NASTY);
-            assert_eq!(script.matches(&encoded(NASTY)).count(), 3);
+            assert_eq!(script.matches(&encoded(NASTY)).count(), 2);
         }
 
         #[test]
         fn both_scripts_catch_every_error_and_return_the_marker() {
             let plan = [planned(FieldKind::Password, "e1", "pw")];
             let end = format!("return {} + JSON.stringify(", encoded(TEST_MARKER));
-            let check = check_script(&Tab::Id(1), &["e1"], None, TEST_MARKER);
+            let check = check_script(&["e1"], None, TEST_MARKER);
             let fill = fill_plan_script("https://github.com", &[], &plan, None);
             assert_never_throws(&check, TEST_MARKER);
             assert_never_throws(&fill, TEST_MARKER);
@@ -2019,10 +2035,7 @@ mod tests {
 
         #[test]
         fn the_check_script_is_valid_javascript() {
-            assert_valid_javascript(
-                "check",
-                &check_script(&Tab::Name(NASTY.to_owned()), &["e1", NASTY], Some(NASTY), TEST_MARKER),
-            );
+            assert_valid_javascript("check", &check_script(&["e1", NASTY], Some(NASTY), TEST_MARKER));
         }
 
         #[test]
@@ -2048,7 +2061,7 @@ mod tests {
 
         #[test]
         fn the_check_script_returns_a_result_when_every_call_throws() {
-            let script = check_script(&Tab::Id(1), &["e1"], Some("b1"), TEST_MARKER);
+            let script = check_script(&["e1"], Some("b1"), TEST_MARKER);
             let Some(result) = parse_check(run_in_node("check-throws", &script, NO_PAGE)) else { return };
             assert_eq!(result.top, "");
             assert_eq!(result.read_only, None);
@@ -2065,7 +2078,7 @@ mod tests {
                 const ref = (r) => ({ evaluate: async () => { throw new Error(messages[r]); } });
                 const browse = { tabs: async () => ({ tabs: [] }) };
             "#;
-            let script = check_script(&Tab::Id(1), &["e1", "e2", "e3", "e4", "e5", "e6"], None, TEST_MARKER);
+            let script = check_script(&["e1", "e2", "e3", "e4", "e5", "e6"], None, TEST_MARKER);
             let Some(result) = parse_check(run_in_node("check-codes", &script, setup)) else { return };
             let codes: Vec<&str> = result
                 .fields
@@ -2081,18 +2094,9 @@ mod tests {
         }
 
         #[test]
-        fn the_check_script_reads_the_read_only_flag_of_its_own_tab() {
-            let setup = r#"
-                const page = { url: () => "https://github.com/login" };
-                const ref = () => ({ evaluate: async () => ({}) });
-                const browse = { tabs: async () => ({ tabs: [{ tab: 2, readOnly: true }, { tab: 1, readOnly: false }] }) };
-            "#;
-            let script = check_script(&Tab::Id(1), &[], None, TEST_MARKER);
-            let Some(own) = parse_check(run_in_node("check-tab", &script, setup)) else { return };
-            assert_eq!(own.read_only, Some(false));
-            let script = check_script(&Tab::Id(3), &[], None, TEST_MARKER);
-            let Some(other) = parse_check(run_in_node("check-tab-other", &script, setup)) else { return };
-            assert_eq!(other.read_only, None);
+        fn the_check_script_does_not_call_browse_tools() {
+            // browse 0.5 refuses them in `execute`: "This tool runs only inside the browse relay".
+            assert!(!check_script(&["e1"], Some("b1"), TEST_MARKER).contains("browse."));
         }
 
         const FILL_PAGE: &str = r#"
@@ -2208,6 +2212,34 @@ mod tests {
         fn maps_an_unknown_tab_id() {
             let failure = failure_code("No tab has the id `x`. Use tabs to list them.");
             assert_eq!(failure.code, Code::TabNotFound);
+        }
+
+        fn tab_list() -> Value {
+            json!({ "tabs": [
+                { "tab": 1484293862, "url": "https://example.com/", "lent": false, "browser": "chrome-x570" },
+                { "tab": 1562163052, "id": "okta-login", "readOnly": true, "browser": "chromium-omarchy" },
+                { "tab": 753111222, "lent": true, "readOnly": false, "browser": "chrome-desktop-k54bib4" },
+            ] })
+        }
+
+        #[test]
+        fn reads_the_read_only_flag_from_the_tab_list() {
+            assert_eq!(listed_read_only(&tab_list(), &Tab::Id(1484293862)), Some(false));
+            assert_eq!(listed_read_only(&tab_list(), &Tab::Id(1562163052)), Some(true));
+            assert_eq!(listed_read_only(&tab_list(), &Tab::Id(753111222)), Some(false));
+        }
+
+        #[test]
+        fn finds_a_tab_by_its_name_or_by_a_string_of_digits() {
+            assert_eq!(listed_read_only(&tab_list(), &Tab::Name("okta-login".into())), Some(true));
+            assert_eq!(listed_read_only(&tab_list(), &Tab::Name("1484293862".into())), Some(false));
+        }
+
+        #[test]
+        fn a_tab_that_is_not_in_the_list_has_no_flag() {
+            assert_eq!(listed_read_only(&tab_list(), &Tab::Id(3)), None);
+            assert_eq!(listed_read_only(&tab_list(), &Tab::Name("other".into())), None);
+            assert_eq!(listed_read_only(&json!({ "error": "x" }), &Tab::Id(1484293862)), None);
         }
 
         #[test]
