@@ -113,7 +113,7 @@ pub(crate) fn button<S: 'static>(
             .hover(t.hover)
             .press(t.press)
             .press_scale(0.97)
-            .on_press_tx(f)
+            .on_press(f)
     } else {
         b
     }
