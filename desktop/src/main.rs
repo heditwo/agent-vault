@@ -270,20 +270,16 @@ fn main() {
     }
 
     let overlay: OverlayHandle<Card> = app.overlay(
-        OverlaySpec {
-            name: "agent-vault-request",
+        OverlaySpec::new("agent-vault-request", (CARD_WIDTH + 2.0 * CARD_ROOM, 0.0), card)
             // The card has room for its shadow around it, so the window sits in the corner itself.
             // The height follows the card.
-            size: (CARD_WIDTH + 2.0 * CARD_ROOM, 0.0),
-            edge: rune::ScreenEdge::Bottom,
-            margin: 0.0,
-            align: rune::Align::End,
-            inset: 0.0,
-            interactive: true,
-            view: card,
-        }
-        .options(OverlayOptions::default())
-        .fit_content_height(),
+            .edge(rune::ScreenEdge::Bottom)
+            .margin(0.0)
+            .align(rune::Align::End)
+            .inset(0.0)
+            .interactive(true)
+            .options(OverlayOptions::default())
+            .fit_content_height(),
         Card::default(),
     );
 
